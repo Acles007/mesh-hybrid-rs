@@ -1,0 +1,8 @@
+[package]
+name = "mh-abi"
+description = "Safe binary contracts for mesh-hybrid (mesh_registry.bin ABI 11, pso_cache.bin v2, pipeline_lib.bin MHPL v1)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]

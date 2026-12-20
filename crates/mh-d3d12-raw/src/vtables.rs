@@ -1,0 +1,961 @@
+//! Exact `#[repr(C)]` COM vtable definitions for D3D12 interfaces (MSVC x64 ABI).
+//!
+//! Slot indices are verified against:
+//! - Windows SDK `10.0.26100.0` (`d3d12.h`, `d3dcommon.h`)
+//! - `refs/mesh-hybrid-cpp/src/proxy/proxy.cpp` (`DevSlot`, `ClSlot`, `PlSlot`)
+//!
+//! Note on MSVC x64 C++ ABI: overloaded methods returning structs by value
+//! (`GetResourceAllocationInfo`, `GetCustomHeapProperties`, `GetAdapterLuid`)
+//! occupy ONE vtable slot each (not two).
+
+use core::ffi::c_void;
+use windows_sys::core::{GUID, HRESULT};
+
+use crate::types::{
+    D3D12CommandListType, D3D12CommandQueueDesc, D3D12CpuDescriptorHandle, D3D12Feature,
+    D3D12GpuDescriptorHandle, D3D12GpuVirtualAddress, D3D12HeapFlags, D3D12IndexBufferView,
+    D3D12PipelineStateStreamDesc, D3D12PrimitiveTopology, D3D12Rect, D3D12ResourceStates,
+    D3D12VertexBufferView, D3DFeatureLevel, Luid,
+};
+
+// ---------------------------------------------------------------------------
+// Opaque COM object wrappers (each starts with a pointer to its vtable)
+// ---------------------------------------------------------------------------
+macro_rules! com_iface {
+    ($name:ident, $vtbl:ident) => {
+        #[repr(C)]
+        pub struct $name {
+            pub vtbl: *const $vtbl,
+        }
+    };
+}
+
+com_iface!(IUnknown, IUnknownVtbl);
+com_iface!(ID3DBlob, ID3DBlobVtbl);
+com_iface!(ID3D12Object, ID3D12ObjectVtbl);
+com_iface!(ID3D12DeviceChild, ID3D12DeviceChildVtbl);
+com_iface!(ID3D12Pageable, ID3D12PageableVtbl);
+com_iface!(ID3D12Device, ID3D12DeviceVtbl);
+com_iface!(ID3D12Device1, ID3D12Device1Vtbl);
+com_iface!(ID3D12Device2, ID3D12Device2Vtbl);
+com_iface!(ID3D12CommandList, ID3D12CommandListVtbl);
+com_iface!(ID3D12GraphicsCommandList, ID3D12GraphicsCommandListVtbl);
+com_iface!(ID3D12GraphicsCommandList1, ID3D12GraphicsCommandList1Vtbl);
+com_iface!(ID3D12GraphicsCommandList2, ID3D12GraphicsCommandList2Vtbl);
+com_iface!(ID3D12GraphicsCommandList3, ID3D12GraphicsCommandList3Vtbl);
+com_iface!(ID3D12GraphicsCommandList4, ID3D12GraphicsCommandList4Vtbl);
+com_iface!(ID3D12GraphicsCommandList5, ID3D12GraphicsCommandList5Vtbl);
+com_iface!(ID3D12GraphicsCommandList6, ID3D12GraphicsCommandList6Vtbl);
+com_iface!(ID3D12CommandQueue, ID3D12CommandQueueVtbl);
+com_iface!(ID3D12PipelineLibrary, ID3D12PipelineLibraryVtbl);
+com_iface!(ID3D12PipelineLibrary1, ID3D12PipelineLibrary1Vtbl);
+com_iface!(ID3D12DeviceFactory, ID3D12DeviceFactoryVtbl);
+com_iface!(ID3D12SDKConfiguration1, ID3D12SDKConfiguration1Vtbl);
+
+// Generic opaque vtable slot placeholder for methods not yet typed directly.
+pub type OpaqueSlot = unsafe extern "system" fn(*mut c_void);
+
+// ---------------------------------------------------------------------------
+// IUnknown (3 slots) & ID3DBlob (5 slots)
+// ---------------------------------------------------------------------------
+#[repr(C)]
+pub struct IUnknownVtbl {
+    pub query_interface:
+        unsafe extern "system" fn(this: *mut IUnknown, riid: *const GUID, ppv: *mut *mut c_void) -> HRESULT,
+    pub add_ref: unsafe extern "system" fn(this: *mut IUnknown) -> u32,
+    pub release: unsafe extern "system" fn(this: *mut IUnknown) -> u32,
+}
+
+#[repr(C)]
+pub struct ID3DBlobVtbl {
+    pub base: IUnknownVtbl,
+    pub get_buffer_pointer: unsafe extern "system" fn(this: *mut ID3DBlob) -> *mut c_void,
+    pub get_buffer_size: unsafe extern "system" fn(this: *mut ID3DBlob) -> usize,
+}
+
+// ---------------------------------------------------------------------------
+// ID3D12Object (7), ID3D12DeviceChild (8), ID3D12Pageable (8)
+// ---------------------------------------------------------------------------
+#[repr(C)]
+pub struct ID3D12ObjectVtbl {
+    pub base: IUnknownVtbl,
+    pub get_private_data: unsafe extern "system" fn(
+        this: *mut c_void,
+        guid: *const GUID,
+        p_data_size: *mut u32,
+        p_data: *mut c_void,
+    ) -> HRESULT,
+    pub set_private_data: unsafe extern "system" fn(
+        this: *mut c_void,
+        guid: *const GUID,
+        data_size: u32,
+        p_data: *const c_void,
+    ) -> HRESULT,
+    pub set_private_data_interface: unsafe extern "system" fn(
+        this: *mut c_void,
+        guid: *const GUID,
+        p_data: *const IUnknown,
+    ) -> HRESULT,
+    pub set_name: unsafe extern "system" fn(this: *mut c_void, name: *const u16) -> HRESULT,
+}
+
+#[repr(C)]
+pub struct ID3D12DeviceChildVtbl {
+    pub base: ID3D12ObjectVtbl,
+    pub get_device: unsafe extern "system" fn(
+        this: *mut c_void,
+        riid: *const GUID,
+        ppv_device: *mut *mut c_void,
+    ) -> HRESULT,
+}
+
+#[repr(C)]
+pub struct ID3D12PageableVtbl {
+    pub base: ID3D12DeviceChildVtbl,
+}
+
+// ---------------------------------------------------------------------------
+// ID3D12Device (44), ID3D12Device1 (47), ID3D12Device2 (48)
+// ---------------------------------------------------------------------------
+#[repr(C)]
+pub struct ID3D12DeviceVtbl {
+    pub base: ID3D12ObjectVtbl, // slots 0..6
+    pub get_node_count: unsafe extern "system" fn(this: *mut ID3D12Device) -> u32, // 7
+    pub create_command_queue: unsafe extern "system" fn(
+        this: *mut ID3D12Device,
+        p_desc: *const D3D12CommandQueueDesc,
+        riid: *const GUID,
+        pp_command_queue: *mut *mut c_void,
+    ) -> HRESULT, // 8
+    pub create_command_allocator: OpaqueSlot, // 9
+    pub create_graphics_pipeline_state: unsafe extern "system" fn(
+        this: *mut ID3D12Device,
+        p_desc: *const c_void,
+        riid: *const GUID,
+        pp_pipeline_state: *mut *mut c_void,
+    ) -> HRESULT, // 10
+    pub create_compute_pipeline_state: unsafe extern "system" fn(
+        this: *mut ID3D12Device,
+        p_desc: *const c_void,
+        riid: *const GUID,
+        pp_pipeline_state: *mut *mut c_void,
+    ) -> HRESULT, // 11
+    pub create_command_list: unsafe extern "system" fn(
+        this: *mut ID3D12Device,
+        node_mask: u32,
+        typ: D3D12CommandListType,
+        p_command_allocator: *mut c_void,
+        p_initial_state: *mut c_void,
+        riid: *const GUID,
+        pp_command_list: *mut *mut c_void,
+    ) -> HRESULT, // 12
+    pub check_feature_support: unsafe extern "system" fn(
+        this: *mut ID3D12Device,
+        feature: D3D12Feature,
+        p_feature_support_data: *mut c_void,
+        feature_support_data_size: u32,
+    ) -> HRESULT, // 13
+    pub create_descriptor_heap: unsafe extern "system" fn(
+        this: *mut ID3D12Device,
+        p_descriptor_heap_desc: *const c_void,
+        riid: *const GUID,
+        ppv_heap: *mut *mut c_void,
+    ) -> HRESULT, // 14
+    pub get_descriptor_handle_increment_size: OpaqueSlot, // 15
+    pub create_root_signature: unsafe extern "system" fn(
+        this: *mut ID3D12Device,
+        node_mask: u32,
+        p_blob_with_root_signature: *const c_void,
+        blob_length_in_bytes: usize,
+        riid: *const GUID,
+        ppv_root_signature: *mut *mut c_void,
+    ) -> HRESULT, // 16
+    pub create_constant_buffer_view: OpaqueSlot, // 17
+    pub create_shader_resource_view: OpaqueSlot, // 18
+    pub create_unordered_access_view: OpaqueSlot, // 19
+    pub create_render_target_view: OpaqueSlot, // 20
+    pub create_depth_stencil_view: OpaqueSlot, // 21
+    pub create_sampler: OpaqueSlot, // 22
+    pub copy_descriptors: OpaqueSlot, // 23
+    pub copy_descriptors_simple: OpaqueSlot, // 24
+    pub get_resource_allocation_info: OpaqueSlot, // 25
+    pub get_custom_heap_properties: OpaqueSlot, // 26
+    pub create_committed_resource: unsafe extern "system" fn(
+        this: *mut ID3D12Device,
+        p_heap_properties: *const c_void,
+        heap_flags: D3D12HeapFlags,
+        p_desc: *const c_void,
+        initial_resource_state: D3D12ResourceStates,
+        p_optimized_clear_value: *const c_void,
+        riid_resource: *const GUID,
+        ppv_resource: *mut *mut c_void,
+    ) -> HRESULT, // 27
+    pub create_heap: OpaqueSlot, // 28
+    pub create_placed_resource: OpaqueSlot, // 29
+    pub create_reserved_resource: OpaqueSlot, // 30
+    pub create_shared_handle: OpaqueSlot, // 31
+    pub open_shared_handle: OpaqueSlot, // 32
+    pub open_shared_handle_by_name: OpaqueSlot, // 33
+    pub make_resident: OpaqueSlot, // 34
+    pub evict: OpaqueSlot, // 35
+    pub create_fence: OpaqueSlot, // 36
+    pub get_device_removed_reason: OpaqueSlot, // 37
+    pub get_copyable_footprints: OpaqueSlot, // 38
+    pub create_query_heap: OpaqueSlot, // 39
+    pub set_stable_power_state: OpaqueSlot, // 40
+    pub create_command_signature: unsafe extern "system" fn(
+        this: *mut ID3D12Device,
+        p_desc: *const c_void,
+        p_root_signature: *mut c_void,
+        riid: *const GUID,
+        ppv_command_signature: *mut *mut c_void,
+    ) -> HRESULT, // 41
+    pub get_resource_tiling: OpaqueSlot, // 42
+    /// MSVC x64 returns `LUID` (8 bytes) via hidden out-pointer for non-trivial/C++ member fn.
+    pub get_adapter_luid:
+        unsafe extern "system" fn(this: *mut ID3D12Device, out_luid: *mut Luid) -> *mut Luid, // 43
+}
+
+#[repr(C)]
+pub struct ID3D12Device1Vtbl {
+    pub base: ID3D12DeviceVtbl, // slots 0..43
+    pub create_pipeline_library: unsafe extern "system" fn(
+        this: *mut ID3D12Device1,
+        p_library_blob: *const c_void,
+        blob_length: usize,
+        riid: *const GUID,
+        pp_pipeline_library: *mut *mut c_void,
+    ) -> HRESULT, // 44
+    pub set_event_on_multiple_fence_completion: OpaqueSlot, // 45
+    pub set_residency_priority: OpaqueSlot, // 46
+}
+
+#[repr(C)]
+pub struct ID3D12Device2Vtbl {
+    pub base: ID3D12Device1Vtbl, // slots 0..46
+    pub create_pipeline_state: unsafe extern "system" fn(
+        this: *mut ID3D12Device2,
+        p_desc: *const D3D12PipelineStateStreamDesc,
+        riid: *const GUID,
+        pp_pipeline_state: *mut *mut c_void,
+    ) -> HRESULT, // 47
+}
+
+// ---------------------------------------------------------------------------
+// ID3D12CommandList (9) .. ID3D12GraphicsCommandList6 (80)
+// ---------------------------------------------------------------------------
+#[repr(C)]
+pub struct ID3D12CommandListVtbl {
+    pub base: ID3D12DeviceChildVtbl, // 0..7
+    pub get_type: unsafe extern "system" fn(this: *mut c_void) -> D3D12CommandListType, // 8
+}
+
+#[repr(C)]
+pub struct ID3D12GraphicsCommandListVtbl {
+    pub base: ID3D12CommandListVtbl, // 0..8
+    pub close: unsafe extern "system" fn(this: *mut ID3D12GraphicsCommandList) -> HRESULT, // 9
+    pub reset: unsafe extern "system" fn(
+        this: *mut ID3D12GraphicsCommandList,
+        p_allocator: *mut c_void,
+        p_initial_state: *mut c_void,
+    ) -> HRESULT, // 10
+    pub clear_state: unsafe extern "system" fn(
+        this: *mut ID3D12GraphicsCommandList,
+        p_pipeline_state: *mut c_void,
+    ), // 11
+    pub draw_instanced: unsafe extern "system" fn(
+        this: *mut ID3D12GraphicsCommandList,
+        vertex_count_per_instance: u32,
+        instance_count: u32,
+        start_vertex_location: u32,
+        start_instance_location: u32,
+    ), // 12
+    pub draw_indexed_instanced: unsafe extern "system" fn(
+        this: *mut ID3D12GraphicsCommandList,
+        index_count_per_instance: u32,
+        instance_count: u32,
+        start_index_location: u32,
+        base_vertex_location: i32,
+        start_instance_location: u32,
+    ), // 13
+    pub dispatch: unsafe extern "system" fn(
+        this: *mut ID3D12GraphicsCommandList,
+        thread_group_count_x: u32,
+        thread_group_count_y: u32,
+        thread_group_count_z: u32,
+    ), // 14
+    pub copy_buffer_region: unsafe extern "system" fn(
+        this: *mut ID3D12GraphicsCommandList,
+        p_dst_buffer: *mut c_void,
+        dst_offset: u64,
+        p_src_buffer: *mut c_void,
+        src_offset: u64,
+        num_bytes: u64,
+    ), // 15
+    pub copy_texture_region: OpaqueSlot, // 16
+    pub copy_resource: OpaqueSlot, // 17
+    pub copy_tiles: OpaqueSlot, // 18
+    pub resolve_subresource: OpaqueSlot, // 19
+    pub ia_set_primitive_topology: unsafe extern "system" fn(
+        this: *mut ID3D12GraphicsCommandList,
+        primitive_topology: D3D12PrimitiveTopology,
+    ), // 20
+    pub rs_set_viewports: OpaqueSlot, // 21
+    pub rs_set_scissor_rects: OpaqueSlot, // 22
+    pub om_set_blend_factor: OpaqueSlot, // 23
+    pub om_set_stencil_ref: OpaqueSlot, // 24
+    pub set_pipeline_state: unsafe extern "system" fn(
+        this: *mut ID3D12GraphicsCommandList,
+        p_pipeline_state: *mut c_void,
+    ), // 25
+    pub resource_barrier: unsafe extern "system" fn(
+        this: *mut ID3D12GraphicsCommandList,
+        num_barriers: u32,
+        p_barriers: *const c_void,
+    ), // 26
+    pub execute_bundle: OpaqueSlot, // 27
+    pub set_descriptor_heaps: OpaqueSlot, // 28
+    pub set_compute_root_signature: unsafe extern "system" fn(
+        this: *mut ID3D12GraphicsCommandList,
+        p_root_signature: *mut c_void,
+    ), // 29
+    pub set_graphics_root_signature: unsafe extern "system" fn(
+        this: *mut ID3D12GraphicsCommandList,
+        p_root_signature: *mut c_void,
+    ), // 30
+    pub set_compute_root_descriptor_table: unsafe extern "system" fn(
+        this: *mut ID3D12GraphicsCommandList,
+        root_parameter_index: u32,
+        base_descriptor: D3D12GpuDescriptorHandle,
+    ), // 31
+    pub set_graphics_root_descriptor_table: unsafe extern "system" fn(
+        this: *mut ID3D12GraphicsCommandList,
+        root_parameter_index: u32,
+        base_descriptor: D3D12GpuDescriptorHandle,
+    ), // 32
+    pub set_compute_root_32bit_constant: unsafe extern "system" fn(
+        this: *mut ID3D12GraphicsCommandList,
+        root_parameter_index: u32,
+        src_data: u32,
+        dest_offset_in_32bit_values: u32,
+    ), // 33
+    pub set_graphics_root_32bit_constant: unsafe extern "system" fn(
+        this: *mut ID3D12GraphicsCommandList,
+        root_parameter_index: u32,
+        src_data: u32,
+        dest_offset_in_32bit_values: u32,
+    ), // 34
+    pub set_compute_root_32bit_constants: unsafe extern "system" fn(
+        this: *mut ID3D12GraphicsCommandList,
+        root_parameter_index: u32,
+        num_32bit_values_to_set: u32,
+        p_src_data: *const c_void,
+        dest_offset_in_32bit_values: u32,
+    ), // 35
+    pub set_graphics_root_32bit_constants: unsafe extern "system" fn(
+        this: *mut ID3D12GraphicsCommandList,
+        root_parameter_index: u32,
+        num_32bit_values_to_set: u32,
+        p_src_data: *const c_void,
+        dest_offset_in_32bit_values: u32,
+    ), // 36
+    pub set_compute_root_constant_buffer_view: unsafe extern "system" fn(
+        this: *mut ID3D12GraphicsCommandList,
+        root_parameter_index: u32,
+        buffer_location: D3D12GpuVirtualAddress,
+    ), // 37
+    pub set_graphics_root_constant_buffer_view: unsafe extern "system" fn(
+        this: *mut ID3D12GraphicsCommandList,
+        root_parameter_index: u32,
+        buffer_location: D3D12GpuVirtualAddress,
+    ), // 38
+    pub set_compute_root_shader_resource_view: unsafe extern "system" fn(
+        this: *mut ID3D12GraphicsCommandList,
+        root_parameter_index: u32,
+        buffer_location: D3D12GpuVirtualAddress,
+    ), // 39
+    pub set_graphics_root_shader_resource_view: unsafe extern "system" fn(
+        this: *mut ID3D12GraphicsCommandList,
+        root_parameter_index: u32,
+        buffer_location: D3D12GpuVirtualAddress,
+    ), // 40
+    pub set_compute_root_unordered_access_view: unsafe extern "system" fn(
+        this: *mut ID3D12GraphicsCommandList,
+        root_parameter_index: u32,
+        buffer_location: D3D12GpuVirtualAddress,
+    ), // 41
+    pub set_graphics_root_unordered_access_view: unsafe extern "system" fn(
+        this: *mut ID3D12GraphicsCommandList,
+        root_parameter_index: u32,
+        buffer_location: D3D12GpuVirtualAddress,
+    ), // 42
+    pub ia_set_index_buffer: unsafe extern "system" fn(
+        this: *mut ID3D12GraphicsCommandList,
+        p_view: *const D3D12IndexBufferView,
+    ), // 43
+    pub ia_set_vertex_buffers: unsafe extern "system" fn(
+        this: *mut ID3D12GraphicsCommandList,
+        start_slot: u32,
+        num_views: u32,
+        p_views: *const D3D12VertexBufferView,
+    ), // 44
+    pub so_set_targets: OpaqueSlot, // 45
+    pub om_set_render_targets: OpaqueSlot, // 46
+    pub clear_depth_stencil_view: OpaqueSlot, // 47
+    pub clear_render_target_view: OpaqueSlot, // 48
+    pub clear_unordered_access_view_uint: unsafe extern "system" fn(
+        this: *mut ID3D12GraphicsCommandList,
+        view_gpu_handle: D3D12GpuDescriptorHandle,
+        view_cpu_handle: D3D12CpuDescriptorHandle,
+        p_resource: *mut c_void,
+        values: *const [u32; 4],
+        num_rects: u32,
+        p_rects: *const D3D12Rect,
+    ), // 49
+    pub clear_unordered_access_view_float: unsafe extern "system" fn(
+        this: *mut ID3D12GraphicsCommandList,
+        view_gpu_handle: D3D12GpuDescriptorHandle,
+        view_cpu_handle: D3D12CpuDescriptorHandle,
+        p_resource: *mut c_void,
+        values: *const [f32; 4],
+        num_rects: u32,
+        p_rects: *const D3D12Rect,
+    ), // 50
+    pub discard_resource: OpaqueSlot, // 51
+    pub begin_query: OpaqueSlot, // 52
+    pub end_query: OpaqueSlot, // 53
+    pub resolve_query_data: OpaqueSlot, // 54
+    pub set_predication: OpaqueSlot, // 55
+    pub set_marker: OpaqueSlot, // 56
+    pub begin_event: OpaqueSlot, // 57
+    pub end_event: OpaqueSlot, // 58
+    pub execute_indirect: unsafe extern "system" fn(
+        this: *mut ID3D12GraphicsCommandList,
+        p_command_signature: *mut c_void,
+        max_command_count: u32,
+        p_argument_buffer: *mut c_void,
+        argument_buffer_offset: u64,
+        p_count_buffer: *mut c_void,
+        count_buffer_offset: u64,
+    ), // 59
+}
+
+#[repr(C)]
+pub struct ID3D12GraphicsCommandList1Vtbl {
+    pub base: ID3D12GraphicsCommandListVtbl, // 0..59
+    pub atomic_copy_buffer_uint: OpaqueSlot, // 60
+    pub atomic_copy_buffer_uint64: OpaqueSlot, // 61
+    pub om_set_depth_bounds: OpaqueSlot, // 62
+    pub set_sample_positions: OpaqueSlot, // 63
+    pub resolve_subresource_region: OpaqueSlot, // 64
+    pub set_view_instance_mask: OpaqueSlot, // 65
+}
+
+#[repr(C)]
+pub struct ID3D12GraphicsCommandList2Vtbl {
+    pub base: ID3D12GraphicsCommandList1Vtbl, // 0..65
+    pub write_buffer_immediate: OpaqueSlot, // 66
+}
+
+#[repr(C)]
+pub struct ID3D12GraphicsCommandList3Vtbl {
+    pub base: ID3D12GraphicsCommandList2Vtbl, // 0..66
+    pub set_protected_resource_session: OpaqueSlot, // 67
+}
+
+#[repr(C)]
+pub struct ID3D12GraphicsCommandList4Vtbl {
+    pub base: ID3D12GraphicsCommandList3Vtbl, // 0..67
+    pub begin_render_pass: OpaqueSlot, // 68
+    pub end_render_pass: OpaqueSlot, // 69
+    pub initialize_meta_command: OpaqueSlot, // 70
+    pub execute_meta_command: OpaqueSlot, // 71
+    pub build_raytracing_acceleration_structure: OpaqueSlot, // 72
+    pub emit_raytracing_acceleration_structure_postbuild_info: OpaqueSlot, // 73
+    pub copy_raytracing_acceleration_structure: OpaqueSlot, // 74
+    pub set_pipeline_state1: OpaqueSlot, // 75
+    pub dispatch_rays: OpaqueSlot, // 76
+}
+
+#[repr(C)]
+pub struct ID3D12GraphicsCommandList5Vtbl {
+    pub base: ID3D12GraphicsCommandList4Vtbl, // 0..76
+    pub rs_set_shading_rate: OpaqueSlot, // 77
+    pub rs_set_shading_rate_image: OpaqueSlot, // 78
+}
+
+#[repr(C)]
+pub struct ID3D12GraphicsCommandList6Vtbl {
+    pub base: ID3D12GraphicsCommandList5Vtbl, // 0..78
+    pub dispatch_mesh: unsafe extern "system" fn(
+        this: *mut ID3D12GraphicsCommandList6,
+        thread_group_count_x: u32,
+        thread_group_count_y: u32,
+        thread_group_count_z: u32,
+    ), // 79
+}
+
+// ---------------------------------------------------------------------------
+// ID3D12CommandQueue (19)
+// ---------------------------------------------------------------------------
+#[repr(C)]
+pub struct ID3D12CommandQueueVtbl {
+    pub base: ID3D12PageableVtbl, // 0..7
+    pub update_tile_mappings: OpaqueSlot, // 8
+    pub copy_tile_mappings: OpaqueSlot, // 9
+    pub execute_command_lists: unsafe extern "system" fn(
+        this: *mut ID3D12CommandQueue,
+        num_command_lists: u32,
+        pp_command_lists: *const *mut ID3D12CommandList,
+    ), // 10
+    pub set_marker: OpaqueSlot, // 11
+    pub begin_event: OpaqueSlot, // 12
+    pub end_event: OpaqueSlot, // 13
+    pub signal: unsafe extern "system" fn(
+        this: *mut ID3D12CommandQueue,
+        p_fence: *mut c_void,
+        value: u64,
+    ) -> HRESULT, // 14
+    pub wait: unsafe extern "system" fn(
+        this: *mut ID3D12CommandQueue,
+        p_fence: *mut c_void,
+        value: u64,
+    ) -> HRESULT, // 15
+    pub get_timestamp_frequency: OpaqueSlot, // 16
+    pub get_clock_calibration: OpaqueSlot, // 17
+    pub get_desc: OpaqueSlot, // 18
+}
+
+// ---------------------------------------------------------------------------
+// ID3D12PipelineLibrary (13) & ID3D12PipelineLibrary1 (14)
+// ---------------------------------------------------------------------------
+#[repr(C)]
+pub struct ID3D12PipelineLibraryVtbl {
+    pub base: ID3D12DeviceChildVtbl, // 0..7
+    pub store_pipeline: unsafe extern "system" fn(
+        this: *mut ID3D12PipelineLibrary,
+        p_name: *const u16,
+        p_pipeline: *mut c_void,
+    ) -> HRESULT, // 8
+    pub load_graphics_pipeline: unsafe extern "system" fn(
+        this: *mut ID3D12PipelineLibrary,
+        p_name: *const u16,
+        p_desc: *const c_void,
+        riid: *const GUID,
+        pp_pipeline_state: *mut *mut c_void,
+    ) -> HRESULT, // 9
+    pub load_compute_pipeline: unsafe extern "system" fn(
+        this: *mut ID3D12PipelineLibrary,
+        p_name: *const u16,
+        p_desc: *const c_void,
+        riid: *const GUID,
+        pp_pipeline_state: *mut *mut c_void,
+    ) -> HRESULT, // 10
+    pub get_serialized_size: unsafe extern "system" fn(this: *mut ID3D12PipelineLibrary) -> usize, // 11
+    pub serialize: unsafe extern "system" fn(
+        this: *mut ID3D12PipelineLibrary,
+        p_data: *mut c_void,
+        data_size_in_bytes: usize,
+    ) -> HRESULT, // 12
+}
+
+#[repr(C)]
+pub struct ID3D12PipelineLibrary1Vtbl {
+    pub base: ID3D12PipelineLibraryVtbl, // 0..12
+    pub load_pipeline: unsafe extern "system" fn(
+        this: *mut ID3D12PipelineLibrary1,
+        p_name: *const u16,
+        p_desc: *const D3D12PipelineStateStreamDesc,
+        riid: *const GUID,
+        pp_pipeline_state: *mut *mut c_void,
+    ) -> HRESULT, // 13
+}
+
+// ---------------------------------------------------------------------------
+// ID3D12DeviceFactory (10) & ID3D12SDKConfiguration1 (6)
+// ---------------------------------------------------------------------------
+#[repr(C)]
+pub struct ID3D12DeviceFactoryVtbl {
+    pub base: IUnknownVtbl, // 0..2
+    pub initialize_from_global_state: OpaqueSlot, // 3
+    pub apply_to_global_state: OpaqueSlot, // 4
+    pub set_flags: OpaqueSlot, // 5
+    pub get_flags: OpaqueSlot, // 6
+    pub get_configuration_interface: OpaqueSlot, // 7
+    pub enable_experimental_features: OpaqueSlot, // 8
+    pub create_device: unsafe extern "system" fn(
+        this: *mut ID3D12DeviceFactory,
+        adapter: *mut IUnknown,
+        feature_level: D3DFeatureLevel,
+        riid: *const GUID,
+        ppv_device: *mut *mut c_void,
+    ) -> HRESULT, // 9
+}
+
+#[repr(C)]
+pub struct ID3D12SDKConfiguration1Vtbl {
+    pub base: IUnknownVtbl, // 0..2
+    pub set_sdk_version: OpaqueSlot, // 3
+    pub create_device_factory: unsafe extern "system" fn(
+        this: *mut ID3D12SDKConfiguration1,
+        sdk_version: u32,
+        sdk_path: *const u8,
+        riid: *const GUID,
+        ppv_factory: *mut *mut c_void,
+    ) -> HRESULT, // 4
+    pub free_unused_sdks: OpaqueSlot, // 5
+}
+
+// ---------------------------------------------------------------------------
+// Slot index constants (parity with proxy.cpp DevSlot / ClSlot / PlSlot)
+// ---------------------------------------------------------------------------
+pub mod slots {
+    // Device slots (ID3D12Device .. ID3D12Device9)
+    pub const DEV_CREATE_COMMAND_QUEUE: usize = 8;
+    pub const DEV_CREATE_GRAPHICS_PIPELINE_STATE: usize = 10;
+    pub const DEV_CREATE_COMPUTE_PIPELINE_STATE: usize = 11;
+    pub const DEV_CREATE_COMMAND_LIST: usize = 12;
+    pub const DEV_CHECK_FEATURE_SUPPORT: usize = 13;
+    pub const DEV_CREATE_DESCRIPTOR_HEAP: usize = 14;
+    pub const DEV_CREATE_ROOT_SIGNATURE: usize = 16;
+    pub const DEV_CREATE_SHADER_RESOURCE_VIEW: usize = 18;
+    pub const DEV_CREATE_UNORDERED_ACCESS_VIEW: usize = 19;
+    pub const DEV_CREATE_COMMITTED_RESOURCE: usize = 27;
+    pub const DEV_CREATE_PLACED_RESOURCE: usize = 29;
+    pub const DEV_CREATE_RESERVED_RESOURCE: usize = 30;
+    pub const DEV_CREATE_COMMAND_SIGNATURE: usize = 41;
+    pub const DEV_GET_ADAPTER_LUID: usize = 43;
+    pub const DEV_CREATE_PIPELINE_LIBRARY: usize = 44; // ID3D12Device1
+    pub const DEV_CREATE_PIPELINE_STATE: usize = 47; // ID3D12Device2
+    pub const DEV_CREATE_COMMAND_LIST1: usize = 51; // ID3D12Device4
+    pub const DEV_CREATE_COMMITTED_RESOURCE1: usize = 53; // ID3D12Device4
+    pub const DEV_CREATE_COMMITTED_RESOURCE2: usize = 69; // ID3D12Device8
+    pub const DEV_CREATE_PLACED_RESOURCE1: usize = 70; // ID3D12Device8
+    pub const DEV_CREATE_COMMAND_QUEUE1: usize = 75; // ID3D12Device9
+
+    // Command list slots (ID3D12GraphicsCommandList .. 6)
+    pub const CL_CLOSE: usize = 9;
+    pub const CL_RESET: usize = 10;
+    pub const CL_CLEAR_STATE: usize = 11;
+    pub const CL_DRAW_INSTANCED: usize = 12;
+    pub const CL_DRAW_INDEXED_INSTANCED: usize = 13;
+    pub const CL_DISPATCH: usize = 14;
+    pub const CL_COPY_BUFFER_REGION: usize = 15;
+    pub const CL_COPY_TEXTURE_REGION: usize = 16;
+    pub const CL_COPY_RESOURCE: usize = 17;
+    pub const CL_IA_SET_PRIMITIVE_TOPOLOGY: usize = 20;
+    pub const CL_SET_PIPELINE_STATE: usize = 25;
+    pub const CL_RESOURCE_BARRIER: usize = 26;
+    pub const CL_SET_COMPUTE_ROOT_SIGNATURE: usize = 29;
+    pub const CL_SET_GRAPHICS_ROOT_SIGNATURE: usize = 30;
+    pub const CL_SET_COMPUTE_ROOT_DESCRIPTOR_TABLE: usize = 31;
+    pub const CL_SET_GRAPHICS_ROOT_DESCRIPTOR_TABLE: usize = 32;
+    pub const CL_SET_COMPUTE_ROOT_32BIT_CONSTANT: usize = 33;
+    pub const CL_SET_GRAPHICS_ROOT_32BIT_CONSTANT: usize = 34;
+    pub const CL_SET_COMPUTE_ROOT_32BIT_CONSTANTS: usize = 35;
+    pub const CL_SET_GRAPHICS_ROOT_32BIT_CONSTANTS: usize = 36;
+    pub const CL_SET_COMPUTE_ROOT_CBV: usize = 37;
+    pub const CL_SET_GRAPHICS_ROOT_CBV: usize = 38;
+    pub const CL_SET_COMPUTE_ROOT_SRV: usize = 39;
+    pub const CL_SET_GRAPHICS_ROOT_SRV: usize = 40;
+    pub const CL_SET_COMPUTE_ROOT_UAV: usize = 41;
+    pub const CL_SET_GRAPHICS_ROOT_UAV: usize = 42;
+    pub const CL_IA_SET_INDEX_BUFFER: usize = 43;
+    pub const CL_IA_SET_VERTEX_BUFFERS: usize = 44;
+    pub const CL_CLEAR_UAV_UINT: usize = 49;
+    pub const CL_CLEAR_UAV_FLOAT: usize = 50;
+    pub const CL_EXECUTE_INDIRECT: usize = 59;
+    pub const CL_DISPATCH_MESH: usize = 79; // ID3D12GraphicsCommandList6
+
+    // Command queue slots
+    pub const QUEUE_EXECUTE_COMMAND_LISTS: usize = 10;
+    pub const QUEUE_SIGNAL: usize = 14;
+    pub const QUEUE_WAIT: usize = 15;
+
+    // PipelineLibrary / PipelineLibrary1 slots
+    pub const PL_STORE_PIPELINE: usize = 8;
+    pub const PL_LOAD_GRAPHICS_PIPELINE: usize = 9;
+    pub const PL_LOAD_COMPUTE_PIPELINE: usize = 10;
+    pub const PL_GET_SERIALIZED_SIZE: usize = 11;
+    pub const PL_SERIALIZE: usize = 12;
+    pub const PL_LOAD_PIPELINE: usize = 13; // ID3D12PipelineLibrary1
+
+    // Factory / SDKConfig1 slots
+    pub const FACTORY_CREATE_DEVICE: usize = 9;
+    pub const SDK_CREATE_DEVICE_FACTORY: usize = 4;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use core::mem::{offset_of, size_of};
+
+    const PTR: usize = size_of::<usize>();
+
+    #[test]
+    fn vtable_total_slot_counts() {
+        assert_eq!(size_of::<IUnknownVtbl>(), 3 * PTR);
+        assert_eq!(size_of::<ID3DBlobVtbl>(), 5 * PTR);
+        assert_eq!(size_of::<ID3D12ObjectVtbl>(), 7 * PTR);
+        assert_eq!(size_of::<ID3D12DeviceChildVtbl>(), 8 * PTR);
+        assert_eq!(size_of::<ID3D12PageableVtbl>(), 8 * PTR);
+        assert_eq!(size_of::<ID3D12DeviceVtbl>(), 44 * PTR);
+        assert_eq!(size_of::<ID3D12Device1Vtbl>(), 47 * PTR);
+        assert_eq!(size_of::<ID3D12Device2Vtbl>(), 48 * PTR);
+        assert_eq!(size_of::<ID3D12CommandListVtbl>(), 9 * PTR);
+        assert_eq!(size_of::<ID3D12GraphicsCommandListVtbl>(), 60 * PTR);
+        assert_eq!(size_of::<ID3D12GraphicsCommandList1Vtbl>(), 66 * PTR);
+        assert_eq!(size_of::<ID3D12GraphicsCommandList2Vtbl>(), 67 * PTR);
+        assert_eq!(size_of::<ID3D12GraphicsCommandList3Vtbl>(), 68 * PTR);
+        assert_eq!(size_of::<ID3D12GraphicsCommandList4Vtbl>(), 77 * PTR);
+        assert_eq!(size_of::<ID3D12GraphicsCommandList5Vtbl>(), 79 * PTR);
+        assert_eq!(size_of::<ID3D12GraphicsCommandList6Vtbl>(), 80 * PTR);
+        assert_eq!(size_of::<ID3D12CommandQueueVtbl>(), 19 * PTR);
+        assert_eq!(size_of::<ID3D12PipelineLibraryVtbl>(), 13 * PTR);
+        assert_eq!(size_of::<ID3D12PipelineLibrary1Vtbl>(), 14 * PTR);
+        assert_eq!(size_of::<ID3D12DeviceFactoryVtbl>(), 10 * PTR);
+        assert_eq!(size_of::<ID3D12SDKConfiguration1Vtbl>(), 6 * PTR);
+    }
+
+    #[test]
+    fn device_slot_offsets_match_proxy_cpp() {
+        assert_eq!(
+            offset_of!(ID3D12DeviceVtbl, create_command_queue) / PTR,
+            slots::DEV_CREATE_COMMAND_QUEUE
+        );
+        assert_eq!(
+            offset_of!(ID3D12DeviceVtbl, create_graphics_pipeline_state) / PTR,
+            slots::DEV_CREATE_GRAPHICS_PIPELINE_STATE
+        );
+        assert_eq!(
+            offset_of!(ID3D12DeviceVtbl, create_compute_pipeline_state) / PTR,
+            slots::DEV_CREATE_COMPUTE_PIPELINE_STATE
+        );
+        assert_eq!(
+            offset_of!(ID3D12DeviceVtbl, create_command_list) / PTR,
+            slots::DEV_CREATE_COMMAND_LIST
+        );
+        assert_eq!(
+            offset_of!(ID3D12DeviceVtbl, check_feature_support) / PTR,
+            slots::DEV_CHECK_FEATURE_SUPPORT
+        );
+        assert_eq!(
+            offset_of!(ID3D12DeviceVtbl, create_descriptor_heap) / PTR,
+            slots::DEV_CREATE_DESCRIPTOR_HEAP
+        );
+        assert_eq!(
+            offset_of!(ID3D12DeviceVtbl, create_root_signature) / PTR,
+            slots::DEV_CREATE_ROOT_SIGNATURE
+        );
+        assert_eq!(
+            offset_of!(ID3D12DeviceVtbl, create_shader_resource_view) / PTR,
+            slots::DEV_CREATE_SHADER_RESOURCE_VIEW
+        );
+        assert_eq!(
+            offset_of!(ID3D12DeviceVtbl, create_unordered_access_view) / PTR,
+            slots::DEV_CREATE_UNORDERED_ACCESS_VIEW
+        );
+        assert_eq!(
+            offset_of!(ID3D12DeviceVtbl, create_committed_resource) / PTR,
+            slots::DEV_CREATE_COMMITTED_RESOURCE
+        );
+        assert_eq!(
+            offset_of!(ID3D12DeviceVtbl, create_placed_resource) / PTR,
+            slots::DEV_CREATE_PLACED_RESOURCE
+        );
+        assert_eq!(
+            offset_of!(ID3D12DeviceVtbl, create_reserved_resource) / PTR,
+            slots::DEV_CREATE_RESERVED_RESOURCE
+        );
+        assert_eq!(
+            offset_of!(ID3D12DeviceVtbl, create_command_signature) / PTR,
+            slots::DEV_CREATE_COMMAND_SIGNATURE
+        );
+        assert_eq!(
+            offset_of!(ID3D12DeviceVtbl, get_adapter_luid) / PTR,
+            slots::DEV_GET_ADAPTER_LUID
+        );
+        assert_eq!(
+            offset_of!(ID3D12Device1Vtbl, create_pipeline_library) / PTR,
+            slots::DEV_CREATE_PIPELINE_LIBRARY
+        );
+        assert_eq!(
+            offset_of!(ID3D12Device2Vtbl, create_pipeline_state) / PTR,
+            slots::DEV_CREATE_PIPELINE_STATE
+        );
+    }
+
+    #[test]
+    fn command_list_slot_offsets_match_proxy_cpp() {
+        assert_eq!(offset_of!(ID3D12GraphicsCommandListVtbl, close) / PTR, slots::CL_CLOSE);
+        assert_eq!(offset_of!(ID3D12GraphicsCommandListVtbl, reset) / PTR, slots::CL_RESET);
+        assert_eq!(
+            offset_of!(ID3D12GraphicsCommandListVtbl, clear_state) / PTR,
+            slots::CL_CLEAR_STATE
+        );
+        assert_eq!(
+            offset_of!(ID3D12GraphicsCommandListVtbl, draw_instanced) / PTR,
+            slots::CL_DRAW_INSTANCED
+        );
+        assert_eq!(
+            offset_of!(ID3D12GraphicsCommandListVtbl, draw_indexed_instanced) / PTR,
+            slots::CL_DRAW_INDEXED_INSTANCED
+        );
+        assert_eq!(
+            offset_of!(ID3D12GraphicsCommandListVtbl, dispatch) / PTR,
+            slots::CL_DISPATCH
+        );
+        assert_eq!(
+            offset_of!(ID3D12GraphicsCommandListVtbl, copy_buffer_region) / PTR,
+            slots::CL_COPY_BUFFER_REGION
+        );
+        assert_eq!(
+            offset_of!(ID3D12GraphicsCommandListVtbl, copy_texture_region) / PTR,
+            slots::CL_COPY_TEXTURE_REGION
+        );
+        assert_eq!(
+            offset_of!(ID3D12GraphicsCommandListVtbl, copy_resource) / PTR,
+            slots::CL_COPY_RESOURCE
+        );
+        assert_eq!(
+            offset_of!(ID3D12GraphicsCommandListVtbl, ia_set_primitive_topology) / PTR,
+            slots::CL_IA_SET_PRIMITIVE_TOPOLOGY
+        );
+        assert_eq!(
+            offset_of!(ID3D12GraphicsCommandListVtbl, set_pipeline_state) / PTR,
+            slots::CL_SET_PIPELINE_STATE
+        );
+        assert_eq!(
+            offset_of!(ID3D12GraphicsCommandListVtbl, resource_barrier) / PTR,
+            slots::CL_RESOURCE_BARRIER
+        );
+        assert_eq!(
+            offset_of!(ID3D12GraphicsCommandListVtbl, set_compute_root_signature) / PTR,
+            slots::CL_SET_COMPUTE_ROOT_SIGNATURE
+        );
+        assert_eq!(
+            offset_of!(ID3D12GraphicsCommandListVtbl, set_graphics_root_signature) / PTR,
+            slots::CL_SET_GRAPHICS_ROOT_SIGNATURE
+        );
+        assert_eq!(
+            offset_of!(ID3D12GraphicsCommandListVtbl, set_compute_root_descriptor_table) / PTR,
+            slots::CL_SET_COMPUTE_ROOT_DESCRIPTOR_TABLE
+        );
+        assert_eq!(
+            offset_of!(ID3D12GraphicsCommandListVtbl, set_graphics_root_descriptor_table) / PTR,
+            slots::CL_SET_GRAPHICS_ROOT_DESCRIPTOR_TABLE
+        );
+        assert_eq!(
+            offset_of!(ID3D12GraphicsCommandListVtbl, set_compute_root_32bit_constant) / PTR,
+            slots::CL_SET_COMPUTE_ROOT_32BIT_CONSTANT
+        );
+        assert_eq!(
+            offset_of!(ID3D12GraphicsCommandListVtbl, set_graphics_root_32bit_constant) / PTR,
+            slots::CL_SET_GRAPHICS_ROOT_32BIT_CONSTANT
+        );
+        assert_eq!(
+            offset_of!(ID3D12GraphicsCommandListVtbl, set_compute_root_32bit_constants) / PTR,
+            slots::CL_SET_COMPUTE_ROOT_32BIT_CONSTANTS
+        );
+        assert_eq!(
+            offset_of!(ID3D12GraphicsCommandListVtbl, set_graphics_root_32bit_constants) / PTR,
+            slots::CL_SET_GRAPHICS_ROOT_32BIT_CONSTANTS
+        );
+        assert_eq!(
+            offset_of!(ID3D12GraphicsCommandListVtbl, set_compute_root_constant_buffer_view) / PTR,
+            slots::CL_SET_COMPUTE_ROOT_CBV
+        );
+        assert_eq!(
+            offset_of!(ID3D12GraphicsCommandListVtbl, set_graphics_root_constant_buffer_view) / PTR,
+            slots::CL_SET_GRAPHICS_ROOT_CBV
+        );
+        assert_eq!(
+            offset_of!(ID3D12GraphicsCommandListVtbl, set_compute_root_shader_resource_view) / PTR,
+            slots::CL_SET_COMPUTE_ROOT_SRV
+        );
+        assert_eq!(
+            offset_of!(ID3D12GraphicsCommandListVtbl, set_graphics_root_shader_resource_view) / PTR,
+            slots::CL_SET_GRAPHICS_ROOT_SRV
+        );
+        assert_eq!(
+            offset_of!(ID3D12GraphicsCommandListVtbl, set_compute_root_unordered_access_view) / PTR,
+            slots::CL_SET_COMPUTE_ROOT_UAV
+        );
+        assert_eq!(
+            offset_of!(ID3D12GraphicsCommandListVtbl, set_graphics_root_unordered_access_view) / PTR,
+            slots::CL_SET_GRAPHICS_ROOT_UAV
+        );
+        assert_eq!(
+            offset_of!(ID3D12GraphicsCommandListVtbl, ia_set_index_buffer) / PTR,
+            slots::CL_IA_SET_INDEX_BUFFER
+        );
+        assert_eq!(
+            offset_of!(ID3D12GraphicsCommandListVtbl, ia_set_vertex_buffers) / PTR,
+            slots::CL_IA_SET_VERTEX_BUFFERS
+        );
+        assert_eq!(
+            offset_of!(ID3D12GraphicsCommandListVtbl, clear_unordered_access_view_uint) / PTR,
+            slots::CL_CLEAR_UAV_UINT
+        );
+        assert_eq!(
+            offset_of!(ID3D12GraphicsCommandListVtbl, clear_unordered_access_view_float) / PTR,
+            slots::CL_CLEAR_UAV_FLOAT
+        );
+        assert_eq!(
+            offset_of!(ID3D12GraphicsCommandListVtbl, execute_indirect) / PTR,
+            slots::CL_EXECUTE_INDIRECT
+        );
+        assert_eq!(
+            offset_of!(ID3D12GraphicsCommandList6Vtbl, dispatch_mesh) / PTR,
+            slots::CL_DISPATCH_MESH
+        );
+    }
+
+    #[test]
+    fn queue_pipeline_lib_and_factory_slot_offsets() {
+        assert_eq!(
+            offset_of!(ID3D12CommandQueueVtbl, execute_command_lists) / PTR,
+            slots::QUEUE_EXECUTE_COMMAND_LISTS
+        );
+        assert_eq!(
+            offset_of!(ID3D12CommandQueueVtbl, signal) / PTR,
+            slots::QUEUE_SIGNAL
+        );
+        assert_eq!(
+            offset_of!(ID3D12CommandQueueVtbl, wait) / PTR,
+            slots::QUEUE_WAIT
+        );
+        assert_eq!(
+            offset_of!(ID3D12PipelineLibraryVtbl, store_pipeline) / PTR,
+            slots::PL_STORE_PIPELINE
+        );
+        assert_eq!(
+            offset_of!(ID3D12PipelineLibraryVtbl, load_graphics_pipeline) / PTR,
+            slots::PL_LOAD_GRAPHICS_PIPELINE
+        );
+        assert_eq!(
+            offset_of!(ID3D12PipelineLibraryVtbl, load_compute_pipeline) / PTR,
+            slots::PL_LOAD_COMPUTE_PIPELINE
+        );
+        assert_eq!(
+            offset_of!(ID3D12PipelineLibraryVtbl, get_serialized_size) / PTR,
+            slots::PL_GET_SERIALIZED_SIZE
+        );
+        assert_eq!(
+            offset_of!(ID3D12PipelineLibraryVtbl, serialize) / PTR,
+            slots::PL_SERIALIZE
+        );
+        assert_eq!(
+            offset_of!(ID3D12PipelineLibrary1Vtbl, load_pipeline) / PTR,
+            slots::PL_LOAD_PIPELINE
+        );
+        assert_eq!(
+            offset_of!(ID3D12DeviceFactoryVtbl, create_device) / PTR,
+            slots::FACTORY_CREATE_DEVICE
+        );
+        assert_eq!(
+            offset_of!(ID3D12SDKConfiguration1Vtbl, create_device_factory) / PTR,
+            slots::SDK_CREATE_DEVICE_FACTORY
+        );
+    }
+}

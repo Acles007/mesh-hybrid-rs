@@ -1,0 +1,9 @@
+[package]
+name = "mh-d3d12-raw"
+description = "Raw C ABI bindings, COM vtables, GUIDs, and dynamic loader for System32\\d3d12.dll and dxcompiler.dll"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+windows-sys.workspace = true

@@ -1,0 +1,17 @@
+﻿# Rust build artifacts
+/target/
+**/*.rs.bk
+
+# Referencias locales de solo lectura y caches
+refs/
+cache/
+logs/
+build/
+third_party/dxc/
+
+# Flujo local de agentes IA (OpenCode / Antigravity)
+.agents/
+.opencode/
+opencode.jsonc
+AGENTS.md
+HANDOFF.md

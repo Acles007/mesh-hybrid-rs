@@ -1,0 +1,14 @@
+[package]
+name = "mh-warmer"
+description = "Offline parallel PSO precompiler for mesh-hybrid (Hito 2)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "mesh_warmer"
+path = "src/main.rs"
+
+[dependencies]
+mh-abi.workspace = true
+mh-d3d12-raw.workspace = true

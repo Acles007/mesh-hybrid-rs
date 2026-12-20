@@ -1,0 +1,12 @@
+[package]
+name = "mh-dxil"
+description = "Pure Rust LLVM 3.7 DXIL parser and rewriter for mesh-hybrid (Hito 1)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+mh-abi.workspace = true
+
+[dev-dependencies]
+mh-d3d12-raw.workspace = true

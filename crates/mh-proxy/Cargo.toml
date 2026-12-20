@@ -1,0 +1,16 @@
+[package]
+name = "mh-proxy"
+description = "d3d12.dll proxy cdylib for mesh-hybrid (Hito 3)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+name = "d3d12"
+crate-type = ["cdylib"]
+
+[dependencies]
+mh-abi.workspace = true
+mh-d3d12-raw.workspace = true
+mh-emu.workspace = true
+windows-sys.workspace = true
