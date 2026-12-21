@@ -18,6 +18,7 @@ pub mod logic;
 pub mod root_sig;
 pub mod standin;
 pub mod stream;
+pub mod topo_cache;
 pub mod track;
 
 /// Emulation scratch space register set (`space 999`).
@@ -54,3 +55,7 @@ pub use root_sig::{
     set_root_sig_api, RootSigRewrite,
 };
 pub use stream::{AlignedStreamBuf, StreamView};
+pub use topo_cache::{
+    notify_descriptor_mutated, notify_pso_released, notify_resource_mutated,
+    register_tracked_buffer, topo_cache_enabled,
+};

@@ -1957,8 +1957,16 @@ pub fn convert_ms_to_vs(ms_ll_raw: &str, sanitize_nan: bool) -> Result<VsConvert
                 "  %emu.vid = call i32 @dx.op.loadInput.i32(i32 4, i32 0, i32 0, i8 0, i32 undef)"
                     .into(),
             );
-            out.push(format!("  %emu.g = udiv i32 %emu.vid, {max_verts}"));
-            out.push(format!("  %emu.t = urem i32 %emu.vid, {max_verts}"));
+            if max_verts > 0 && (max_verts as u64).is_power_of_two() {
+                let sh = (max_verts as u64).trailing_zeros();
+                let mask = max_verts - 1;
+                out.push(format!("  %emu.g = lshr i32 %emu.vid, {sh}"));
+                out.push(format!("  %emu.t = and i32 %emu.vid, {mask}"));
+            } else {
+                out.push(format!("  %emu.g = udiv i32 %emu.vid, {max_verts}"));
+                out.push(format!("  %emu.gm = mul i32 %emu.g, {max_verts}"));
+                out.push("  %emu.t = sub i32 %emu.vid, %emu.gm".into());
+            }
             if legacy_handles {
                 out.push(format!(
                     "  %emu.args = call %dx.types.Handle @dx.op.createHandle(i32 57, i8 0, i32 {srv_id}, i32 1, i1 false)"
@@ -1976,10 +1984,39 @@ pub fn convert_ms_to_vs(ms_ll_raw: &str, sanitize_nan: bool) -> Result<VsConvert
             );
             out.push("  %emu.dimx = extractvalue %dx.types.ResRet.i32 %emu.d, 0".into());
             out.push("  %emu.dimy = extractvalue %dx.types.ResRet.i32 %emu.d, 1".into());
-            out.push("  %emu.cx = urem i32 %emu.g, %emu.dimx".into());
-            out.push("  %emu.q = udiv i32 %emu.g, %emu.dimx".into());
-            out.push("  %emu.cy = urem i32 %emu.q, %emu.dimy".into());
-            out.push("  %emu.cz = udiv i32 %emu.q, %emu.dimy".into());
+            out.push(
+                "  %emu.dm = call %dx.types.ResRet.i32 @dx.op.rawBufferLoad.i32(i32 139, %dx.types.Handle %emu.args, i32 16, i32 undef, i8 3, i32 4)".into(),
+            );
+            out.push("  %emu.px = extractvalue %dx.types.ResRet.i32 %emu.dm, 0".into());
+            out.push("  %emu.py = extractvalue %dx.types.ResRet.i32 %emu.dm, 1".into());
+            out.push("  %emu.hasm = icmp ne i32 %emu.px, 0".into());
+            out.push("  br i1 %emu.hasm, label %emu.fdiv, label %emu.sdiv".into());
+            // Fast 32-bit magic division path (direct DispatchMesh, exact for 0..=65535).
+            out.push("emu.fdiv:".into());
+            out.push("  %emu.mx = and i32 %emu.px, 1048575".into());
+            out.push("  %emu.sx = lshr i32 %emu.px, 20".into());
+            out.push("  %emu.gx0 = mul i32 %emu.g, %emu.mx".into());
+            out.push("  %emu.qf = lshr i32 %emu.gx0, %emu.sx".into());
+            out.push("  %emu.qxm = mul i32 %emu.qf, %emu.dimx".into());
+            out.push("  %emu.cxf = sub i32 %emu.g, %emu.qxm".into());
+            out.push("  %emu.my = and i32 %emu.py, 1048575".into());
+            out.push("  %emu.sy = lshr i32 %emu.py, 20".into());
+            out.push("  %emu.qy0 = mul i32 %emu.qf, %emu.my".into());
+            out.push("  %emu.czf = lshr i32 %emu.qy0, %emu.sy".into());
+            out.push("  %emu.qym = mul i32 %emu.czf, %emu.dimy".into());
+            out.push("  %emu.cyf = sub i32 %emu.qf, %emu.qym".into());
+            out.push("  br label %emu.djoin".into());
+            // Fallback udiv/urem path (ExecuteIndirect where GPU writes only [nx,ny,nz,0]).
+            out.push("emu.sdiv:".into());
+            out.push("  %emu.cxs = urem i32 %emu.g, %emu.dimx".into());
+            out.push("  %emu.qs = udiv i32 %emu.g, %emu.dimx".into());
+            out.push("  %emu.cys = urem i32 %emu.qs, %emu.dimy".into());
+            out.push("  %emu.czs = udiv i32 %emu.qs, %emu.dimy".into());
+            out.push("  br label %emu.djoin".into());
+            out.push("emu.djoin:".into());
+            out.push("  %emu.cx = phi i32 [ %emu.cxf, %emu.fdiv ], [ %emu.cxs, %emu.sdiv ]".into());
+            out.push("  %emu.cy = phi i32 [ %emu.cyf, %emu.fdiv ], [ %emu.cys, %emu.sdiv ]".into());
+            out.push("  %emu.cz = phi i32 [ %emu.czf, %emu.fdiv ], [ %emu.czs, %emu.sdiv ]".into());
             for line in offset_res.lines.lines() {
                 out.push(line.to_string());
             }
@@ -2065,11 +2102,272 @@ pub fn convert_ms_to_vs(ms_ll_raw: &str, sanitize_nan: bool) -> Result<VsConvert
     if in_main {
         flush_vs(&mut out, &mut pending, &mut counter, &mut nan_sanitized);
     }
+    // Redirect any original phis referencing entry block `%0` to `%emu.djoin`
+    // (skipping `%emu.djoin`'s own 3 phis).
+    let mut main_seen = false;
+    for ln in &mut out {
+        if ln.starts_with(&define) {
+            main_seen = true;
+            continue;
+        }
+        if main_seen && ln.starts_with('}') {
+            break;
+        }
+        if main_seen
+            && ln.contains(" = phi ")
+            && !ln.trim_start().starts_with("%emu.cx =")
+            && !ln.trim_start().starts_with("%emu.cy =")
+            && !ln.trim_start().starts_with("%emu.cz =")
+        {
+            replace_phi_incoming(ln, "%0", "%emu.djoin");
+        }
+    }
+    let out = dce_vs_main(out, &define);
     m.lines = drop_unused_decls(out);
     Ok(VsConvertResult {
         ll: m.to_text(),
         nan_sanitized,
     })
+}
+
+/// Backward-liveness dead-code elimination on `@main()` after stripping
+/// `setMeshOutputCounts` and `emitIndices`. Removes dead pure SSA definitions
+/// (such as `urem`/`udiv` left behind by stripped index generation).
+fn dce_vs_main(lines: Vec<String>, define: &str) -> Vec<String> {
+    let Some(start) = lines.iter().position(|ln| ln.starts_with(define)) else {
+        return lines;
+    };
+    let Some(rel_end) = lines[start..].iter().position(|ln| ln.starts_with('}')) else {
+        return lines;
+    };
+    let end = start + rel_end;
+
+    let collect_ssa_uses = |s: &str, out: &mut Vec<String>| {
+        let code = s.split(';').next().unwrap_or(s);
+        let bytes = code.as_bytes();
+        let mut i = 0;
+        while i < bytes.len() {
+            if bytes[i] == b'%' {
+                let mut j = i + 1;
+                while j < bytes.len()
+                    && (bytes[j].is_ascii_alphanumeric()
+                        || bytes[j] == b'.'
+                        || bytes[j] == b'_'
+                        || bytes[j] == b'$')
+                {
+                    j += 1;
+                }
+                if j > i + 1 {
+                    out.push(code[i..j].to_string());
+                }
+                i = j;
+            } else {
+                i += 1;
+            }
+        }
+    };
+
+    let def_lhs = |ln: &str| -> Option<String> {
+        let t = ln.trim_start();
+        if !t.starts_with('%') {
+            return None;
+        }
+        let eq = t.find(" = ")?;
+        let lhs = t[..eq].trim();
+        if lhs.starts_with('%') && !lhs.contains(' ') {
+            Some(lhs.to_string())
+        } else {
+            None
+        }
+    };
+
+    let is_side_effect_or_control = |ln: &str| -> bool {
+        let t = ln.trim();
+        if t.is_empty() || label_of(ln).is_some() {
+            return true;
+        }
+        if t.starts_with("br ")
+            || t.starts_with("switch ")
+            || t.starts_with("indirectbr ")
+            || t.starts_with("ret")
+            || t.starts_with("unreachable")
+            || t.starts_with("store ")
+            || t.starts_with("fence ")
+            || t.starts_with("cmpxchg ")
+            || t.starts_with("atomicrmw ")
+        {
+            return true;
+        }
+        if let Some(eq) = t.find(" = ") {
+            let rhs = t[eq + 3..].trim_start();
+            if rhs.starts_with("alloca ") {
+                return false;
+            }
+            if rhs.starts_with("call ") {
+                // Keep any call that isn't a known pure DXIL op.
+                let is_pure_dxop = rhs.contains("@dx.op.createHandle")
+                    || rhs.contains("@dx.op.createHandleFromBinding")
+                    || rhs.contains("@dx.op.annotateHandle")
+                    || rhs.contains("@dx.op.loadInput.")
+                    || rhs.contains("@dx.op.cbufferLoadLegacy.")
+                    || rhs.contains("@dx.op.rawBufferLoad.")
+                    || rhs.contains("@dx.op.bufferLoad.")
+                    || rhs.contains("@dx.op.sample")
+                    || rhs.contains("@dx.op.textureLoad")
+                    || rhs.contains("@dx.op.threadId")
+                    || rhs.contains("@dx.op.groupId")
+                    || rhs.contains("@dx.op.flattenedThreadIdInGroup")
+                    || rhs.contains("@dx.op.unary.")
+                    || rhs.contains("@dx.op.binary.")
+                    || rhs.contains("@dx.op.tertiary.")
+                    || rhs.contains("@dx.op.dot")
+                    || rhs.contains("@dx.op.isSpecialFloat.")
+                    || rhs.contains("@dx.op.legacyF32ToF16")
+                    || rhs.contains("@dx.op.legacyF16ToF32");
+                return !is_pure_dxop;
+            }
+            return false;
+        }
+        // Void calls (`storeOutput`, `barrier`, `rawBufferStore`, etc.)
+        true
+    };
+
+    // First check if `@main()` uses unnamed numeric values/labels; renaming them
+    // to `%emu.vN` / `emu.lN` prevents LLVM 3.7 implicit-slot renumbering when
+    // dead instructions are removed.
+    let is_digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    let mut main_lines: Vec<String> = lines[start + 1..end].to_vec();
+    let mut num_labels: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut num_vals: std::collections::HashSet<String> = std::collections::HashSet::new();
+    for ln in &main_lines {
+        if let Some(rest) = ln.strip_prefix("; <label>:") {
+            let dig_end = rest
+                .bytes()
+                .position(|b| !b.is_ascii_digit())
+                .unwrap_or(rest.len());
+            if dig_end > 0 {
+                num_labels.insert(rest[..dig_end].to_string());
+            }
+        } else {
+            let t = ln.trim_start();
+            if let Some(after_pct) = t.strip_prefix('%') {
+                if let Some(eq) = after_pct.find(" = ") {
+                    let name = after_pct[..eq].trim();
+                    if is_digits(name) {
+                        num_vals.insert(name.to_string());
+                    }
+                }
+            }
+        }
+    }
+    if !num_labels.is_empty() || !num_vals.is_empty() {
+        let rewrite_num_tokens = |s: &str,
+                                  num_labels: &std::collections::HashSet<String>,
+                                  num_vals: &std::collections::HashSet<String>|
+         -> String {
+            let mut res = String::with_capacity(s.len() + 16);
+            let bytes = s.as_bytes();
+            let mut i = 0;
+            while i < bytes.len() {
+                if bytes[i] == b'%' {
+                    let mut j = i + 1;
+                    while j < bytes.len() && bytes[j].is_ascii_digit() {
+                        j += 1;
+                    }
+                    let next_is_ident = j < bytes.len()
+                        && (bytes[j].is_ascii_alphanumeric()
+                            || bytes[j] == b'.'
+                            || bytes[j] == b'_'
+                            || bytes[j] == b'$');
+                    if j > i + 1 && !next_is_ident {
+                        let num = &s[i + 1..j];
+                        if num_labels.contains(num) {
+                            res.push_str("%emu.l");
+                            res.push_str(num);
+                            i = j;
+                            continue;
+                        }
+                        if num_vals.contains(num) {
+                            res.push_str("%emu.v");
+                            res.push_str(num);
+                            i = j;
+                            continue;
+                        }
+                    }
+                }
+                let ch = s[i..].chars().next().unwrap();
+                res.push(ch);
+                i += ch.len_utf8();
+            }
+            res
+        };
+        for ln in &mut main_lines {
+            if let Some(rest) = ln.strip_prefix("; <label>:") {
+                let dig_end = rest
+                    .bytes()
+                    .position(|b| !b.is_ascii_digit())
+                    .unwrap_or(rest.len());
+                if dig_end > 0 {
+                    let num = &rest[..dig_end];
+                    *ln = format!("emu.l{num}:");
+                    continue;
+                }
+            }
+            // Split off trailing comment if any before rewriting `%N` tokens.
+            let (code, comment) = match ln.find(';') {
+                Some(p) => (&ln[..p], &ln[p..]),
+                None => (ln.as_str(), ""),
+            };
+            let new_code = rewrite_num_tokens(code, &num_labels, &num_vals);
+            *ln = format!("{new_code}{comment}");
+        }
+    }
+
+    let mut def_line: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    for (idx, ln) in main_lines.iter().enumerate() {
+        if let Some(lhs) = def_lhs(ln) {
+            def_line.insert(lhs, idx);
+        }
+    }
+
+    let mut live = vec![false; main_lines.len()];
+    let mut worklist: Vec<usize> = Vec::new();
+    for (idx, ln) in main_lines.iter().enumerate() {
+        if is_side_effect_or_control(ln) {
+            live[idx] = true;
+            worklist.push(idx);
+        }
+    }
+
+    let mut uses = Vec::new();
+    while let Some(idx) = worklist.pop() {
+        uses.clear();
+        let ln = &main_lines[idx];
+        let rhs = if let Some(eq) = ln.find(" = ") {
+            &ln[eq + 3..]
+        } else {
+            ln.as_str()
+        };
+        collect_ssa_uses(rhs, &mut uses);
+        for u in &uses {
+            if let Some(&didx) = def_line.get(u) {
+                if !live[didx] {
+                    live[didx] = true;
+                    worklist.push(didx);
+                }
+            }
+        }
+    }
+
+    let mut out = Vec::with_capacity(lines.len());
+    out.extend_from_slice(&lines[..=start]);
+    for (i, ln) in main_lines.into_iter().enumerate() {
+        if live[i] {
+            out.push(ln);
+        }
+    }
+    out.extend_from_slice(&lines[end..]);
+    out
 }
 
 // ---------------------------------------------------------------------------

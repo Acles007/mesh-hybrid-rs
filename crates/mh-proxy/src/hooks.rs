@@ -355,6 +355,8 @@ unsafe fn make_emu_cl_ops(cl: *mut c_void) -> EmuClOps {
         draw_instanced: None,
         execute_indirect: None,
         copy_buffer_region: None,
+        end_query: None,
+        resolve_query_data: None,
         create_buffer: None,
         create_command_signature: None,
         create_compute_pso: None,
@@ -398,6 +400,14 @@ unsafe fn make_emu_cl_ops(cl: *mut c_void) -> EmuClOps {
             draw_instanced: orig_fn(&T_CL_DRAW_INSTANCED, cl),
             execute_indirect: orig_fn(&T_CL_EXECUTE_INDIRECT, cl),
             copy_buffer_region: orig_fn(&T_CL_COPY_BUFFER_REGION, cl),
+            end_query: orig_fn(&T_CL_END_QUERY, cl).or_else(|| {
+                let gcl = cl as *mut ID3D12GraphicsCommandList;
+                Some((*(*gcl).vtbl).end_query)
+            }),
+            resolve_query_data: orig_fn(&T_CL_RESOLVE_QUERY_DATA, cl).or_else(|| {
+                let gcl = cl as *mut ID3D12GraphicsCommandList;
+                Some((*(*gcl).vtbl).resolve_query_data)
+            }),
             create_buffer: Some(orig_emu_create_buffer),
             create_command_signature: Some(orig_emu_create_command_signature),
             create_compute_pso: Some(orig_emu_create_compute_pso),
@@ -1576,6 +1586,7 @@ unsafe extern "system" fn hk_dev_create_srv(
     desc: *const c_void,
     dest: D3D12CpuDescriptorHandle,
 ) {
+    mh_emu::notify_descriptor_mutated();
     // SAFETY: `self_` is a live `ID3D12Device`.
     if let Some(o) = unsafe { orig_fn::<FnDevCreateSrv>(&T_DEV_CREATE_SRV, self_ as *mut _) } {
         // SAFETY: Passthrough to original COM method.
@@ -1590,11 +1601,39 @@ unsafe extern "system" fn hk_dev_create_uav(
     desc: *const c_void,
     dest: D3D12CpuDescriptorHandle,
 ) {
+    mh_emu::notify_descriptor_mutated();
     // SAFETY: `self_` is a live `ID3D12Device`.
     if let Some(o) = unsafe { orig_fn::<FnDevCreateUav>(&T_DEV_CREATE_UAV, self_ as *mut _) } {
         // SAFETY: Passthrough to original COM method.
         unsafe { o(self_, res, counter, desc, dest) };
     }
+}
+
+#[inline]
+unsafe fn track_created_buffer_if_any(
+    hp: *const D3D12HeapProperties,
+    dim: u32,
+    width: u64,
+    hr: HRESULT,
+    pp_res: *mut *mut c_void,
+) {
+    if hr < 0 || pp_res.is_null() || dim != D3D12_RESOURCE_DIMENSION_BUFFER || width == 0 {
+        return;
+    }
+    // SAFETY: `pp_res` points to a valid newly-created `ID3D12Resource*`.
+    let raw = unsafe { *pp_res } as *mut ID3D12Resource;
+    if raw.is_null() {
+        return;
+    }
+    // SAFETY: `raw` is a live buffer resource.
+    let va = unsafe { ((*(*raw).vtbl).get_gpu_virtual_address)(raw) };
+    let is_upload = if !hp.is_null() {
+        // SAFETY: `hp` is a valid `D3D12HeapProperties*`.
+        unsafe { (*hp).typ == mh_d3d12_raw::types::D3D12_HEAP_TYPE_UPLOAD }
+    } else {
+        false
+    };
+    mh_emu::register_tracked_buffer(raw as usize, va, width, is_upload);
 }
 
 unsafe extern "system" fn hk_dev_create_committed_resource(
@@ -1612,7 +1651,14 @@ unsafe extern "system" fn hk_dev_create_committed_resource(
         return E_FAIL;
     };
     // SAFETY: Passthrough to original COM method.
-    unsafe { o(self_, hp, hf, desc, state, clear, riid, pp_res) }
+    let hr = unsafe { o(self_, hp, hf, desc, state, clear, riid, pp_res) };
+    if !desc.is_null() {
+        // SAFETY: `desc` is readable.
+        let (dim, w) = unsafe { ((*desc).dimension, (*desc).width) };
+        // SAFETY: `hr` and `pp_res` come from `o`.
+        unsafe { track_created_buffer_if_any(hp, dim, w, hr, pp_res) };
+    }
+    hr
 }
 
 unsafe extern "system" fn hk_dev_create_committed_resource1(
@@ -1631,7 +1677,14 @@ unsafe extern "system" fn hk_dev_create_committed_resource1(
         return E_FAIL;
     };
     // SAFETY: Passthrough to original COM method.
-    unsafe { o(self_, hp, hf, desc, state, clear, session, riid, pp_res) }
+    let hr = unsafe { o(self_, hp, hf, desc, state, clear, session, riid, pp_res) };
+    if !desc.is_null() {
+        // SAFETY: `desc` is readable.
+        let (dim, w) = unsafe { ((*desc).dimension, (*desc).width) };
+        // SAFETY: `hr` and `pp_res` come from `o`.
+        unsafe { track_created_buffer_if_any(hp, dim, w, hr, pp_res) };
+    }
+    hr
 }
 
 unsafe extern "system" fn hk_dev_create_committed_resource2(
@@ -1650,7 +1703,14 @@ unsafe extern "system" fn hk_dev_create_committed_resource2(
         return E_FAIL;
     };
     // SAFETY: Passthrough to original COM method.
-    unsafe { o(self_, hp, hf, desc, state, clear, session, riid, pp_res) }
+    let hr = unsafe { o(self_, hp, hf, desc, state, clear, session, riid, pp_res) };
+    if !desc.is_null() {
+        // SAFETY: `desc` is readable.
+        let (dim, w) = unsafe { ((*desc).dimension, (*desc).width) };
+        // SAFETY: `hr` and `pp_res` come from `o`.
+        unsafe { track_created_buffer_if_any(hp, dim, w, hr, pp_res) };
+    }
+    hr
 }
 
 unsafe extern "system" fn hk_dev_create_placed_resource(
@@ -2024,6 +2084,7 @@ unsafe extern "system" fn hk_cl_copy_buffer_region(
 ) {
     // SAFETY: Flush pending dispatches before copy.
     unsafe { maybe_flush_pending(self_) };
+    mh_emu::notify_resource_mutated(dst as usize);
     // SAFETY: `self_` is a live command list.
     if let Some(o) =
         unsafe { orig_fn::<FnClCopyBufferRegion>(&T_CL_COPY_BUFFER_REGION, self_ as *mut _) }
@@ -2060,6 +2121,7 @@ unsafe extern "system" fn hk_cl_copy_resource(
 ) {
     // SAFETY: Flush pending dispatches before copy.
     unsafe { maybe_flush_pending(self_) };
+    mh_emu::notify_resource_mutated(dst as usize);
     // SAFETY: `self_` is a live command list.
     if let Some(o) = unsafe { orig_fn::<FnClCopyResource>(&T_CL_COPY_RESOURCE, self_ as *mut _) } {
         // SAFETY: Passthrough to original COM method.
@@ -2449,6 +2511,30 @@ unsafe extern "system" fn hk_cl_resource_barrier(
 ) {
     // SAFETY: Flush pending dispatches before game resource barriers.
     unsafe { maybe_flush_pending(self_) };
+    if num > 0 && !barriers.is_null() {
+        // SAFETY: Caller guarantees `barriers` holds `num` readable entries.
+        let slice = unsafe { core::slice::from_raw_parts(barriers, num as usize) };
+        for b in slice {
+            match b.typ {
+                mh_d3d12_raw::types::D3D12_RESOURCE_BARRIER_TYPE_UAV => {
+                    // SAFETY: `typ == UAV` selects `uav` union member.
+                    let res = unsafe { b.data.uav.p_resource };
+                    mh_emu::notify_resource_mutated(res as usize);
+                }
+                mh_d3d12_raw::types::D3D12_RESOURCE_BARRIER_TYPE_TRANSITION => {
+                    // SAFETY: `typ == TRANSITION` selects `transition` union member.
+                    let tr = unsafe { &b.data.transition };
+                    const MUTABLE_STATES: u32 =
+                        mh_d3d12_raw::types::D3D12_RESOURCE_STATE_UNORDERED_ACCESS
+                            | mh_d3d12_raw::types::D3D12_RESOURCE_STATE_COPY_DEST;
+                    if (tr.state_before & MUTABLE_STATES) != 0 {
+                        mh_emu::notify_resource_mutated(tr.p_resource as usize);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
     // SAFETY: `self_` is a live command list.
     if let Some(o) =
         unsafe { orig_fn::<FnClResourceBarrier>(&T_CL_RESOURCE_BARRIER, self_ as *mut _) }

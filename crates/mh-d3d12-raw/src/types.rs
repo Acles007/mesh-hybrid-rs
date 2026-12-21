@@ -250,6 +250,23 @@ pub const D3D12_COMMAND_LIST_FLAG_NONE: D3D12CommandListFlags = 0;
 pub type D3D12FenceFlags = u32;
 pub const D3D12_FENCE_FLAG_NONE: D3D12FenceFlags = 0;
 
+pub type D3D12QueryHeapType = u32;
+pub const D3D12_QUERY_HEAP_TYPE_OCCLUSION: D3D12QueryHeapType = 0;
+pub const D3D12_QUERY_HEAP_TYPE_TIMESTAMP: D3D12QueryHeapType = 1;
+
+pub type D3D12QueryType = u32;
+pub const D3D12_QUERY_TYPE_OCCLUSION: D3D12QueryType = 0;
+pub const D3D12_QUERY_TYPE_BINARY_OCCLUSION: D3D12QueryType = 1;
+pub const D3D12_QUERY_TYPE_TIMESTAMP: D3D12QueryType = 2;
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct D3D12QueryHeapDesc {
+    pub typ: D3D12QueryHeapType,
+    pub count: u32,
+    pub node_mask: u32,
+}
+
 pub type D3D12DescriptorRangeType = u32;
 pub const D3D12_DESCRIPTOR_RANGE_TYPE_SRV: D3D12DescriptorRangeType = 0;
 pub const D3D12_DESCRIPTOR_RANGE_TYPE_UAV: D3D12DescriptorRangeType = 1;

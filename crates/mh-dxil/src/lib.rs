@@ -42,6 +42,7 @@ pub mod dxbc;
 pub mod ir;
 pub mod meta;
 pub mod pull_vs;
+pub mod static_topo;
 
 /// Converter ABI version aligned with `mh_abi::registry::CONVERT_ABI_CURRENT`.
 pub const CONVERT_ABI_CURRENT: u32 = mh_abi::registry::CONVERT_ABI_CURRENT;
@@ -107,6 +108,10 @@ pub use meta::{
 pub use pull_vs::{
     analyze_pull_vs_eligibility, analyze_pull_vs_eligibility_from_dxbc, convert_ms_to_pull_vs,
     convert_ms_to_pull_vs_from_dxbc, PullVsConvertResult, PullVsEligibility,
+};
+pub use static_topo::{
+    analyze_static_topology_eligibility, analyze_static_topology_eligibility_from_dxbc,
+    StaticTopologyInfo,
 };
 
 #[cfg(test)]

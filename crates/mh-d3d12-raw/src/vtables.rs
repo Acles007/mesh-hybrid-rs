@@ -18,7 +18,8 @@ use crate::types::{
     D3D12DescriptorHeapDesc, D3D12DescriptorHeapType, D3D12Feature, D3D12FenceFlags,
     D3D12GpuDescriptorHandle, D3D12GpuVirtualAddress, D3D12HeapDesc, D3D12HeapFlags,
     D3D12HeapProperties, D3D12IndexBufferView, D3D12MeasurementsAction,
-    D3D12PipelineStateStreamDesc, D3D12PrimitiveTopology, D3D12Range, D3D12Rect,
+    D3D12PipelineStateStreamDesc, D3D12PrimitiveTopology, D3D12QueryHeapDesc, D3D12QueryType,
+    D3D12Range, D3D12Rect,
     D3D12ResourceDesc, D3D12ResourceDesc1, D3D12ResourceStates, D3D12VertexBufferView,
     D3D12VersionedRootSignatureDesc, D3DFeatureLevel, D3DRootSignatureVersion, DxgiAdapterDesc,
     Luid,
@@ -50,6 +51,7 @@ com_iface!(ID3D12Heap, ID3D12HeapVtbl);
 com_iface!(ID3D12DescriptorHeap, ID3D12DescriptorHeapVtbl);
 com_iface!(ID3D12CommandSignature, ID3D12CommandSignatureVtbl);
 com_iface!(ID3D12Fence, ID3D12FenceVtbl);
+com_iface!(ID3D12QueryHeap, ID3D12PageableVtbl);
 com_iface!(
     ID3D12VersionedRootSignatureDeserializer,
     ID3D12VersionedRootSignatureDeserializerVtbl
@@ -354,7 +356,12 @@ pub struct ID3D12DeviceVtbl {
     ) -> HRESULT, // 36
     pub get_device_removed_reason: OpaqueSlot, // 37
     pub get_copyable_footprints: OpaqueSlot, // 38
-    pub create_query_heap: OpaqueSlot, // 39
+    pub create_query_heap: unsafe extern "system" fn(
+        this: *mut ID3D12Device,
+        p_desc: *const D3D12QueryHeapDesc,
+        riid: *const GUID,
+        ppv_heap: *mut *mut c_void,
+    ) -> HRESULT, // 39
     pub set_stable_power_state: OpaqueSlot, // 40
     pub create_command_signature: unsafe extern "system" fn(
         this: *mut ID3D12Device,
@@ -689,8 +696,21 @@ pub struct ID3D12GraphicsCommandListVtbl {
     ), // 50
     pub discard_resource: OpaqueSlot, // 51
     pub begin_query: OpaqueSlot, // 52
-    pub end_query: OpaqueSlot, // 53
-    pub resolve_query_data: OpaqueSlot, // 54
+    pub end_query: unsafe extern "system" fn(
+        this: *mut ID3D12GraphicsCommandList,
+        p_query_heap: *mut ID3D12QueryHeap,
+        typ: D3D12QueryType,
+        index: u32,
+    ), // 53
+    pub resolve_query_data: unsafe extern "system" fn(
+        this: *mut ID3D12GraphicsCommandList,
+        p_query_heap: *mut ID3D12QueryHeap,
+        typ: D3D12QueryType,
+        start_index: u32,
+        num_queries: u32,
+        p_destination_buffer: *mut ID3D12Resource,
+        aligned_destination_buffer_offset: u64,
+    ), // 54
     pub set_predication: OpaqueSlot, // 55
     pub set_marker: OpaqueSlot, // 56
     pub begin_event: OpaqueSlot, // 57
@@ -787,7 +807,10 @@ pub struct ID3D12CommandQueueVtbl {
         p_fence: *mut c_void,
         value: u64,
     ) -> HRESULT, // 15
-    pub get_timestamp_frequency: OpaqueSlot, // 16
+    pub get_timestamp_frequency: unsafe extern "system" fn(
+        this: *mut ID3D12CommandQueue,
+        p_frequency: *mut u64,
+    ) -> HRESULT, // 16
     pub get_clock_calibration: OpaqueSlot, // 17
     pub get_desc: OpaqueSlot, // 18
 }

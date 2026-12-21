@@ -1,4 +1,4 @@
-﻿#requires -Version 5.1
+#requires -Version 5.1
 <#
 run_hito3_benchmark.ps1 — Reproducible end-to-end benchmark for mesh-hybrid-rs (Hito 3 / Hito 4 / Hito 5A / Hito 5B v0.9.0).
 
@@ -255,6 +255,8 @@ function Get-CaptureSummary {
         dxil_parse_count = 0
         fused_dispatches = 0
         max_fused_batch = 0
+        topo_cache_hits = 0
+        topo_cache_misses = 0
         hit_count = 0
         hit_pso_cache = 0
         hit_pipeline_lib = 0
@@ -286,6 +288,8 @@ function Get-CaptureSummary {
             if ($msg -match 'emu: meta_index cargado') { $res.loaded_meta_index = $true }
             if ($msg -match 'emu: meta_index hit') { $res.meta_index_hits++ }
             if ($msg -match 'ConvertMeshShader ok=') { $res.dxil_parse_count++ }
+            if ($msg -match 'topo_cache=hit') { $res.topo_cache_hits++ }
+            if ($msg -match 'topo_cache=miss') { $res.topo_cache_misses++ }
             if ($msg -match 'fused=1') { $res.fused_dispatches++ }
             if ($msg -match 'emu: barrier_fusion flush batch=(\d+)') {
                 $bsz = [int]$Matches[1]
@@ -553,7 +557,7 @@ $cacheRsDir = Join-Path $WorkDir 'cache_rs'
 $cacheCppDir = Join-Path $WorkDir 'cache_cpp'
 foreach ($pair in @(
     @{ Name = 'rs';  Exe = $RsWarmerExe;  Out = $cacheRsDir;  Inputs = $warmInputsRs;  ExpectedPsos = 80; SidecarRs = $RustSidecarRsSrc;  SidecarSh = $RustSidecarShSrc },
-    @{ Name = 'cpp'; Exe = $CppWarmerExe; Out = $cacheCppDir; Inputs = $warmInputsCpp; ExpectedPsos = 64; SidecarRs = $SidecarRsSrc;      SidecarSh = $SidecarShSrc }
+    @{ Name = 'cpp'; Exe = $CppWarmerExe; Out = $cacheCppDir; Inputs = $warmInputsCpp; ExpectedPsos = 80; SidecarRs = $SidecarRsSrc;      SidecarSh = $SidecarShSrc }
 )) {
     $wd = Join-Path $WorkDir ("warmer_" + $pair.Name)
     New-Item -ItemType Directory -Force -Path (Join-Path $wd 'D3D12'), $pair.Out, (Join-Path $pair.Out 'logs') | Out-Null
@@ -657,6 +661,7 @@ function Run-ThroughputMode {
         MESH_HYBRID_BARRIER_FUSION = $null
         MESH_HYBRID_TIER0 = $null
         MESH_HYBRID_PACKED_ATTR = $null
+        MESH_HYBRID_TOPO_CACHE = $null
         MESHEMU_NO_VS_MODE = $null
     }
 
@@ -706,10 +711,19 @@ function Run-ThroughputMode {
                 } else {
                     Assert-True ($wCap.variant_fast_count -ge 1) "$ModeName $($sp.Name) warmup missing variant=FAST"
                 }
+                # Hito 6: verify that each row exercises the path it claims.
+                if ($sp.ContainsKey('Env') -and $sp.Env -and $sp.Env.ContainsKey('MESH_HYBRID_TOPO_CACHE')) {
+                    $topoTouches = $wCap.topo_cache_hits + $wCap.topo_cache_misses
+                    if ($sp.Env['MESH_HYBRID_TOPO_CACHE'] -eq 'auto') {
+                        Assert-True ($topoTouches -ge 1) "$ModeName $($sp.Name) warmup expected topo_cache hit/miss events (Tier-0 Indexed), got 0"
+                    } else {
+                        Assert-True ($topoTouches -eq 0) "$ModeName $($sp.Name) warmup expected topo_cache=off (Dynamic) but saw $topoTouches topo events"
+                    }
+                }
             } else {
                 Assert-True ($wCap.variant_fallback_count -ge 1) "$ModeName $($sp.Name) warmup missing variant=FALLBACK"
             }
-            if ($RequireFusion -and $sp.Name -eq 'rs_fast') {
+            if ($RequireFusion -and $sp.Name -eq 'rs_dynamic') {
                 Assert-True ($wCap.fused_dispatches -ge 1) "$ModeName $($sp.Name) warmup expected fused_dispatches >= 1, got $($wCap.fused_dispatches)"
                 Assert-True ($wCap.max_fused_batch -ge $WarmupFrames) "$ModeName $($sp.Name) warmup expected max_fused_batch >= $WarmupFrames, got $($wCap.max_fused_batch)"
                 Write-Host ("        [probe] {0} {1}: fused={2} max_fused_batch={3}" -f $ModeName, $sp.Name, $wCap.fused_dispatches, $wCap.max_fused_batch)
@@ -820,24 +834,23 @@ function Run-ThroughputMode {
 $directSpecs = @(
     @{ Name = 'meshemu_vs';            Label = 'MeshEmu 0.3.1-beta VS-mode';                    Dll = $MeshEmuProxyDll; Kind = 'meshemu'; CacheMode = 'vs' },
     @{ Name = 'meshemu_fallback';      Label = 'MeshEmu 0.3.1-beta FALLBACK';                   Dll = $MeshEmuProxyDll; Kind = 'meshemu'; CacheMode = 'fallback' },
-    @{ Name = 'cpp_fallback';          Label = 'mesh-hybrid C++ v0.8.0 FALLBACK';               Dll = $CppProxyDll;     Kind = 'cpp';     CacheMode = 'fallback' },
-    @{ Name = 'cpp_fast';              Label = 'mesh-hybrid C++ v0.8.0 FAST_R16';               Dll = $CppProxyDll;     Kind = 'cpp';     CacheMode = 'fast' },
+    @{ Name = 'cpp_fallback';          Label = 'mesh-hybrid C++ (build local, Hito 8B) FALLBACK';               Dll = $CppProxyDll;     Kind = 'cpp';     CacheMode = 'fallback' },
+    @{ Name = 'cpp_fast';              Label = 'mesh-hybrid C++ (build local, Hito 8B) FAST_R16';               Dll = $CppProxyDll;     Kind = 'cpp';     CacheMode = 'fast' },
     @{ Name = 'rs_fallback';           Label = 'mesh-hybrid-rs Rust FALLBACK (packed FP16)';   Dll = $RsProxyDll;      Kind = 'rust';    CacheMode = 'fallback'; Env = @{ MESH_HYBRID_PACKED_ATTR = 'auto' } },
-    @{ Name = 'rs_fallback_unpacked';  Label = 'mesh-hybrid-rs Rust FALLBACK (packed off)';     Dll = $RsProxyDll;      Kind = 'rust';    CacheMode = 'fallback'; Env = @{ MESH_HYBRID_PACKED_ATTR = 'off' } },
-    @{ Name = 'rs_fast';               Label = 'mesh-hybrid-rs Rust FAST_R16 (Tier0 auto->FAST)'; Dll = $RsProxyDll;   Kind = 'rust';    CacheMode = 'fast';     Env = @{ MESH_HYBRID_TIER0 = 'auto' } },
-    @{ Name = 'rs_tier0';              Label = 'mesh-hybrid-rs Rust TIER0 pull-VS (force)';     Dll = $RsProxyDll;      Kind = 'rust';    CacheMode = 'fast';     Env = @{ MESH_HYBRID_TIER0 = 'force' } }
+    @{ Name = 'rs_tier0_indexed';      Label = 'mesh-hybrid-rs Rust Tier-0 Indexed (topo_cache=auto)'; Dll = $RsProxyDll; Kind = 'rust';    CacheMode = 'fast';     Env = @{ MESH_HYBRID_TIER0 = 'auto'; MESH_HYBRID_TOPO_CACHE = 'auto' } },
+    @{ Name = 'rs_dynamic';            Label = 'mesh-hybrid-rs Rust Dynamic (topo_cache=off)';         Dll = $RsProxyDll; Kind = 'rust';    CacheMode = 'fast';     Env = @{ MESH_HYBRID_TIER0 = 'auto'; MESH_HYBRID_TOPO_CACHE = 'off' } }
 )
 $indirectSpecs = @(
-    @{ Name = 'cpp_fallback'; Label = 'mesh-hybrid C++ v0.8.0 Indirect FALLBACK'; Dll = $CppProxyDll; Kind = 'cpp';  CacheMode = 'fallback' },
-    @{ Name = 'cpp_fast';     Label = 'mesh-hybrid C++ v0.8.0 Indirect FAST_R16'; Dll = $CppProxyDll; Kind = 'cpp';  CacheMode = 'fast' },
+    @{ Name = 'cpp_fallback'; Label = 'mesh-hybrid C++ (build local, Hito 8B) Indirect FALLBACK'; Dll = $CppProxyDll; Kind = 'cpp';  CacheMode = 'fallback' },
+    @{ Name = 'cpp_fast';     Label = 'mesh-hybrid C++ (build local, Hito 8B) Indirect FAST_R16'; Dll = $CppProxyDll; Kind = 'cpp';  CacheMode = 'fast' },
     @{ Name = 'rs_fallback';  Label = 'mesh-hybrid-rs Rust Indirect FALLBACK (packed FP16)'; Dll = $RsProxyDll; Kind = 'rust'; CacheMode = 'fallback'; Env = @{ MESH_HYBRID_PACKED_ATTR = 'auto' } },
     @{ Name = 'rs_fast';      Label = 'mesh-hybrid-rs Rust Indirect FAST_R16';    Dll = $RsProxyDll;  Kind = 'rust'; CacheMode = 'fast' }
 )
 $multiSpecs = @(
     @{ Name = 'meshemu_vs';       Label = 'MeshEmu 0.3.1-beta VS-mode';                 Dll = $MeshEmuProxyDll; Kind = 'meshemu'; CacheMode = 'vs' },
-    @{ Name = 'cpp_fast';         Label = 'mesh-hybrid C++ v0.8.0 FAST_R16';            Dll = $CppProxyDll;     Kind = 'cpp';     CacheMode = 'fast' },
-    @{ Name = 'rs_fast_nofusion'; Label = 'mesh-hybrid-rs Rust FAST_R16 (fusion=off)';  Dll = $RsProxyDll;      Kind = 'rust';    CacheMode = 'fast'; Env = @{ MESH_HYBRID_BARRIER_FUSION = 'off' } },
-    @{ Name = 'rs_fast';          Label = 'mesh-hybrid-rs Rust FAST_R16 (fusion=auto)'; Dll = $RsProxyDll;      Kind = 'rust';    CacheMode = 'fast'; Env = @{ MESH_HYBRID_BARRIER_FUSION = 'auto' } }
+    @{ Name = 'cpp_fast';         Label = 'mesh-hybrid C++ (build local, Hito 8B) FAST_R16';            Dll = $CppProxyDll;     Kind = 'cpp';     CacheMode = 'fast' },
+    @{ Name = 'rs_tier0_indexed'; Label = 'mesh-hybrid-rs Rust Tier-0 Indexed (topo_cache=auto)'; Dll = $RsProxyDll; Kind = 'rust'; CacheMode = 'fast'; Env = @{ MESH_HYBRID_BARRIER_FUSION = 'auto'; MESH_HYBRID_TOPO_CACHE = 'auto' } },
+    @{ Name = 'rs_dynamic';       Label = 'mesh-hybrid-rs Rust Dynamic (topo_cache=off, fusion=auto)'; Dll = $RsProxyDll; Kind = 'rust'; CacheMode = 'fast'; Env = @{ MESH_HYBRID_BARRIER_FUSION = 'auto'; MESH_HYBRID_TOPO_CACHE = 'off' } }
 )
 
 $resStandard = $null
@@ -877,7 +890,7 @@ $resAsMs = $null
 if (Test-SuiteWanted 'AsMs') {
 Write-Host '[6/8] AsMs (9x9, Amplification Shader cull ~49%) ...'
 $asSpecs = @(
-    @{ Name = 'cpp_asms'; Label = 'mesh-hybrid C++ v0.8.0 AS+MS'; Dll = $CppProxyDll; Kind = 'cpp' },
+    @{ Name = 'cpp_asms'; Label = 'mesh-hybrid C++ (build local, Hito 8B) AS+MS'; Dll = $CppProxyDll; Kind = 'cpp' },
     @{ Name = 'rs_asms';  Label = 'mesh-hybrid-rs Rust AS+MS';    Dll = $RsProxyDll;  Kind = 'rust' }
 )
 $asStates = @{}
@@ -974,8 +987,8 @@ function Run-ColdSuite {
     Write-Host ("      Suite {0}: PsoCount={1}, Repeats={2} procesos frescos ..." -f $SuiteName, $PsoCount, $NumRepeats)
     $specs = @(
         @{ Name = 'meshemu_cold';  Label = 'MeshEmu 0.3.1-beta VS-mode';              Dll = $MeshEmuProxyDll; Kind = 'meshemu'; UseCache = $false; Pc = ''; Pl = '' },
-        @{ Name = 'cpp_cold';      Label = 'mesh-hybrid C++ v0.8.0 (sin cache)';      Dll = $CppProxyDll;     Kind = 'cpp';     UseCache = $false; Pc = ''; Pl = '' },
-        @{ Name = 'cpp_prewarmed'; Label = 'mesh-hybrid C++ v0.8.0 (cache C++)';      Dll = $CppProxyDll;     Kind = 'cpp';     UseCache = $true;  Pc = (Join-Path $cacheCppDir 'pso_cache.bin'); Pl = (Join-Path $cacheCppDir 'pipeline_lib.bin') },
+        @{ Name = 'cpp_cold';      Label = 'mesh-hybrid C++ (build local, Hito 8B) (sin cache)';      Dll = $CppProxyDll;     Kind = 'cpp';     UseCache = $false; Pc = ''; Pl = '' },
+        @{ Name = 'cpp_prewarmed'; Label = 'mesh-hybrid C++ (build local, Hito 8B) (cache C++)';      Dll = $CppProxyDll;     Kind = 'cpp';     UseCache = $true;  Pc = (Join-Path $cacheCppDir 'pso_cache.bin'); Pl = (Join-Path $cacheCppDir 'pipeline_lib.bin') },
         @{ Name = 'rs_cold';       Label = 'mesh-hybrid-rs Rust (sin cache)';         Dll = $RsProxyDll;      Kind = 'rust';    UseCache = $false; Pc = ''; Pl = '' },
         @{ Name = 'rs_prewarmed';  Label = 'mesh-hybrid-rs Rust (100% Rust stack)';   Dll = $RsProxyDll;      Kind = 'rust';    UseCache = $true;  Pc = (Join-Path $cacheRsDir 'pso_cache.bin');  Pl = (Join-Path $cacheRsDir 'pipeline_lib.bin') }
     )
@@ -1169,9 +1182,9 @@ if ($null -ne $resAsMs)          { $modesOut['AsMs'] = $resAsMs }
 if ($null -ne $resCold1)         { $modesOut['ColdStart'] = $resCold1 }
 if ($null -ne $resCold16)        { $modesOut['ColdStartHeavy'] = $resCold16 }
 $results = [ordered]@{
-    schema = 'mesh-hybrid-rs-bench-v0900'
-    milestone = 'Hito 5B'
-    version = '0.9.0'
+    schema = 'mesh-hybrid-rs-bench-v0100'
+    milestone = 'Hito 6'
+    version = '0.10.0'
     generated_at_utc = (Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ')
     sanitized = $false
     host = [ordered]@{
@@ -1200,7 +1213,7 @@ $sanJson = Sanitize-Text -Text ($sanObj | ConvertTo-Json -Depth 20)
 Write-Utf8File -Path $sanPath -Text $sanJson
 
 $lines = New-Object System.Collections.Generic.List[string]
-$lines.Add('=== mesh-hybrid-rs v0.9.0 (Hito 5B) Benchmark Summary ===')
+$lines.Add('=== mesh-hybrid-rs v0.10.0 (Hito 6) Benchmark Summary ===')
 $lines.Add(("UTC: {0} | GPU: {1} (MeshShaderTier={2}, SM={3}) | CPUs: {4} | Agility: {5}" -f $results.generated_at_utc, $gpuCaps.adapter_name, $gpuCaps.MeshShaderTier, $gpuCaps.HighestShaderModel, [Environment]::ProcessorCount, $agilityVer))
 $lines.Add(("d3d12.dll: Rust={0} B (exports={1}) | C++={2} B (exports={3}) | MeshEmu={4} B" -f $binInfo.rust_d3d12_dll.bytes, $binInfo.rust_d3d12_dll.export_count, $binInfo.cpp_d3d12_dll.bytes, $binInfo.cpp_d3d12_dll.export_count, $binInfo.meshemu_d3d12_dll.bytes))
 $lines.Add(("Rust d3d12.dll imports: {0}" -f ($binInfo.rust_d3d12_dll.imports -join ', ')))

@@ -1433,6 +1433,27 @@ mod tests {
     use super::*;
 
     #[test]
+    fn fast_udiv_magic_exact_for_all_u16_dividends() {
+        assert_eq!(pack_fast_udiv_magic(0), 0);
+        assert_eq!(pack_fast_udiv_magic(65536), 0);
+        for d in [
+            1u32, 2, 3, 5, 7, 8, 9, 13, 14, 16, 27, 30, 31, 32, 63, 64, 65, 127, 128, 255, 256,
+            1000, 3264, 4097, 32767, 32768, 32769, 65534, 65535,
+        ] {
+            let packed = pack_fast_udiv_magic(d);
+            assert_ne!(packed, 0, "d={d}");
+            let m = packed & 0xF_FFFF;
+            let s = packed >> 20;
+            for g in 0u32..=32767 {
+                let q = g.wrapping_mul(m) >> s;
+                let r = g - q * d;
+                assert_eq!(q, g / d, "quotient mismatch for g={g} d={d}");
+                assert_eq!(r, g % d, "remainder mismatch for g={g} d={d}");
+            }
+        }
+    }
+
+    #[test]
     fn command_signature_validates_17_64_and_65_args() {
         // 17 args (16 root constants + DISPATCH_MESH)
         let mut args17: Vec<IndirectArgDescInput> = (0..16)
@@ -2000,8 +2021,15 @@ pub fn try_alloc_scratch_slot(
         return None;
     }
     let base = if index_only {
-        // Pack FAST (index-only) slots tightly so multi-dispatch batches stay L2-resident.
-        existing.last().map_or(0, |e| (e.idx_hi + 255) & !255)
+        // Pack FAST (index-only) slots tightly and cap batch working set to ~2 MiB
+        // so the generated index buffers stay resident in integrated-GPU L2 cache.
+        const BARRIER_FUSION_FAST_L2_BUDGET: u64 = 2 << 20;
+        let next = existing.last().map_or(0, |e| (e.idx_hi + 255) & !255);
+        if !existing.is_empty() && next.saturating_add(used_idx_bytes) > BARRIER_FUSION_FAST_L2_BUDGET
+        {
+            return None;
+        }
+        next
     } else {
         if used_idx_bytes > slot_stride {
             return None;
@@ -2067,4 +2095,26 @@ pub fn plan_cs_emission_order(keys: &[(u64, usize)], has_game_uav: bool) -> Vec<
     }
     order.sort_by_key(|&i| keys[i]);
     order
+}
+
+/// Packs exact 32-bit unsigned division magic `(shift << 20) | mul` for
+/// `0 <= g <= 32767` and `1 <= d <= 65535` (over 10× `K_MAX_FAST_GROUPS = 3264`).
+///
+/// Proof: let `sh = floor(log2(d))` (`0..=15`), `s = 16 + sh` (`16..=31`),
+/// and `m = ceil(2^s / d)` (`<= 65536`). Then `g * m <= 32767 * 65536 < 2^31`
+/// (never overflows `u32`), and `g * (m * d - 2^s) < g * d <= 32767 * 2^(sh+1)
+/// < 2^(16+sh) = 2^s`, so `(g.wrapping_mul(m) >> s) == g / d` for every
+/// `g in 0..=32767` and `d in 1..=65535`.
+///
+/// Returns `0` when `d == 0 || d > 65535` (signaling `udiv` fallback in VS).
+#[inline]
+pub fn pack_fast_udiv_magic(d: u32) -> u32 {
+    if d == 0 || d > 65535 {
+        return 0;
+    }
+    let sh = 31 - d.leading_zeros();
+    let s = 16 + sh;
+    let m = (1u64 << s).div_ceil(u64::from(d)) as u32;
+    debug_assert!(m <= 0x1_0000 && s <= 31);
+    (s << 20) | m
 }

@@ -133,6 +133,13 @@ pub struct ClState {
     pub pending_allocs: Vec<ScratchSlotAlloc>,
     pub pending_last_state_ver: u64,
     pub has_pending_dispatches: bool,
+
+    // Opt-in GPU timestamp profiling samples recorded on this CL (`MESH_HYBRID_PROFILE_GPU=1`).
+    // Tuple: (sample_slot, nx, ny, nz, fused)
+    pub prof_samples: Vec<(u32, u32, u32, u32, bool)>,
+
+    // Async readback slots for `TopologyCache` compaction live index counts.
+    pub topo_rb_slots: Vec<u32>,
 }
 
 static NEXT_CL_ID: AtomicU64 = AtomicU64::new(1);
@@ -181,6 +188,8 @@ impl ClState {
             pending_allocs: Vec::new(),
             pending_last_state_ver: 0,
             has_pending_dispatches: false,
+            prof_samples: Vec::new(),
+            topo_rb_slots: Vec::new(),
         }
     }
 
@@ -233,6 +242,8 @@ impl ClState {
         self.emu_touched_norm = false;
         self.emu_touched_draw_rec = false;
         self.clear_pending_dispatches();
+        self.prof_samples.clear();
+        self.topo_rb_slots.clear();
         self.emu_dirty_reset();
     }
 }

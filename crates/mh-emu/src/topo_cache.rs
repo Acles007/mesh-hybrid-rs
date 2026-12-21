@@ -1,0 +1,840 @@
+//! Persistent VRAM `TopologyCache` (`Tier-0 Indexed`) with LRU eviction,
+//! targeted invalidation, and deterministic GPU degenerate-triangle compaction.
+//!
+//! Controlled by:
+//! - `MESH_HYBRID_TOPO_CACHE=auto|off` (`auto` by default)
+//! - `MESH_HYBRID_TOPO_CACHE_MB=<N>` (default `64` MiB)
+
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, OnceLock};
+
+use mh_abi::mix64;
+use mh_d3d12_raw::vtables::{ID3D12PipelineState, ID3D12Resource, ID3D12RootSignature};
+use mh_d3d12_raw::ComPtr;
+
+use crate::root_sig::RsParamLayout;
+use crate::track::{BindState, RootArg};
+
+/// Default VRAM budget for persistent compacted index buffers (64 MiB).
+pub const DEFAULT_TOPO_CACHE_BYTES: u64 = 64 << 20;
+
+/// Minimum bytes accounted per cache entry (avoids infinite zero-size entries).
+const MIN_ENTRY_BYTES: u64 = 256;
+
+/// `D3D12_ROOT_PARAMETER_TYPE_*` constants used when mapping `(space, reg)` to root indices.
+const RP_TABLE: u32 = 0;
+const RP_CONSTS: u32 = 1;
+const RP_CBV: u32 = 2;
+const RP_SRV: u32 = 3;
+
+#[inline]
+pub fn topo_cache_enabled_from_env(val: Option<&str>) -> bool {
+    match val {
+        None => true,
+        Some(v) => {
+            let t = v.trim();
+            !(t.eq_ignore_ascii_case("off")
+                || t == "0"
+                || t.eq_ignore_ascii_case("false")
+                || t.eq_ignore_ascii_case("no"))
+        }
+    }
+}
+
+pub fn topo_cache_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        let val = std::env::var("MESH_HYBRID_TOPO_CACHE").ok();
+        topo_cache_enabled_from_env(val.as_deref())
+    })
+}
+
+pub fn topo_cache_budget_bytes() -> u64 {
+    static BUDGET: OnceLock<u64> = OnceLock::new();
+    *BUDGET.get_or_init(|| {
+        std::env::var("MESH_HYBRID_TOPO_CACHE_MB")
+            .ok()
+            .and_then(|s| s.trim().parse::<u64>().ok())
+            .filter(|&mb| mb > 0 && mb <= 2048)
+            .map(|mb| mb << 20)
+            .unwrap_or(DEFAULT_TOPO_CACHE_BYTES)
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Root parameter dependency mapping
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct TopoDeps {
+    pub eligible: bool,
+    pub srv_root_params: Vec<u32>,
+    pub cbv_root_params: Vec<u32>,
+    /// Root parameter indices of 32-bit root constants satisfying CBV bindings (e.g. `MeshInfo`).
+    pub const_root_params: Vec<u32>,
+    /// Root parameter indices of Descriptor Tables when a topology binding lives in a table.
+    pub table_root_params: Vec<u32>,
+    pub has_table_dep: bool,
+    pub uses_group_id: bool,
+    pub const_prim_count: Option<u32>,
+    pub max_verts: u32,
+    pub max_prims: u32,
+    /// `true` if `const_prim_count` is `Some(max_prims)` (zero degenerates guaranteed).
+    pub no_degenerates: bool,
+}
+
+/// Maps `StaticTopologyInfo` `(space, reg)` bindings to concrete root parameter indices
+/// in `rs_params`. If any required binding cannot be mapped cleanly to a direct SRV/CBV
+/// or descriptor table, returns `eligible = false` (conservative fallback to dynamic `FAST`).
+pub fn resolve_topo_deps(
+    info: &mh_dxil::StaticTopologyInfo,
+    rs_params: &[RsParamLayout],
+) -> TopoDeps {
+    if !info.eligible || info.max_verts == 0 || info.max_prims == 0 {
+        return TopoDeps::default();
+    }
+    let mut deps = TopoDeps {
+        eligible: true,
+        uses_group_id: info.uses_group_id,
+        const_prim_count: info.const_prim_count,
+        max_verts: info.max_verts,
+        max_prims: info.max_prims,
+        no_degenerates: info.const_prim_count == Some(info.max_prims),
+        ..Default::default()
+    };
+
+    let find_direct = |typ: u32, space: u32, reg: u32| -> Option<u32> {
+        rs_params
+            .iter()
+            .position(|p| p.typ == typ && p.space == space && p.shader_register == reg)
+            .map(|i| i as u32)
+    };
+    let table_params: Vec<u32> = rs_params
+        .iter()
+        .enumerate()
+        .filter(|(_, p)| p.typ == RP_TABLE)
+        .map(|(i, _)| i as u32)
+        .collect();
+
+    for &(space, reg) in &info.srv_bindings {
+        if let Some(rp) = find_direct(RP_SRV, space, reg) {
+            if !deps.srv_root_params.contains(&rp) {
+                deps.srv_root_params.push(rp);
+            }
+        } else if !table_params.is_empty() {
+            // Conservative: depend on all descriptor table root params when exact table range isn't stored.
+            deps.has_table_dep = true;
+            for &tp in &table_params {
+                if !deps.table_root_params.contains(&tp) {
+                    deps.table_root_params.push(tp);
+                }
+            }
+        } else {
+            return TopoDeps::default();
+        }
+    }
+
+    for &(space, reg) in &info.cbv_bindings {
+        if let Some(rp) = find_direct(RP_CBV, space, reg) {
+            if !deps.cbv_root_params.contains(&rp) {
+                deps.cbv_root_params.push(rp);
+            }
+        } else if let Some(rp) = find_direct(RP_CONSTS, space, reg) {
+            if !deps.const_root_params.contains(&rp) {
+                deps.const_root_params.push(rp);
+            }
+        } else if !table_params.is_empty() {
+            deps.has_table_dep = true;
+            for &tp in &table_params {
+                if !deps.table_root_params.contains(&tp) {
+                    deps.table_root_params.push(tp);
+                }
+            }
+        } else {
+            return TopoDeps::default();
+        }
+    }
+
+    deps.srv_root_params.sort_unstable();
+    deps.cbv_root_params.sort_unstable();
+    deps.const_root_params.sort_unstable();
+    deps.table_root_params.sort_unstable();
+    deps
+}
+
+// ---------------------------------------------------------------------------
+// Cache key & hashing
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct TopologyCacheKey {
+    pub pso_key: u64,
+    pub ox: u32,
+    pub oy: u32,
+    pub oz: u32,
+    pub nx: u32,
+    pub ny: u32,
+    pub nz: u32,
+    pub deps_hash: u64,
+}
+
+#[inline]
+fn fold(h: u64, v: u64) -> u64 {
+    mix64(h ^ mix64(v.wrapping_add(0x9E37_79B9_7F4A_7C15)))
+}
+
+/// Computes `(deps_hash, tracked_vas)` for the topology-affecting root args.
+/// Returns `None` if a topology-dependent CBV lives in an `UPLOAD` heap
+/// (which a game can mutate on CPU without `CopyBufferRegion` or barriers).
+pub fn build_topo_deps_key(
+    deps: &TopoDeps,
+    bs: &BindState,
+    is_upload_va: impl Fn(u64) -> bool,
+) -> Option<(u64, Vec<u64>)> {
+    let mut h = 0x517C_C1B7_2722_0A95u64;
+    let mut tracked_vas = Vec::with_capacity(deps.srv_root_params.len() + deps.cbv_root_params.len());
+
+    for &rp in &deps.srv_root_params {
+        match bs.args.get(rp as usize) {
+            Some(RootArg::Srv(va)) if *va != 0 => {
+                h = fold(h, (u64::from(rp) << 3) | 1);
+                h = fold(h, *va);
+                tracked_vas.push(*va);
+            }
+            _ => return None,
+        }
+    }
+    for &rp in &deps.cbv_root_params {
+        match bs.args.get(rp as usize) {
+            Some(RootArg::Cbv(va)) if *va != 0 => {
+                if is_upload_va(*va) {
+                    return None;
+                }
+                h = fold(h, (u64::from(rp) << 3) | 2);
+                h = fold(h, *va);
+                tracked_vas.push(*va);
+            }
+            _ => return None,
+        }
+    }
+    for &rp in &deps.const_root_params {
+        match bs.args.get(rp as usize) {
+            Some(RootArg::Consts(vals)) => {
+                h = fold(h, (u64::from(rp) << 3) | 4);
+                h = fold(h, vals.len() as u64);
+                for &v in vals {
+                    h = fold(h, u64::from(v));
+                }
+            }
+            _ => return None,
+        }
+    }
+    for &rp in &deps.table_root_params {
+        match bs.args.get(rp as usize) {
+            Some(RootArg::Table(hdl)) if *hdl != 0 => {
+                h = fold(h, (u64::from(rp) << 3) | 3);
+                h = fold(h, *hdl);
+            }
+            _ => return None,
+        }
+    }
+    Some((h, tracked_vas))
+}
+
+// ---------------------------------------------------------------------------
+// Global lock-free/low-overhead invalidation bus (fed by `hooks.rs`)
+// ---------------------------------------------------------------------------
+
+#[derive(Default)]
+struct GlobalInvQueue {
+    buffers: HashMap<usize, (u64, u64, bool)>,
+    pending_ranges: Vec<(u64, u64)>,
+    pending_psos: Vec<u64>,
+}
+
+fn inv_queue() -> &'static Mutex<GlobalInvQueue> {
+    static Q: OnceLock<Mutex<GlobalInvQueue>> = OnceLock::new();
+    Q.get_or_init(|| Mutex::new(GlobalInvQueue::default()))
+}
+
+static GLOBAL_ALL_GEN: AtomicU64 = AtomicU64::new(0);
+static GLOBAL_DESC_GEN: AtomicU64 = AtomicU64::new(0);
+static GLOBAL_TABLE_BUF_GEN: AtomicU64 = AtomicU64::new(0);
+static GLOBAL_PENDING_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// Records a newly created buffer's GPU VA range and heap type.
+pub fn register_tracked_buffer(res_ptr: usize, gpu_va: u64, size_bytes: u64, is_upload_heap: bool) {
+    if res_ptr == 0 || gpu_va == 0 || size_bytes == 0 {
+        return;
+    }
+    if let Ok(mut q) = inv_queue().lock() {
+        q.buffers.insert(res_ptr, (gpu_va, size_bytes, is_upload_heap));
+    }
+}
+
+/// Checks if a GPU virtual address belongs to a tracked `UPLOAD`-heap buffer.
+pub fn is_upload_heap_va(va: u64) -> bool {
+    if va == 0 {
+        return false;
+    }
+    let Ok(q) = inv_queue().lock() else {
+        return true; // fail-safe: treat as upload if lock poisoned
+    };
+    q.buffers
+        .values()
+        .any(|&(base, size, is_upload)| is_upload && va >= base && va < base.saturating_add(size))
+}
+
+/// Notifies the topology cache that a game resource may have been mutated
+/// (via `CopyBufferRegion`, `CopyResource`, UAV barrier, or transition from
+/// `UNORDERED_ACCESS`/`COPY_DEST`). Passing `res_ptr == 0` invalidates all.
+pub fn notify_resource_mutated(res_ptr: usize) {
+    if !topo_cache_enabled() {
+        return;
+    }
+    if res_ptr == 0 {
+        GLOBAL_ALL_GEN.fetch_add(1, Ordering::Release);
+        GLOBAL_TABLE_BUF_GEN.fetch_add(1, Ordering::Release);
+        GLOBAL_PENDING_SEQ.fetch_add(1, Ordering::Release);
+        return;
+    }
+    if let Ok(mut q) = inv_queue().lock() {
+        if let Some(&(va, size, _)) = q.buffers.get(&res_ptr) {
+            q.pending_ranges.push((va, size));
+            GLOBAL_TABLE_BUF_GEN.fetch_add(1, Ordering::Release);
+            GLOBAL_PENDING_SEQ.fetch_add(1, Ordering::Release);
+        } else {
+            // Unknown resource mutated (e.g. created before tracking): conservatively
+            // bump table_buf_gen so table-backed entries refresh without hurting direct SRV caches.
+            GLOBAL_TABLE_BUF_GEN.fetch_add(1, Ordering::Release);
+        }
+    }
+}
+
+/// Notifies the topology cache that a shader resource / UAV descriptor was created or updated.
+pub fn notify_descriptor_mutated() {
+    if !topo_cache_enabled() {
+        return;
+    }
+    GLOBAL_DESC_GEN.fetch_add(1, Ordering::Release);
+}
+
+/// Notifies the topology cache that a PSO key was released/unregistered.
+pub fn notify_pso_released(pso_key: u64) {
+    if pso_key == 0 || !topo_cache_enabled() {
+        return;
+    }
+    if let Ok(mut q) = inv_queue().lock() {
+        q.pending_psos.push(pso_key);
+        GLOBAL_PENDING_SEQ.fetch_add(1, Ordering::Release);
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct InvSnapshot {
+    pub all_gen: u64,
+    pub desc_gen: u64,
+    pub table_buf_gen: u64,
+}
+
+pub fn current_inv_snapshot() -> InvSnapshot {
+    InvSnapshot {
+        all_gen: GLOBAL_ALL_GEN.load(Ordering::Acquire),
+        desc_gen: GLOBAL_DESC_GEN.load(Ordering::Acquire),
+        table_buf_gen: GLOBAL_TABLE_BUF_GEN.load(Ordering::Acquire),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Generic LRU + Invalidation Cache Store (pure, unit-testable without GPU)
+// ---------------------------------------------------------------------------
+
+struct StoreEntry<V> {
+    value: V,
+    tracked_vas: Vec<u64>,
+    has_table_dep: bool,
+    created_desc_gen: u64,
+    created_table_buf_gen: u64,
+    byte_size: u64,
+    last_used_tick: u64,
+}
+
+pub struct TopoCacheStore<V> {
+    entries: HashMap<TopologyCacheKey, StoreEntry<V>>,
+    max_bytes: u64,
+    total_bytes: u64,
+    tick: u64,
+    seen_all_gen: u64,
+    seen_pending_seq: u64,
+    pub hits: u64,
+    pub misses: u64,
+    pub evictions: u64,
+    pub invalidations: u64,
+}
+
+impl<V> TopoCacheStore<V> {
+    pub fn new(max_bytes: u64) -> Self {
+        Self {
+            entries: HashMap::new(),
+            max_bytes: max_bytes.max(MIN_ENTRY_BYTES),
+            total_bytes: 0,
+            tick: 0,
+            seen_all_gen: GLOBAL_ALL_GEN.load(Ordering::Acquire),
+            seen_pending_seq: GLOBAL_PENDING_SEQ.load(Ordering::Acquire),
+            hits: 0,
+            misses: 0,
+            evictions: 0,
+            invalidations: 0,
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    pub fn total_bytes(&self) -> u64 {
+        self.total_bytes
+    }
+
+    pub fn sync_global_invalidations(&mut self) {
+        let all_gen = GLOBAL_ALL_GEN.load(Ordering::Acquire);
+        if all_gen != self.seen_all_gen {
+            self.seen_all_gen = all_gen;
+            self.invalidate_all();
+        }
+        let seq = GLOBAL_PENDING_SEQ.load(Ordering::Acquire);
+        if seq != self.seen_pending_seq {
+            self.seen_pending_seq = seq;
+            let (ranges, psos) = if let Ok(mut q) = inv_queue().lock() {
+                (
+                    core::mem::take(&mut q.pending_ranges),
+                    core::mem::take(&mut q.pending_psos),
+                )
+            } else {
+                (Vec::new(), Vec::new())
+            };
+            for (va, size) in ranges {
+                self.invalidate_va_range(va, size);
+            }
+            for pk in psos {
+                self.invalidate_pso(pk);
+            }
+        }
+    }
+
+    pub fn get_mut(&mut self, key: &TopologyCacheKey) -> Option<&mut V> {
+        let desc_gen = GLOBAL_DESC_GEN.load(Ordering::Acquire);
+        let tb_gen = GLOBAL_TABLE_BUF_GEN.load(Ordering::Acquire);
+        if let Some(e) = self.entries.get(key) {
+            if e.has_table_dep
+                && (e.created_desc_gen != desc_gen || e.created_table_buf_gen != tb_gen)
+            {
+                let removed = self.entries.remove(key).unwrap();
+                self.total_bytes = self.total_bytes.saturating_sub(removed.byte_size);
+                self.invalidations += 1;
+                self.misses += 1;
+                return None;
+            }
+        }
+        if let Some(e) = self.entries.get_mut(key) {
+            self.tick = self.tick.wrapping_add(1);
+            e.last_used_tick = self.tick;
+            self.hits += 1;
+            Some(&mut e.value)
+        } else {
+            self.misses += 1;
+            None
+        }
+    }
+
+    pub fn insert(
+        &mut self,
+        key: TopologyCacheKey,
+        value: V,
+        tracked_vas: Vec<u64>,
+        has_table_dep: bool,
+        byte_size: u64,
+        inv: InvSnapshot,
+    ) {
+        let cost = byte_size.max(MIN_ENTRY_BYTES);
+        if let Some(old) = self.entries.remove(&key) {
+            self.total_bytes = self.total_bytes.saturating_sub(old.byte_size);
+        }
+        while self.total_bytes.saturating_add(cost) > self.max_bytes && !self.entries.is_empty() {
+            let lru_key = self
+                .entries
+                .iter()
+                .min_by_key(|(_, e)| e.last_used_tick)
+                .map(|(k, _)| *k);
+            if let Some(k) = lru_key {
+                if let Some(ev) = self.entries.remove(&k) {
+                    self.total_bytes = self.total_bytes.saturating_sub(ev.byte_size);
+                    self.evictions += 1;
+                }
+            } else {
+                break;
+            }
+        }
+        if cost > self.max_bytes {
+            return;
+        }
+        self.tick = self.tick.wrapping_add(1);
+        self.total_bytes = self.total_bytes.saturating_add(cost);
+        self.entries.insert(
+            key,
+            StoreEntry {
+                value,
+                tracked_vas,
+                has_table_dep,
+                created_desc_gen: inv.desc_gen,
+                created_table_buf_gen: inv.table_buf_gen,
+                byte_size: cost,
+                last_used_tick: self.tick,
+            },
+        );
+    }
+
+    pub fn invalidate_va_range(&mut self, va: u64, size: u64) {
+        let end = va.saturating_add(size.max(1));
+        let before = self.entries.len();
+        let mut freed = 0u64;
+        self.entries.retain(|_, e| {
+            let hit = e.tracked_vas.iter().any(|&t| t >= va && t < end);
+            if hit {
+                freed = freed.saturating_add(e.byte_size);
+            }
+            !hit
+        });
+        let removed = before.saturating_sub(self.entries.len());
+        if removed > 0 {
+            self.total_bytes = self.total_bytes.saturating_sub(freed);
+            self.invalidations += removed as u64;
+        }
+    }
+
+    pub fn invalidate_pso(&mut self, pso_key: u64) {
+        let before = self.entries.len();
+        let mut freed = 0u64;
+        self.entries.retain(|k, e| {
+            let hit = k.pso_key == pso_key;
+            if hit {
+                freed = freed.saturating_add(e.byte_size);
+            }
+            !hit
+        });
+        let removed = before.saturating_sub(self.entries.len());
+        if removed > 0 {
+            self.total_bytes = self.total_bytes.saturating_sub(freed);
+            self.invalidations += removed as u64;
+        }
+    }
+
+    pub fn invalidate_all(&mut self) {
+        if !self.entries.is_empty() {
+            self.invalidations += self.entries.len() as u64;
+            self.entries.clear();
+            self.total_bytes = 0;
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// GPU Entry & Compaction Pipelines
+// ---------------------------------------------------------------------------
+
+pub const COMPACT_MAX_COUNT_SLOTS: u32 = 4096;
+
+pub struct TopoGpuEntry {
+    pub ib_res: ComPtr<ID3D12Resource>,
+    pub ib_va: u64,
+    pub ib_size_bytes: u32,
+    pub ib_fmt: u32,
+    pub args_offset: u64,
+    pub dims_res: ComPtr<ID3D12Resource>,
+    pub dims_va: u64,
+    /// Known exact live index count (`Some(n)` for `no_degenerates`, or once the
+    /// async readback of `COMPACT_IB_HLSL`'s count completes).
+    pub resolved_index_count: Option<u32>,
+    /// `(readback_slot, miss_fence_val)` while waiting for GPU compaction count.
+    pub pending_rb: Option<(u32, u64)>,
+}
+
+// SAFETY: Always accessed behind `EmuDevice` Mutex.
+unsafe impl Send for TopoGpuEntry {}
+// SAFETY: Always accessed behind `EmuDevice` Mutex.
+unsafe impl Sync for TopoGpuEntry {}
+
+pub struct TopoCompactor {
+    pub tried: bool,
+    pub ok: bool,
+    pub rs: Option<ComPtr<ID3D12RootSignature>>,
+    pub pso_count: Option<ComPtr<ID3D12PipelineState>>,
+    pub pso_scan: Option<ComPtr<ID3D12PipelineState>>,
+    pub pso_scatter: Option<ComPtr<ID3D12PipelineState>>,
+    pub count_rb: Option<ComPtr<ID3D12Resource>>,
+    pub count_rb_ptr: *const u32,
+    pub next_rb_slot: u32,
+    pub rb_fence: Vec<u64>,
+}
+
+impl Default for TopoCompactor {
+    fn default() -> Self {
+        Self {
+            tried: false,
+            ok: false,
+            rs: None,
+            pso_count: None,
+            pso_scan: None,
+            pso_scatter: None,
+            count_rb: None,
+            count_rb_ptr: core::ptr::null(),
+            next_rb_slot: 0,
+            rb_fence: Vec::new(),
+        }
+    }
+}
+
+// SAFETY: Synchronized by `EmuDevice` Mutex.
+unsafe impl Send for TopoCompactor {}
+// SAFETY: Synchronized by `EmuDevice` Mutex.
+unsafe impl Sync for TopoCompactor {}
+
+/// Deterministic 3-pass GPU index buffer compactor (runs ONLY ONCE on Cache MISS).
+///
+/// Root signature:
+/// - `b0`: `{ num_prims, num_blocks, args_offset, blocks_offset }` (4 DWORD root constants)
+/// - `t0`: raw `R16_UINT` index buffer written by `FAST_R16_DIRECT` CS
+/// - `u0`: persistent destination buffer (`[0..]` compacted `R16_UINT`, `[args_offset..]`
+///   `DrawIndexedArguments`, `[blocks_offset..]` per-block live counts/offsets)
+pub const COMPACT_IB_HLSL: &str = r#"
+cbuffer Cfg : register(b0) {
+    uint g_numPrims;
+    uint g_numBlocks;
+    uint g_argsOff;
+    uint g_blocksOff;
+};
+ByteAddressBuffer g_src : register(t0);
+RWByteAddressBuffer g_dst : register(u0);
+
+uint LoadU16(uint idx) {
+    uint byteOff = idx * 2u;
+    uint w = g_src.Load(byteOff & ~3u);
+    return ((byteOff & 2u) != 0u) ? (w >> 16) : (w & 0xFFFFu);
+}
+
+groupshared uint gs_data[256];
+
+[numthreads(256, 1, 1)]
+void cs_count(uint3 gid : SV_GroupID, uint3 tid : SV_GroupThreadID) {
+    uint p = gid.x * 256u + tid.x;
+    uint alive = 0u;
+    if (p < g_numPrims) {
+        uint i0 = LoadU16(p * 3u + 0u);
+        uint i1 = LoadU16(p * 3u + 1u);
+        uint i2 = LoadU16(p * 3u + 2u);
+        if (i0 != i1 && i1 != i2 && i0 != i2) {
+            alive = 1u;
+        }
+        // Clear destination uint words covering this triangle slot so
+        // cs_scatter can pack R16_UINT deterministically via InterlockedOr.
+        uint b0 = p * 6u;
+        if ((p & 1u) == 0u) {
+            g_dst.Store(b0, 0u);
+            g_dst.Store(b0 + 4u, 0u);
+        } else {
+            g_dst.Store(b0 + 2u, 0u);
+        }
+    }
+    gs_data[tid.x] = alive;
+    GroupMemoryBarrierWithGroupSync();
+    for (uint s = 128u; s > 0u; s >>= 1u) {
+        if (tid.x < s) {
+            gs_data[tid.x] += gs_data[tid.x + s];
+        }
+        GroupMemoryBarrierWithGroupSync();
+    }
+    if (tid.x == 0u && gid.x < g_numBlocks) {
+        g_dst.Store(g_blocksOff + gid.x * 4u, gs_data[0]);
+    }
+}
+
+[numthreads(256, 1, 1)]
+void cs_scan(uint3 tid : SV_GroupThreadID) {
+    uint carry = 0u;
+    uint numChunks = (g_numBlocks + 255u) / 256u;
+    for (uint ch = 0u; ch < numChunks; ++ch) {
+        uint bi = ch * 256u + tid.x;
+        uint val = (bi < g_numBlocks) ? g_dst.Load(g_blocksOff + bi * 4u) : 0u;
+        gs_data[tid.x] = val;
+        GroupMemoryBarrierWithGroupSync();
+        for (uint step = 1u; step < 256u; step <<= 1u) {
+            uint add = (tid.x >= step) ? gs_data[tid.x - step] : 0u;
+            GroupMemoryBarrierWithGroupSync();
+            gs_data[tid.x] += add;
+            GroupMemoryBarrierWithGroupSync();
+        }
+        uint excl = carry + gs_data[tid.x] - val;
+        if (bi < g_numBlocks) {
+            g_dst.Store(g_blocksOff + bi * 4u, excl);
+        }
+        carry += gs_data[255];
+        GroupMemoryBarrierWithGroupSync();
+    }
+    if (tid.x == 0u) {
+        g_dst.Store4(g_argsOff, uint4(carry * 3u, 1u, 0u, 0u));
+        g_dst.Store(g_argsOff + 16u, 0u);
+    }
+}
+
+[numthreads(256, 1, 1)]
+void cs_scatter(uint3 gid : SV_GroupID, uint3 tid : SV_GroupThreadID) {
+    uint p = gid.x * 256u + tid.x;
+    uint i0 = 0u, i1 = 0u, i2 = 0u;
+    uint alive = 0u;
+    if (p < g_numPrims) {
+        i0 = LoadU16(p * 3u + 0u);
+        i1 = LoadU16(p * 3u + 1u);
+        i2 = LoadU16(p * 3u + 2u);
+        if (i0 != i1 && i1 != i2 && i0 != i2) {
+            alive = 1u;
+        }
+    }
+    gs_data[tid.x] = alive;
+    GroupMemoryBarrierWithGroupSync();
+    for (uint step = 1u; step < 256u; step <<= 1u) {
+        uint add = (tid.x >= step) ? gs_data[tid.x - step] : 0u;
+        GroupMemoryBarrierWithGroupSync();
+        gs_data[tid.x] += add;
+        GroupMemoryBarrierWithGroupSync();
+    }
+    if (alive != 0u) {
+        uint blockBase = g_dst.Load(g_blocksOff + gid.x * 4u);
+        uint outTri = blockBase + gs_data[tid.x] - 1u;
+        uint byteOff = outTri * 6u;
+        uint tmp;
+        if ((outTri & 1u) == 0u) {
+            g_dst.InterlockedOr(byteOff, i0 | (i1 << 16), tmp);
+            g_dst.InterlockedOr(byteOff + 4u, i2, tmp);
+        } else {
+            g_dst.InterlockedOr(byteOff - 2u, i0 << 16, tmp);
+            g_dst.InterlockedOr(byteOff + 2u, i1 | (i2 << 16), tmp);
+        }
+    }
+}
+"#;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mk_key(pso: u64, nx: u32, ny: u32, deps: u64) -> TopologyCacheKey {
+        TopologyCacheKey {
+            pso_key: pso,
+            ox: 0,
+            oy: 0,
+            oz: 0,
+            nx,
+            ny,
+            nz: 1,
+            deps_hash: deps,
+        }
+    }
+
+    #[test]
+    fn env_parsing_defaults_to_auto() {
+        assert!(topo_cache_enabled_from_env(None));
+        assert!(topo_cache_enabled_from_env(Some("auto")));
+        assert!(!topo_cache_enabled_from_env(Some("off")));
+        assert!(!topo_cache_enabled_from_env(Some("0")));
+        assert!(!topo_cache_enabled_from_env(Some("false")));
+    }
+
+    #[test]
+    fn cache_hit_and_miss_on_dims_or_srv() {
+        let mut store: TopoCacheStore<u32> = TopoCacheStore::new(4096);
+        let inv = current_inv_snapshot();
+        let k1 = mk_key(10, 9, 9, 100);
+        assert!(store.get_mut(&k1).is_none());
+        assert_eq!(store.misses, 1);
+
+        store.insert(k1, 42, vec![0x1000], false, 1024, inv);
+        assert_eq!(*store.get_mut(&k1).unwrap(), 42);
+        assert_eq!(store.hits, 1);
+
+        // Changed dimensions -> miss
+        let k_dims = mk_key(10, 27, 30, 100);
+        assert!(store.get_mut(&k_dims).is_none());
+        // Changed SRV deps_hash -> miss
+        let k_srv = mk_key(10, 9, 9, 200);
+        assert!(store.get_mut(&k_srv).is_none());
+        assert_eq!(store.misses, 3);
+    }
+
+    #[test]
+    fn invalidation_on_va_range_pso_and_descriptor_gen() {
+        let mut store: TopoCacheStore<u32> = TopoCacheStore::new(8192);
+        let inv = current_inv_snapshot();
+        let k_a = mk_key(1, 9, 9, 10);
+        let k_b = mk_key(2, 9, 9, 20);
+        let k_tbl = mk_key(3, 9, 9, 30);
+
+        store.insert(k_a, 1, vec![0x2000], false, 1024, inv);
+        store.insert(k_b, 2, vec![0x5000], false, 1024, inv);
+        store.insert(k_tbl, 3, vec![], true, 1024, inv);
+
+        // CopyBufferRegion overlapping 0x2000 invalidates only k_a
+        store.invalidate_va_range(0x1800, 0x1000);
+        assert!(store.get_mut(&k_a).is_none());
+        assert_eq!(*store.get_mut(&k_b).unwrap(), 2);
+
+        // PSO release invalidates k_b
+        store.invalidate_pso(2);
+        assert!(store.get_mut(&k_b).is_none());
+
+        // Descriptor mutation invalidates table-backed k_tbl on next lookup
+        notify_descriptor_mutated();
+        assert!(store.get_mut(&k_tbl).is_none());
+    }
+
+    #[test]
+    fn lru_eviction_respects_vram_budget() {
+        let mut store: TopoCacheStore<u32> = TopoCacheStore::new(2048);
+        let inv = current_inv_snapshot();
+        let k1 = mk_key(1, 1, 1, 1);
+        let k2 = mk_key(1, 2, 1, 1);
+        let k3 = mk_key(1, 3, 1, 1);
+
+        store.insert(k1, 11, vec![], false, 1024, inv);
+        store.insert(k2, 22, vec![], false, 1024, inv);
+        // Touch k1 so k2 becomes least-recently-used
+        assert_eq!(*store.get_mut(&k1).unwrap(), 11);
+
+        // Insert k3 (1024 B) -> evicts k2, preserves k1
+        store.insert(k3, 33, vec![], false, 1024, inv);
+        assert_eq!(store.evictions, 1);
+        assert_eq!(store.total_bytes(), 2048);
+        assert!(store.get_mut(&k2).is_none());
+        assert_eq!(*store.get_mut(&k1).unwrap(), 11);
+        assert_eq!(*store.get_mut(&k3).unwrap(), 33);
+    }
+
+    #[test]
+    fn upload_heap_cbv_is_rejected_from_topo_cache_key() {
+        let deps = TopoDeps {
+            eligible: true,
+            cbv_root_params: vec![0],
+            max_verts: 64,
+            max_prims: 98,
+            ..Default::default()
+        };
+        let mut bs = BindState::default();
+        bs.args.push(RootArg::Cbv(0x9000));
+        assert!(build_topo_deps_key(&deps, &bs, |va| va == 0x9000).is_none());
+        assert!(build_topo_deps_key(&deps, &bs, |_| false).is_some());
+    }
+}

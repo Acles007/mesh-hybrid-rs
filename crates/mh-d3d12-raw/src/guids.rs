@@ -116,6 +116,9 @@ pub const IID_ID3D12_VERSIONED_ROOT_SIGNATURE_DESERIALIZER: GUID =
 /// `{0a753dcf-c4d8-4b91-adf6-be5a60d95a76}`
 pub const IID_ID3D12_FENCE: GUID = GUID::from_u128(0x0a753dcf_c4d8_4b91_adf6_be5a60d95a76);
 
+/// `{0d9658ae-ed45-469e-a61d-970ec583cab4}`
+pub const IID_ID3D12_QUERY_HEAP: GUID = GUID::from_u128(0x0d9658ae_ed45_469e_a61d_970ec583cab4);
+
 /// `{61f307d3-d34e-4e7c-8374-3ba4de23cccb}`
 pub const IID_ID3D12_DEVICE_FACTORY: GUID =
     GUID::from_u128(0x61f307d3_d34e_4e7c_8374_3ba4de23cccb);
