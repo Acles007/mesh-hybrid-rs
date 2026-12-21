@@ -1015,9 +1015,16 @@ pub mod slots {
     pub const CL_COPY_BUFFER_REGION: usize = 15;
     pub const CL_COPY_TEXTURE_REGION: usize = 16;
     pub const CL_COPY_RESOURCE: usize = 17;
+    pub const CL_RESOLVE_SUBRESOURCE: usize = 19;
     pub const CL_IA_SET_PRIMITIVE_TOPOLOGY: usize = 20;
+    pub const CL_RS_SET_VIEWPORTS: usize = 21;
+    pub const CL_RS_SET_SCISSOR_RECTS: usize = 22;
+    pub const CL_OM_SET_BLEND_FACTOR: usize = 23;
+    pub const CL_OM_SET_STENCIL_REF: usize = 24;
     pub const CL_SET_PIPELINE_STATE: usize = 25;
     pub const CL_RESOURCE_BARRIER: usize = 26;
+    pub const CL_EXECUTE_BUNDLE: usize = 27;
+    pub const CL_SET_DESCRIPTOR_HEAPS: usize = 28;
     pub const CL_SET_COMPUTE_ROOT_SIGNATURE: usize = 29;
     pub const CL_SET_GRAPHICS_ROOT_SIGNATURE: usize = 30;
     pub const CL_SET_COMPUTE_ROOT_DESCRIPTOR_TABLE: usize = 31;
@@ -1034,9 +1041,19 @@ pub mod slots {
     pub const CL_SET_GRAPHICS_ROOT_UAV: usize = 42;
     pub const CL_IA_SET_INDEX_BUFFER: usize = 43;
     pub const CL_IA_SET_VERTEX_BUFFERS: usize = 44;
+    pub const CL_OM_SET_RENDER_TARGETS: usize = 46;
+    pub const CL_CLEAR_DEPTH_STENCIL_VIEW: usize = 47;
+    pub const CL_CLEAR_RENDER_TARGET_VIEW: usize = 48;
     pub const CL_CLEAR_UAV_UINT: usize = 49;
     pub const CL_CLEAR_UAV_FLOAT: usize = 50;
+    pub const CL_DISCARD_RESOURCE: usize = 51;
+    pub const CL_BEGIN_QUERY: usize = 52;
+    pub const CL_END_QUERY: usize = 53;
+    pub const CL_RESOLVE_QUERY_DATA: usize = 54;
+    pub const CL_SET_PREDICATION: usize = 55;
     pub const CL_EXECUTE_INDIRECT: usize = 59;
+    pub const CL_BEGIN_RENDER_PASS: usize = 68; // ID3D12GraphicsCommandList4
+    pub const CL_END_RENDER_PASS: usize = 69; // ID3D12GraphicsCommandList4
     pub const CL_DISPATCH_MESH: usize = 79; // ID3D12GraphicsCommandList6
 
     // Command queue slots
@@ -1378,6 +1395,74 @@ mod tests {
         assert_eq!(
             offset_of!(ID3D12GraphicsCommandListVtbl, execute_indirect) / PTR,
             slots::CL_EXECUTE_INDIRECT
+        );
+        assert_eq!(
+            offset_of!(ID3D12GraphicsCommandListVtbl, resolve_subresource) / PTR,
+            slots::CL_RESOLVE_SUBRESOURCE
+        );
+        assert_eq!(
+            offset_of!(ID3D12GraphicsCommandListVtbl, rs_set_viewports) / PTR,
+            slots::CL_RS_SET_VIEWPORTS
+        );
+        assert_eq!(
+            offset_of!(ID3D12GraphicsCommandListVtbl, rs_set_scissor_rects) / PTR,
+            slots::CL_RS_SET_SCISSOR_RECTS
+        );
+        assert_eq!(
+            offset_of!(ID3D12GraphicsCommandListVtbl, om_set_blend_factor) / PTR,
+            slots::CL_OM_SET_BLEND_FACTOR
+        );
+        assert_eq!(
+            offset_of!(ID3D12GraphicsCommandListVtbl, om_set_stencil_ref) / PTR,
+            slots::CL_OM_SET_STENCIL_REF
+        );
+        assert_eq!(
+            offset_of!(ID3D12GraphicsCommandListVtbl, execute_bundle) / PTR,
+            slots::CL_EXECUTE_BUNDLE
+        );
+        assert_eq!(
+            offset_of!(ID3D12GraphicsCommandListVtbl, set_descriptor_heaps) / PTR,
+            slots::CL_SET_DESCRIPTOR_HEAPS
+        );
+        assert_eq!(
+            offset_of!(ID3D12GraphicsCommandListVtbl, om_set_render_targets) / PTR,
+            slots::CL_OM_SET_RENDER_TARGETS
+        );
+        assert_eq!(
+            offset_of!(ID3D12GraphicsCommandListVtbl, clear_depth_stencil_view) / PTR,
+            slots::CL_CLEAR_DEPTH_STENCIL_VIEW
+        );
+        assert_eq!(
+            offset_of!(ID3D12GraphicsCommandListVtbl, clear_render_target_view) / PTR,
+            slots::CL_CLEAR_RENDER_TARGET_VIEW
+        );
+        assert_eq!(
+            offset_of!(ID3D12GraphicsCommandListVtbl, discard_resource) / PTR,
+            slots::CL_DISCARD_RESOURCE
+        );
+        assert_eq!(
+            offset_of!(ID3D12GraphicsCommandListVtbl, begin_query) / PTR,
+            slots::CL_BEGIN_QUERY
+        );
+        assert_eq!(
+            offset_of!(ID3D12GraphicsCommandListVtbl, end_query) / PTR,
+            slots::CL_END_QUERY
+        );
+        assert_eq!(
+            offset_of!(ID3D12GraphicsCommandListVtbl, resolve_query_data) / PTR,
+            slots::CL_RESOLVE_QUERY_DATA
+        );
+        assert_eq!(
+            offset_of!(ID3D12GraphicsCommandListVtbl, set_predication) / PTR,
+            slots::CL_SET_PREDICATION
+        );
+        assert_eq!(
+            offset_of!(ID3D12GraphicsCommandList4Vtbl, begin_render_pass) / PTR,
+            slots::CL_BEGIN_RENDER_PASS
+        );
+        assert_eq!(
+            offset_of!(ID3D12GraphicsCommandList4Vtbl, end_render_pass) / PTR,
+            slots::CL_END_RENDER_PASS
         );
         assert_eq!(
             offset_of!(ID3D12GraphicsCommandList6Vtbl, dispatch_mesh) / PTR,

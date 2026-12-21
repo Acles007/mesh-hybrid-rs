@@ -10,9 +10,10 @@ use std::collections::HashMap;
 use std::fs;
 use std::os::windows::fs::MetadataExt;
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use mh_abi::crc32::crc32_ieee;
+use mh_abi::meta_index::{default_meta_index_path, MetaIndexTable};
 use mh_abi::pipeline_lib::{default_pipeline_lib_path, PipelineLibFile};
 use mh_abi::pso_cache::{default_pso_cache_path, write_atomic, PsoCacheFile, PsoStage};
 use mh_abi::registry::{RegistryTable, CONVERT_ABI_CURRENT};
@@ -23,8 +24,8 @@ use mh_d3d12_raw::guids::{
 };
 use mh_d3d12_raw::types::{DxgiAdapterDesc, Luid};
 use mh_d3d12_raw::vtables::{
-    ID3D12Device, ID3D12Device1, ID3D12PipelineLibrary1, ID3D12RootSignature, IDXGIAdapter,
-    IDXGIAdapter1, IDXGIFactory4,
+    ID3D12Device, ID3D12Device1, ID3D12PipelineLibrary1, ID3D12PipelineState, ID3D12RootSignature,
+    IDXGIAdapter, IDXGIAdapter1, IDXGIFactory4,
 };
 use mh_d3d12_raw::{ComPtr, DxcSession, RealDxgi};
 use mh_dxil::convert_as::convert_as_from_dxbc;
@@ -151,7 +152,7 @@ pub fn init_paths(proxy_dir: PathBuf, exe_dir: PathBuf, log_dir: PathBuf) {
     }
 }
 
-fn capture_enabled() -> bool {
+pub fn capture_enabled() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
     *ENABLED.get_or_init(|| {
         std::env::var("MESH_HYBRID_CAPTURE")
@@ -278,12 +279,33 @@ pub fn resolve_pso_cache_path() -> PathBuf {
 }
 
 pub fn resolve_pipeline_lib_path(pso_cache_path: &Path) -> PathBuf {
+    if let Some(env_p) = env_var_nonempty("MESH_HYBRID_PIPELINE_LIB") {
+        return PathBuf::from(env_p);
+    }
     if let Some(parent) = pso_cache_path.parent() {
         if !parent.as_os_str().is_empty() {
             return parent.join("pipeline_lib.bin");
         }
     }
     default_pipeline_lib_path(&get_paths().cache_root)
+}
+
+pub fn meta_index_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| match std::env::var("MESH_HYBRID_META_INDEX") {
+        Ok(v) => {
+            let t = v.trim();
+            !(t == "0" || t.eq_ignore_ascii_case("false") || t.eq_ignore_ascii_case("off"))
+        }
+        Err(_) => true,
+    })
+}
+
+pub fn resolve_meta_index_path(pipe_lib_path: &Path) -> PathBuf {
+    if let Some(env_p) = env_var_nonempty("MESH_HYBRID_META_INDEX_PATH") {
+        return PathBuf::from(env_p);
+    }
+    default_meta_index_path(pipe_lib_path)
 }
 
 // ---------------------------------------------------------------------------
@@ -307,6 +329,9 @@ pub struct PsoCacheDeviceState {
     pub blobs: HashMap<PsoCacheKey, Vec<u8>>,
     pub pipe_lib: Option<ComPtr<ID3D12PipelineLibrary1>>,
     pub pipe_lib_entries: u32,
+    pub meta_index: Option<Arc<MetaIndexTable>>,
+    pub cs_pso_cache: HashMap<(usize, u32, u32), ComPtr<ID3D12PipelineState>>,
+    pub global_standin_pso: Option<ComPtr<ID3D12PipelineState>>,
     pub stand_in_blobs: HashMap<u64, Vec<u8>>,
     pub rs_cache: HashMap<u64, (ComPtr<ID3D12RootSignature>, ComPtr<ID3D12RootSignature>)>,
 }
@@ -512,6 +537,28 @@ pub unsafe fn init_pso_cache_locked(dev: *mut ID3D12Device, st: &mut PsoCacheDev
                             lib_file.entry_count
                         ),
                     );
+                    if meta_index_enabled() {
+                        let mi_path = resolve_meta_index_path(&lib_path);
+                        match MetaIndexTable::load_file(&mi_path, luid, dv, CONVERT_ABI_CURRENT) {
+                            Ok(tbl) => {
+                                let count = tbl.entry_count();
+                                let blobs = tbl.blob_count();
+                                st.meta_index = Some(Arc::new(tbl));
+                                capture_log(
+                                    "info",
+                                    &format!(
+                                        "emu: meta_index cargado entries={count} blobs={blobs}"
+                                    ),
+                                );
+                            }
+                            Err(e) => {
+                                capture_log(
+                                    "warn",
+                                    &format!("emu: meta_index ignorado reason={}", e.0),
+                                );
+                            }
+                        }
+                    }
                 } else {
                     capture_log(
                         "warn",

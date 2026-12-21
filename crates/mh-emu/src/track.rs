@@ -13,7 +13,7 @@ use mh_d3d12_raw::types::{
     D3D12_RESOURCE_STATE_COMMON,
 };
 
-use crate::logic::UploadSlotRef;
+use crate::logic::{ScratchSlotAlloc, UploadSlotRef};
 
 pub const MAX_ROOT_PARAMS: usize = 64;
 pub const MAX_CONST_DWORDS: usize = 1024;
@@ -51,6 +51,41 @@ impl BindState {
         }
         Some(&mut self.args[i])
     }
+}
+
+/// One queued `DispatchMesh` chunk deferred for Barrier Fusion (`CS_1..CS_N -> 1 barrier -> VS_1..VS_N`).
+#[derive(Clone, Debug)]
+pub struct PendingDispatch {
+    pub mesh_group_id: u64,
+    pub layout_hash: u64,
+    pub compute_rs: usize,
+    pub gfx_rs: usize,
+    pub cs_pso: usize,
+    pub gfx_pso: usize,
+    pub emu_uav: u32,
+    pub emu_srv: u32,
+    pub emu_args: u32,
+    pub emu_off: u32,
+    pub is_line: bool,
+    pub compacted: bool,
+    pub index_only: bool,
+    pub ib_fmt: u32,
+    pub idx_region: u32,
+    pub max_prims: u32,
+    pub nx: u32,
+    pub ny: u32,
+    pub nz: u32,
+    pub ox: u32,
+    pub oy: u32,
+    pub oz: u32,
+    pub dims_va: u64,
+    pub slot_alloc: ScratchSlotAlloc,
+    pub scratch_slot_va: u64,
+    /// Snapshot of game graphics root args when `state_ver` changed from the previous queued item.
+    pub gfx_args_override: Option<BindState>,
+    pub state_ver: u64,
+    pub has_game_uav: bool,
+    pub is_fast: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -91,10 +126,17 @@ pub struct ClState {
     pub emu_bound_gfx_rs: usize,
     pub emu_bound_args_ver: u64,
     pub emu_bound_scratch_va: u64,
+
+    // Deferred Barrier Fusion batch queue (Hito 5A Fase 2)
+    pub pending_dispatches: Vec<PendingDispatch>,
+    pub pending_allocs: Vec<ScratchSlotAlloc>,
+    pub pending_last_state_ver: u64,
+    pub has_pending_dispatches: bool,
 }
 
 static NEXT_CL_ID: AtomicU64 = AtomicU64::new(1);
 static ANY_EMU_ACTIVE: AtomicUsize = AtomicUsize::new(0);
+static ANY_PENDING_DISPATCHES: AtomicUsize = AtomicUsize::new(0);
 
 impl Default for ClState {
     fn default() -> Self {
@@ -133,6 +175,10 @@ impl ClState {
             emu_bound_gfx_rs: 0,
             emu_bound_args_ver: 0,
             emu_bound_scratch_va: 0,
+            pending_dispatches: Vec::new(),
+            pending_allocs: Vec::new(),
+            pending_last_state_ver: 0,
+            has_pending_dispatches: false,
         }
     }
 
@@ -154,6 +200,13 @@ impl ClState {
         self.emu_bound_scratch_va = 0;
     }
 
+    pub fn clear_pending_dispatches(&mut self) {
+        self.pending_dispatches.clear();
+        self.pending_allocs.clear();
+        self.pending_last_state_ver = 0;
+        set_has_pending_dispatches(self, false);
+    }
+
     pub fn full_reset(&mut self, initial_pso: usize) {
         self.pso = initial_pso;
         self.topo = 0;
@@ -162,6 +215,7 @@ impl ClState {
         self.vbs.clear();
         self.gfx.reset(0);
         self.cmp.reset(0);
+        self.clear_pending_dispatches();
         self.emu_dirty_reset();
         self.bump();
     }
@@ -175,6 +229,7 @@ impl ClState {
         self.emu_draw_rec_state_after = D3D12_RESOURCE_STATE_COMMON;
         self.emu_touched_norm = false;
         self.emu_touched_draw_rec = false;
+        self.clear_pending_dispatches();
         self.emu_dirty_reset();
     }
 }
@@ -182,6 +237,25 @@ impl ClState {
 #[inline]
 pub fn any_emu_active() -> bool {
     ANY_EMU_ACTIVE.load(Ordering::Acquire) != 0
+}
+
+#[inline]
+pub fn any_pending_dispatches() -> bool {
+    ANY_PENDING_DISPATCHES.load(Ordering::Acquire) != 0
+}
+
+pub fn set_has_pending_dispatches(s: &mut ClState, has: bool) {
+    if s.has_pending_dispatches == has {
+        return;
+    }
+    s.has_pending_dispatches = has;
+    if has {
+        ANY_PENDING_DISPATCHES.fetch_add(1, Ordering::Release);
+    } else {
+        let _ = ANY_PENDING_DISPATCHES.try_update(Ordering::Release, Ordering::Relaxed, |v| {
+            Some(v.saturating_sub(1))
+        });
+    }
 }
 
 pub fn set_emu_active(s: &mut ClState, active: bool) {

@@ -38,8 +38,9 @@ use mh_d3d12_raw::types::{
 use mh_d3d12_raw::vtables::{
     slots, ID3D12CommandList, ID3D12CommandQueue, ID3D12Device, ID3D12Device1, ID3D12Device2,
     ID3D12Device4, ID3D12Device8, ID3D12Device9, ID3D12DeviceFactory, ID3D12GraphicsCommandList,
-    ID3D12GraphicsCommandList6, ID3D12PipelineLibrary, ID3D12PipelineLibrary1, ID3D12Resource,
-    ID3D12RootSignature, ID3D12SDKConfiguration1, IUnknown,
+    ID3D12GraphicsCommandList4, ID3D12GraphicsCommandList6, ID3D12PipelineLibrary,
+    ID3D12PipelineLibrary1, ID3D12Resource, ID3D12RootSignature, ID3D12SDKConfiguration1,
+    IUnknown,
 };
 use mh_d3d12_raw::{GUID, HRESULT};
 use mh_emu::{track, EmuClOps, EmuDeviceOps, RootSigRewrite, StreamView};
@@ -105,17 +106,34 @@ static T_CL_DISPATCH: SlotTab = SlotTab::new();
 static T_CL_COPY_BUFFER_REGION: SlotTab = SlotTab::new();
 static T_CL_COPY_TEXTURE_REGION: SlotTab = SlotTab::new();
 static T_CL_COPY_RESOURCE: SlotTab = SlotTab::new();
+static T_CL_RESOLVE_SUBRESOURCE: SlotTab = SlotTab::new();
 static T_CL_IA_SET_PRIMITIVE_TOPOLOGY: SlotTab = SlotTab::new();
+static T_CL_RS_SET_VIEWPORTS: SlotTab = SlotTab::new();
+static T_CL_RS_SET_SCISSOR_RECTS: SlotTab = SlotTab::new();
+static T_CL_OM_SET_BLEND_FACTOR: SlotTab = SlotTab::new();
+static T_CL_OM_SET_STENCIL_REF: SlotTab = SlotTab::new();
 static T_CL_SET_PIPELINE_STATE: SlotTab = SlotTab::new();
 static T_CL_RESOURCE_BARRIER: SlotTab = SlotTab::new();
+static T_CL_EXECUTE_BUNDLE: SlotTab = SlotTab::new();
+static T_CL_SET_DESCRIPTOR_HEAPS: SlotTab = SlotTab::new();
 static T_CL_SET_COMPUTE_RS: SlotTab = SlotTab::new();
 static T_CL_SET_GRAPHICS_RS: SlotTab = SlotTab::new();
 static T_CL_SET_ROOT: [SlotTab; 12] = [const { SlotTab::new() }; 12];
 static T_CL_IA_SET_INDEX_BUFFER: SlotTab = SlotTab::new();
 static T_CL_IA_SET_VERTEX_BUFFERS: SlotTab = SlotTab::new();
+static T_CL_OM_SET_RENDER_TARGETS: SlotTab = SlotTab::new();
+static T_CL_CLEAR_DSV: SlotTab = SlotTab::new();
+static T_CL_CLEAR_RTV: SlotTab = SlotTab::new();
 static T_CL_CLEAR_UAV_UINT: SlotTab = SlotTab::new();
 static T_CL_CLEAR_UAV_FLOAT: SlotTab = SlotTab::new();
+static T_CL_DISCARD_RESOURCE: SlotTab = SlotTab::new();
+static T_CL_BEGIN_QUERY: SlotTab = SlotTab::new();
+static T_CL_END_QUERY: SlotTab = SlotTab::new();
+static T_CL_RESOLVE_QUERY_DATA: SlotTab = SlotTab::new();
+static T_CL_SET_PREDICATION: SlotTab = SlotTab::new();
 static T_CL_EXECUTE_INDIRECT: SlotTab = SlotTab::new();
+static T_CL_BEGIN_RENDER_PASS: SlotTab = SlotTab::new();
+static T_CL_END_RENDER_PASS: SlotTab = SlotTab::new();
 static T_CL_DISPATCH_MESH: SlotTab = SlotTab::new();
 
 static T_FAC_CREATE_DEVICE: SlotTab = SlotTab::new();
@@ -701,10 +719,35 @@ unsafe fn hook_base_cl_slots(obj: *mut c_void) {
             slots::CL_COPY_RESOURCE,
             hk_cl_copy_resource as *const () as *mut c_void,
         );
+        T_CL_RESOLVE_SUBRESOURCE.hook_slot(
+            obj,
+            slots::CL_RESOLVE_SUBRESOURCE,
+            hk_cl_resolve_subresource as *const () as *mut c_void,
+        );
         T_CL_IA_SET_PRIMITIVE_TOPOLOGY.hook_slot(
             obj,
             slots::CL_IA_SET_PRIMITIVE_TOPOLOGY,
             hk_cl_ia_set_primitive_topology as *const () as *mut c_void,
+        );
+        T_CL_RS_SET_VIEWPORTS.hook_slot(
+            obj,
+            slots::CL_RS_SET_VIEWPORTS,
+            hk_cl_rs_set_viewports as *const () as *mut c_void,
+        );
+        T_CL_RS_SET_SCISSOR_RECTS.hook_slot(
+            obj,
+            slots::CL_RS_SET_SCISSOR_RECTS,
+            hk_cl_rs_set_scissor_rects as *const () as *mut c_void,
+        );
+        T_CL_OM_SET_BLEND_FACTOR.hook_slot(
+            obj,
+            slots::CL_OM_SET_BLEND_FACTOR,
+            hk_cl_om_set_blend_factor as *const () as *mut c_void,
+        );
+        T_CL_OM_SET_STENCIL_REF.hook_slot(
+            obj,
+            slots::CL_OM_SET_STENCIL_REF,
+            hk_cl_om_set_stencil_ref as *const () as *mut c_void,
         );
         T_CL_SET_PIPELINE_STATE.hook_slot(
             obj,
@@ -715,6 +758,16 @@ unsafe fn hook_base_cl_slots(obj: *mut c_void) {
             obj,
             slots::CL_RESOURCE_BARRIER,
             hk_cl_resource_barrier as *const () as *mut c_void,
+        );
+        T_CL_EXECUTE_BUNDLE.hook_slot(
+            obj,
+            slots::CL_EXECUTE_BUNDLE,
+            hk_cl_execute_bundle as *const () as *mut c_void,
+        );
+        T_CL_SET_DESCRIPTOR_HEAPS.hook_slot(
+            obj,
+            slots::CL_SET_DESCRIPTOR_HEAPS,
+            hk_cl_set_descriptor_heaps as *const () as *mut c_void,
         );
         T_CL_SET_COMPUTE_RS.hook_slot(
             obj,
@@ -755,6 +808,21 @@ unsafe fn hook_base_cl_slots(obj: *mut c_void) {
             slots::CL_IA_SET_VERTEX_BUFFERS,
             hk_cl_ia_set_vertex_buffers as *const () as *mut c_void,
         );
+        T_CL_OM_SET_RENDER_TARGETS.hook_slot(
+            obj,
+            slots::CL_OM_SET_RENDER_TARGETS,
+            hk_cl_om_set_render_targets as *const () as *mut c_void,
+        );
+        T_CL_CLEAR_DSV.hook_slot(
+            obj,
+            slots::CL_CLEAR_DEPTH_STENCIL_VIEW,
+            hk_cl_clear_dsv as *const () as *mut c_void,
+        );
+        T_CL_CLEAR_RTV.hook_slot(
+            obj,
+            slots::CL_CLEAR_RENDER_TARGET_VIEW,
+            hk_cl_clear_rtv as *const () as *mut c_void,
+        );
         T_CL_CLEAR_UAV_UINT.hook_slot(
             obj,
             slots::CL_CLEAR_UAV_UINT,
@@ -764,6 +832,31 @@ unsafe fn hook_base_cl_slots(obj: *mut c_void) {
             obj,
             slots::CL_CLEAR_UAV_FLOAT,
             hk_cl_clear_uav_float as *const () as *mut c_void,
+        );
+        T_CL_DISCARD_RESOURCE.hook_slot(
+            obj,
+            slots::CL_DISCARD_RESOURCE,
+            hk_cl_discard_resource as *const () as *mut c_void,
+        );
+        T_CL_BEGIN_QUERY.hook_slot(
+            obj,
+            slots::CL_BEGIN_QUERY,
+            hk_cl_begin_query as *const () as *mut c_void,
+        );
+        T_CL_END_QUERY.hook_slot(
+            obj,
+            slots::CL_END_QUERY,
+            hk_cl_end_query as *const () as *mut c_void,
+        );
+        T_CL_RESOLVE_QUERY_DATA.hook_slot(
+            obj,
+            slots::CL_RESOLVE_QUERY_DATA,
+            hk_cl_resolve_query_data as *const () as *mut c_void,
+        );
+        T_CL_SET_PREDICATION.hook_slot(
+            obj,
+            slots::CL_SET_PREDICATION,
+            hk_cl_set_predication as *const () as *mut c_void,
         );
         T_CL_EXECUTE_INDIRECT.hook_slot(
             obj,
@@ -788,6 +881,16 @@ pub unsafe fn hook_command_list(obj: *mut c_void) {
             let l6 = qi_raw(obj, &IID_ID3D12_GRAPHICS_COMMAND_LIST6);
             if !l6.is_null() {
                 hook_base_cl_slots(l6);
+                T_CL_BEGIN_RENDER_PASS.hook_slot(
+                    l6,
+                    slots::CL_BEGIN_RENDER_PASS,
+                    hk_cl_begin_render_pass as *const () as *mut c_void,
+                );
+                T_CL_END_RENDER_PASS.hook_slot(
+                    l6,
+                    slots::CL_END_RENDER_PASS,
+                    hk_cl_end_render_pass as *const () as *mut c_void,
+                );
                 T_CL_DISPATCH_MESH.hook_slot(
                     l6,
                     slots::CL_DISPATCH_MESH,
@@ -1222,8 +1325,14 @@ unsafe extern "system" fn hk_dev_create_command_list(
     let Some(o) = (unsafe { orig_fn::<FnDevCreateCommandList>(&T_DEV_CREATE_COMMAND_LIST, self_ as *mut _) }) else {
         return E_FAIL;
     };
+    // SAFETY: Never pass a lightweight `EmuStandInPso*` into real D3D12.
+    let real_init = if !initial_state.is_null() && mh_emu::is_emu_pso(initial_state) {
+        ptr::null_mut()
+    } else {
+        initial_state
+    };
     // SAFETY: Forwards exact caller arguments to the original COM method.
-    let hr = unsafe { o(self_, node_mask, typ, allocator, initial_state, riid, pp_cl) };
+    let hr = unsafe { o(self_, node_mask, typ, allocator, real_init, riid, pp_cl) };
     if hr >= 0 && !pp_cl.is_null() && is_graphics_list_type(typ) {
         // SAFETY: Succeeded and `pp_cl` is non-null.
         let cl = unsafe { *pp_cl };
@@ -1774,7 +1883,19 @@ unsafe extern "system" fn hk_q_execute_command_lists(
 // ---------------------------------------------------------------------------
 // CommandList hooks (passthrough in Fase 3A; `DispatchMesh` safely skipped)
 // ---------------------------------------------------------------------------
+#[inline]
+unsafe fn maybe_flush_pending(cl: *mut ID3D12GraphicsCommandList) {
+    if track::any_pending_dispatches() {
+        // SAFETY: `cl` is a live hooked command list.
+        let ops = unsafe { make_emu_cl_ops(cl as *mut c_void) };
+        // SAFETY: Flushes deferred Barrier Fusion dispatches before incompatible command.
+        unsafe { mh_emu::flush_pending_dispatches(cl, &ops) };
+    }
+}
+
 unsafe extern "system" fn hk_cl_close(self_: *mut ID3D12GraphicsCommandList) -> HRESULT {
+    // SAFETY: Flush any queued Barrier Fusion dispatches before closing the CL.
+    unsafe { maybe_flush_pending(self_) };
     // SAFETY: `self_` is a live command list.
     let Some(o) = (unsafe { orig_fn::<FnClClose>(&T_CL_CLOSE, self_ as *mut _) }) else {
         return E_FAIL;
@@ -1792,8 +1913,14 @@ unsafe extern "system" fn hk_cl_reset(
     let Some(o) = (unsafe { orig_fn::<FnClReset>(&T_CL_RESET, self_ as *mut _) }) else {
         return E_FAIL;
     };
+    // SAFETY: Never pass a lightweight `EmuStandInPso*` into real D3D12.
+    let real_init = if !init_pso.is_null() && mh_emu::is_emu_pso(init_pso) {
+        ptr::null_mut()
+    } else {
+        init_pso
+    };
     // SAFETY: Forwards to original COM method.
-    let hr = unsafe { o(self_, alloc, init_pso) };
+    let hr = unsafe { o(self_, alloc, real_init) };
     if hr >= 0 {
         mh_emu::on_cl_reset(self_ as *mut c_void);
         track::on_cmd_reset(self_ as usize, init_pso as usize);
@@ -1805,10 +1932,18 @@ unsafe extern "system" fn hk_cl_clear_state(
     self_: *mut ID3D12GraphicsCommandList,
     init_pso: *mut c_void,
 ) {
+    // SAFETY: Flush queued dispatches before ClearState.
+    unsafe { maybe_flush_pending(self_) };
+    // SAFETY: Never pass a lightweight `EmuStandInPso*` into real D3D12.
+    let real_init = if !init_pso.is_null() && mh_emu::is_emu_pso(init_pso) {
+        ptr::null_mut()
+    } else {
+        init_pso
+    };
     // SAFETY: `self_` is a live command list.
     if let Some(o) = unsafe { orig_fn::<FnClClearState>(&T_CL_CLEAR_STATE, self_ as *mut _) } {
         // SAFETY: Forwards to original COM method.
-        unsafe { o(self_, init_pso) };
+        unsafe { o(self_, real_init) };
         track::on_cmd_clear_state(self_ as usize, init_pso as usize);
     }
 }
@@ -1883,6 +2018,8 @@ unsafe extern "system" fn hk_cl_copy_buffer_region(
     src_off: u64,
     num_bytes: u64,
 ) {
+    // SAFETY: Flush pending dispatches before copy.
+    unsafe { maybe_flush_pending(self_) };
     // SAFETY: `self_` is a live command list.
     if let Some(o) =
         unsafe { orig_fn::<FnClCopyBufferRegion>(&T_CL_COPY_BUFFER_REGION, self_ as *mut _) }
@@ -1901,6 +2038,8 @@ unsafe extern "system" fn hk_cl_copy_texture_region(
     src: *const c_void,
     src_box: *const c_void,
 ) {
+    // SAFETY: Flush pending dispatches before copy.
+    unsafe { maybe_flush_pending(self_) };
     // SAFETY: `self_` is a live command list.
     if let Some(o) =
         unsafe { orig_fn::<FnClCopyTextureRegion>(&T_CL_COPY_TEXTURE_REGION, self_ as *mut _) }
@@ -1915,10 +2054,351 @@ unsafe extern "system" fn hk_cl_copy_resource(
     dst: *mut c_void,
     src: *mut c_void,
 ) {
+    // SAFETY: Flush pending dispatches before copy.
+    unsafe { maybe_flush_pending(self_) };
     // SAFETY: `self_` is a live command list.
     if let Some(o) = unsafe { orig_fn::<FnClCopyResource>(&T_CL_COPY_RESOURCE, self_ as *mut _) } {
         // SAFETY: Passthrough to original COM method.
         unsafe { o(self_, dst, src) };
+    }
+}
+
+type FnClResolveSubresource = unsafe extern "system" fn(
+    *mut ID3D12GraphicsCommandList,
+    *mut c_void,
+    u32,
+    *mut c_void,
+    u32,
+    u32,
+);
+type FnClSetViewportsOrScissors =
+    unsafe extern "system" fn(*mut ID3D12GraphicsCommandList, u32, *const c_void);
+type FnClSetBlendFactor =
+    unsafe extern "system" fn(*mut ID3D12GraphicsCommandList, *const f32);
+type FnClSetStencilRef = unsafe extern "system" fn(*mut ID3D12GraphicsCommandList, u32);
+type FnClExecuteBundle = unsafe extern "system" fn(*mut ID3D12GraphicsCommandList, *mut c_void);
+type FnClSetDescriptorHeaps =
+    unsafe extern "system" fn(*mut ID3D12GraphicsCommandList, u32, *const *mut c_void);
+type FnClOmSetRenderTargets = unsafe extern "system" fn(
+    *mut ID3D12GraphicsCommandList,
+    u32,
+    *const D3D12CpuDescriptorHandle,
+    i32,
+    *const D3D12CpuDescriptorHandle,
+);
+type FnClClearDsv = unsafe extern "system" fn(
+    *mut ID3D12GraphicsCommandList,
+    D3D12CpuDescriptorHandle,
+    u32,
+    f32,
+    u8,
+    u32,
+    *const D3D12Rect,
+);
+type FnClClearRtv = unsafe extern "system" fn(
+    *mut ID3D12GraphicsCommandList,
+    D3D12CpuDescriptorHandle,
+    *const f32,
+    u32,
+    *const D3D12Rect,
+);
+type FnClDiscardResource =
+    unsafe extern "system" fn(*mut ID3D12GraphicsCommandList, *mut c_void, *const c_void);
+type FnClQuery =
+    unsafe extern "system" fn(*mut ID3D12GraphicsCommandList, *mut c_void, u32, u32);
+type FnClResolveQueryData = unsafe extern "system" fn(
+    *mut ID3D12GraphicsCommandList,
+    *mut c_void,
+    u32,
+    u32,
+    u32,
+    *mut c_void,
+    u64,
+);
+type FnClSetPredication =
+    unsafe extern "system" fn(*mut ID3D12GraphicsCommandList, *mut c_void, u64, u32);
+type FnClBeginRenderPass = unsafe extern "system" fn(
+    *mut ID3D12GraphicsCommandList4,
+    u32,
+    *const c_void,
+    *const c_void,
+    u32,
+);
+type FnClEndRenderPass = unsafe extern "system" fn(*mut ID3D12GraphicsCommandList4);
+
+unsafe extern "system" fn hk_cl_resolve_subresource(
+    self_: *mut ID3D12GraphicsCommandList,
+    dst: *mut c_void,
+    dst_sub: u32,
+    src: *mut c_void,
+    src_sub: u32,
+    fmt: u32,
+) {
+    // SAFETY: Flush pending dispatches before resolve.
+    unsafe { maybe_flush_pending(self_) };
+    // SAFETY: `self_` is a live command list.
+    if let Some(o) =
+        unsafe { orig_fn::<FnClResolveSubresource>(&T_CL_RESOLVE_SUBRESOURCE, self_ as *mut _) }
+    {
+        // SAFETY: Forwards exact arguments.
+        unsafe { o(self_, dst, dst_sub, src, src_sub, fmt) };
+    }
+}
+
+unsafe extern "system" fn hk_cl_rs_set_viewports(
+    self_: *mut ID3D12GraphicsCommandList,
+    num: u32,
+    vps: *const c_void,
+) {
+    // SAFETY: Flush pending dispatches before viewport change.
+    unsafe { maybe_flush_pending(self_) };
+    // SAFETY: `self_` is a live command list.
+    if let Some(o) =
+        unsafe { orig_fn::<FnClSetViewportsOrScissors>(&T_CL_RS_SET_VIEWPORTS, self_ as *mut _) }
+    {
+        // SAFETY: Forwards exact arguments.
+        unsafe { o(self_, num, vps) };
+    }
+}
+
+unsafe extern "system" fn hk_cl_rs_set_scissor_rects(
+    self_: *mut ID3D12GraphicsCommandList,
+    num: u32,
+    rects: *const c_void,
+) {
+    // SAFETY: Flush pending dispatches before scissor change.
+    unsafe { maybe_flush_pending(self_) };
+    // SAFETY: `self_` is a live command list.
+    if let Some(o) = unsafe {
+        orig_fn::<FnClSetViewportsOrScissors>(&T_CL_RS_SET_SCISSOR_RECTS, self_ as *mut _)
+    } {
+        // SAFETY: Forwards exact arguments.
+        unsafe { o(self_, num, rects) };
+    }
+}
+
+unsafe extern "system" fn hk_cl_om_set_blend_factor(
+    self_: *mut ID3D12GraphicsCommandList,
+    factor: *const f32,
+) {
+    // SAFETY: Flush pending dispatches before blend factor change.
+    unsafe { maybe_flush_pending(self_) };
+    // SAFETY: `self_` is a live command list.
+    if let Some(o) =
+        unsafe { orig_fn::<FnClSetBlendFactor>(&T_CL_OM_SET_BLEND_FACTOR, self_ as *mut _) }
+    {
+        // SAFETY: Forwards exact arguments.
+        unsafe { o(self_, factor) };
+    }
+}
+
+unsafe extern "system" fn hk_cl_om_set_stencil_ref(
+    self_: *mut ID3D12GraphicsCommandList,
+    stencil_ref: u32,
+) {
+    // SAFETY: Flush pending dispatches before stencil ref change.
+    unsafe { maybe_flush_pending(self_) };
+    // SAFETY: `self_` is a live command list.
+    if let Some(o) =
+        unsafe { orig_fn::<FnClSetStencilRef>(&T_CL_OM_SET_STENCIL_REF, self_ as *mut _) }
+    {
+        // SAFETY: Forwards exact arguments.
+        unsafe { o(self_, stencil_ref) };
+    }
+}
+
+unsafe extern "system" fn hk_cl_execute_bundle(
+    self_: *mut ID3D12GraphicsCommandList,
+    bundle: *mut c_void,
+) {
+    // SAFETY: Flush pending dispatches before ExecuteBundle.
+    unsafe { maybe_flush_pending(self_) };
+    // SAFETY: `self_` is a live command list.
+    if let Some(o) = unsafe { orig_fn::<FnClExecuteBundle>(&T_CL_EXECUTE_BUNDLE, self_ as *mut _) }
+    {
+        // SAFETY: Forwards exact arguments.
+        unsafe { o(self_, bundle) };
+    }
+}
+
+unsafe extern "system" fn hk_cl_set_descriptor_heaps(
+    self_: *mut ID3D12GraphicsCommandList,
+    num: u32,
+    heaps: *const *mut c_void,
+) {
+    // SAFETY: Flush pending dispatches before descriptor heap switch.
+    unsafe { maybe_flush_pending(self_) };
+    // SAFETY: `self_` is a live command list.
+    if let Some(o) =
+        unsafe { orig_fn::<FnClSetDescriptorHeaps>(&T_CL_SET_DESCRIPTOR_HEAPS, self_ as *mut _) }
+    {
+        // SAFETY: Forwards exact arguments.
+        unsafe { o(self_, num, heaps) };
+    }
+}
+
+unsafe extern "system" fn hk_cl_om_set_render_targets(
+    self_: *mut ID3D12GraphicsCommandList,
+    num_rtvs: u32,
+    rtvs: *const D3D12CpuDescriptorHandle,
+    single_range: i32,
+    dsv: *const D3D12CpuDescriptorHandle,
+) {
+    // SAFETY: Flush pending dispatches before RT/DSV change.
+    unsafe { maybe_flush_pending(self_) };
+    // SAFETY: `self_` is a live command list.
+    if let Some(o) =
+        unsafe { orig_fn::<FnClOmSetRenderTargets>(&T_CL_OM_SET_RENDER_TARGETS, self_ as *mut _) }
+    {
+        // SAFETY: Forwards exact arguments.
+        unsafe { o(self_, num_rtvs, rtvs, single_range, dsv) };
+    }
+}
+
+unsafe extern "system" fn hk_cl_clear_dsv(
+    self_: *mut ID3D12GraphicsCommandList,
+    dsv: D3D12CpuDescriptorHandle,
+    flags: u32,
+    depth: f32,
+    stencil: u8,
+    num_rects: u32,
+    rects: *const D3D12Rect,
+) {
+    // SAFETY: Flush pending dispatches before DSV clear.
+    unsafe { maybe_flush_pending(self_) };
+    // SAFETY: `self_` is a live command list.
+    if let Some(o) = unsafe { orig_fn::<FnClClearDsv>(&T_CL_CLEAR_DSV, self_ as *mut _) } {
+        // SAFETY: Forwards exact arguments.
+        unsafe { o(self_, dsv, flags, depth, stencil, num_rects, rects) };
+    }
+}
+
+unsafe extern "system" fn hk_cl_clear_rtv(
+    self_: *mut ID3D12GraphicsCommandList,
+    rtv: D3D12CpuDescriptorHandle,
+    color: *const f32,
+    num_rects: u32,
+    rects: *const D3D12Rect,
+) {
+    // SAFETY: Flush pending dispatches before RTV clear.
+    unsafe { maybe_flush_pending(self_) };
+    // SAFETY: `self_` is a live command list.
+    if let Some(o) = unsafe { orig_fn::<FnClClearRtv>(&T_CL_CLEAR_RTV, self_ as *mut _) } {
+        // SAFETY: Forwards exact arguments.
+        unsafe { o(self_, rtv, color, num_rects, rects) };
+    }
+}
+
+unsafe extern "system" fn hk_cl_discard_resource(
+    self_: *mut ID3D12GraphicsCommandList,
+    res: *mut c_void,
+    region: *const c_void,
+) {
+    // SAFETY: Flush pending dispatches before DiscardResource.
+    unsafe { maybe_flush_pending(self_) };
+    // SAFETY: `self_` is a live command list.
+    if let Some(o) =
+        unsafe { orig_fn::<FnClDiscardResource>(&T_CL_DISCARD_RESOURCE, self_ as *mut _) }
+    {
+        // SAFETY: Forwards exact arguments.
+        unsafe { o(self_, res, region) };
+    }
+}
+
+unsafe extern "system" fn hk_cl_begin_query(
+    self_: *mut ID3D12GraphicsCommandList,
+    heap: *mut c_void,
+    typ: u32,
+    idx: u32,
+) {
+    // SAFETY: Flush pending dispatches before BeginQuery so timestamps are exact.
+    unsafe { maybe_flush_pending(self_) };
+    // SAFETY: `self_` is a live command list.
+    if let Some(o) = unsafe { orig_fn::<FnClQuery>(&T_CL_BEGIN_QUERY, self_ as *mut _) } {
+        // SAFETY: Forwards exact arguments.
+        unsafe { o(self_, heap, typ, idx) };
+    }
+}
+
+unsafe extern "system" fn hk_cl_end_query(
+    self_: *mut ID3D12GraphicsCommandList,
+    heap: *mut c_void,
+    typ: u32,
+    idx: u32,
+) {
+    // SAFETY: Flush pending dispatches before EndQuery so timestamps are exact.
+    unsafe { maybe_flush_pending(self_) };
+    // SAFETY: `self_` is a live command list.
+    if let Some(o) = unsafe { orig_fn::<FnClQuery>(&T_CL_END_QUERY, self_ as *mut _) } {
+        // SAFETY: Forwards exact arguments.
+        unsafe { o(self_, heap, typ, idx) };
+    }
+}
+
+unsafe extern "system" fn hk_cl_resolve_query_data(
+    self_: *mut ID3D12GraphicsCommandList,
+    heap: *mut c_void,
+    typ: u32,
+    start_idx: u32,
+    num_queries: u32,
+    dst: *mut c_void,
+    dst_off: u64,
+) {
+    // SAFETY: Flush pending dispatches before ResolveQueryData.
+    unsafe { maybe_flush_pending(self_) };
+    // SAFETY: `self_` is a live command list.
+    if let Some(o) =
+        unsafe { orig_fn::<FnClResolveQueryData>(&T_CL_RESOLVE_QUERY_DATA, self_ as *mut _) }
+    {
+        // SAFETY: Forwards exact arguments.
+        unsafe { o(self_, heap, typ, start_idx, num_queries, dst, dst_off) };
+    }
+}
+
+unsafe extern "system" fn hk_cl_set_predication(
+    self_: *mut ID3D12GraphicsCommandList,
+    buf: *mut c_void,
+    aligned_off: u64,
+    op: u32,
+) {
+    // SAFETY: Flush pending dispatches before SetPredication.
+    unsafe { maybe_flush_pending(self_) };
+    // SAFETY: `self_` is a live command list.
+    if let Some(o) =
+        unsafe { orig_fn::<FnClSetPredication>(&T_CL_SET_PREDICATION, self_ as *mut _) }
+    {
+        // SAFETY: Forwards exact arguments.
+        unsafe { o(self_, buf, aligned_off, op) };
+    }
+}
+
+unsafe extern "system" fn hk_cl_begin_render_pass(
+    self_: *mut ID3D12GraphicsCommandList4,
+    num_rt: u32,
+    rts: *const c_void,
+    ds: *const c_void,
+    flags: u32,
+) {
+    // SAFETY: Flush pending dispatches before BeginRenderPass.
+    unsafe { maybe_flush_pending(self_ as *mut ID3D12GraphicsCommandList) };
+    // SAFETY: `self_` is a live command list 4+.
+    if let Some(o) =
+        unsafe { orig_fn::<FnClBeginRenderPass>(&T_CL_BEGIN_RENDER_PASS, self_ as *mut _) }
+    {
+        // SAFETY: Forwards exact arguments.
+        unsafe { o(self_, num_rt, rts, ds, flags) };
+    }
+}
+
+unsafe extern "system" fn hk_cl_end_render_pass(self_: *mut ID3D12GraphicsCommandList4) {
+    // SAFETY: Flush pending dispatches before EndRenderPass.
+    unsafe { maybe_flush_pending(self_ as *mut ID3D12GraphicsCommandList) };
+    // SAFETY: `self_` is a live command list 4+.
+    if let Some(o) =
+        unsafe { orig_fn::<FnClEndRenderPass>(&T_CL_END_RENDER_PASS, self_ as *mut _) }
+    {
+        // SAFETY: Forwards exact arguments.
+        unsafe { o(self_) };
     }
 }
 
@@ -1940,8 +2420,13 @@ unsafe extern "system" fn hk_cl_set_pipeline_state(
     self_: *mut ID3D12GraphicsCommandList,
     pso: *mut c_void,
 ) {
+    let is_emu = !pso.is_null() && mh_emu::is_emu_pso(pso);
+    if !is_emu {
+        // SAFETY: Flush pending dispatches before switching to a non-emulated PSO.
+        unsafe { maybe_flush_pending(self_) };
+    }
     track::on_cmd_set_pso(self_ as usize, pso as usize);
-    if !pso.is_null() && mh_emu::is_emu_pso(pso) {
+    if is_emu {
         return; // Stand-in PSOs are never bound directly on GPU.
     }
     // SAFETY: `self_` is a live command list.
@@ -1958,6 +2443,8 @@ unsafe extern "system" fn hk_cl_resource_barrier(
     num: u32,
     barriers: *const D3D12ResourceBarrier,
 ) {
+    // SAFETY: Flush pending dispatches before game resource barriers.
+    unsafe { maybe_flush_pending(self_) };
     // SAFETY: `self_` is a live command list.
     if let Some(o) =
         unsafe { orig_fn::<FnClResourceBarrier>(&T_CL_RESOURCE_BARRIER, self_ as *mut _) }
@@ -1971,6 +2458,8 @@ unsafe extern "system" fn hk_cl_set_compute_rs(
     self_: *mut ID3D12GraphicsCommandList,
     rs: *mut c_void,
 ) {
+    // SAFETY: Flush pending dispatches before compute root signature change.
+    unsafe { maybe_flush_pending(self_) };
     track::on_cmd_set_root_signature(self_ as usize, false, rs as usize);
     // SAFETY: `self_` is a live command list.
     if let Some(o) = unsafe { orig_fn::<FnClSetRootSig>(&T_CL_SET_COMPUTE_RS, self_ as *mut _) } {
@@ -2199,6 +2688,8 @@ unsafe extern "system" fn hk_cl_clear_uav_uint(
     num_rects: u32,
     rects: *const D3D12Rect,
 ) {
+    // SAFETY: Flush pending dispatches before UAV clear.
+    unsafe { maybe_flush_pending(self_) };
     // SAFETY: `self_` is a live command list.
     if let Some(o) = unsafe { orig_fn::<FnClClearUavUint>(&T_CL_CLEAR_UAV_UINT, self_ as *mut _) } {
         // SAFETY: Passthrough to original COM method.
@@ -2215,6 +2706,8 @@ unsafe extern "system" fn hk_cl_clear_uav_float(
     num_rects: u32,
     rects: *const D3D12Rect,
 ) {
+    // SAFETY: Flush pending dispatches before UAV clear.
+    unsafe { maybe_flush_pending(self_) };
     // SAFETY: `self_` is a live command list.
     if let Some(o) = unsafe { orig_fn::<FnClClearUavFloat>(&T_CL_CLEAR_UAV_FLOAT, self_ as *mut _) } {
         // SAFETY: Passthrough to original COM method.

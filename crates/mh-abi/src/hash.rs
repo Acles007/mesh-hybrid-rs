@@ -51,6 +51,45 @@ pub const fn mix_identity_with_core(umd_version: u64, core_fnv: u64) -> u64 {
     mix64(umd_version ^ mix64(core_fnv ^ GOLDEN64))
 }
 
+/// Fast deterministic 64-bit word-at-a-time hash for hot-path cache indexing.
+///
+/// Pure safe Rust (`#![forbid(unsafe_code)]`). Processes 8-byte little-endian
+/// chunks without cryptographic overhead.
+#[inline]
+pub fn fast_hash64(data: &[u8]) -> u64 {
+    let len = data.len() as u64;
+    let mut h = GOLDEN64 ^ len.wrapping_mul(MIX_C1);
+    let (chunks, rem) = data.as_chunks::<8>();
+    for chunk in chunks {
+        let w = u64::from_le_bytes(*chunk);
+        h = (h ^ w).wrapping_mul(MIX_C2);
+        h ^= h >> 31;
+    }
+    let mut tail = 0u64;
+    for (i, &b) in rem.iter().enumerate() {
+        tail |= u64::from(b) << (i * 8);
+    }
+    mix64(h ^ tail ^ len)
+}
+
+/// Deterministically combines stream component fast hashes into a single 64-bit lookup key.
+#[inline]
+pub const fn compute_stream_fast_hash(
+    as_fast: u64,
+    ms_fast: u64,
+    ps_fast: u64,
+    root_sig_hash64: u64,
+    gfx_state_fast: u64,
+    flags: u32,
+) -> u64 {
+    let mut h = mix64(ms_fast ^ 0x4D48_4D49_5354_524Du64);
+    h = mix64(h ^ as_fast.wrapping_add(GOLDEN64));
+    h = mix64(h ^ ps_fast.wrapping_add(MIX_C1));
+    h = mix64(h ^ root_sig_hash64.wrapping_add(MIX_C2));
+    h = mix64(h ^ gfx_state_fast.wrapping_add(0xD6E8_FEB8_6659_FD93));
+    mix64(h ^ (flags as u64))
+}
+
 // ---------------------------------------------------------------------------
 // SHA-256 (FIPS 180-4)
 // ---------------------------------------------------------------------------

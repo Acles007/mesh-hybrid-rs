@@ -16,6 +16,7 @@ pub mod cache;
 pub mod engine;
 pub mod logic;
 pub mod root_sig;
+pub mod standin;
 pub mod stream;
 pub mod track;
 
@@ -41,11 +42,12 @@ pub mod scratch {
 
 pub use cache::{init_paths as init, queue_rs_sidecar, queue_shader_sidecar};
 pub use engine::{
-    flush_emu_state_if_active, get_device_native16, handle_create_mesh_pipeline_state,
-    handle_dispatch_mesh, handle_execute_command_lists, handle_execute_indirect_mesh,
-    is_emu_pso, is_mesh_command_signature, on_cl_reset, on_device_created,
-    register_command_signature, set_device_native16, try_handle_execute_indirect_mesh, EmuClOps,
-    EmuDeviceOps, ExecuteIndirectOutcome, PfnQueueExecuteCommandLists,
+    flush_emu_state_if_active, flush_pending_dispatches, get_device_native16,
+    handle_create_mesh_pipeline_state, handle_dispatch_mesh, handle_execute_command_lists,
+    handle_execute_indirect_mesh, is_emu_pso, is_mesh_command_signature, on_cl_reset,
+    on_device_created, register_command_signature, set_device_native16,
+    try_handle_execute_indirect_mesh, EmuClOps, EmuDeviceOps, ExecuteIndirectOutcome,
+    PfnQueueExecuteCommandLists,
 };
 pub use root_sig::{
     build_root_signature_variants, canonicalize_root_signature, register_root_signature,

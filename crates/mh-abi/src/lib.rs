@@ -59,14 +59,20 @@
 
 pub mod crc32;
 pub mod hash;
+pub mod meta_index;
 pub mod pipeline_lib;
 pub mod pso_cache;
 pub mod registry;
 
 pub use crc32::{crc32_ieee, crc32_update};
 pub use hash::{
-    compute_layout_hash, fnv1a64, fnv1a64_le16, layout_canonical_bytes, mix64,
-    mix_identity_with_core, sha256, sha256_u64, LayoutKey, LAYOUT_POLICY_NEEDS_LOWER16,
+    compute_layout_hash, compute_stream_fast_hash, fast_hash64, fnv1a64, fnv1a64_le16,
+    layout_canonical_bytes, mix64, mix_identity_with_core, sha256, sha256_u64, LayoutKey,
+    LAYOUT_POLICY_NEEDS_LOWER16,
+};
+pub use meta_index::{
+    default_meta_index_path, entry_flags as meta_index_flags, MetaIndexBuilder, MetaIndexEntry,
+    MetaIndexError, MetaIndexHeader, MetaIndexQuery, MetaIndexTable, NO_BLOB,
 };
 pub use pipeline_lib::{
     default_pipeline_lib_path, make_pipeline_key, PipelineLibFile, PipelineLibHeader,

@@ -6,7 +6,7 @@
 use core::ffi::c_void;
 use core::ptr;
 use std::collections::HashMap;
-use std::sync::{Mutex, OnceLock, RwLock};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
 use mh_abi::sha256_u64;
 use mh_d3d12_raw::guids::{IID_ID3D12_ROOT_SIGNATURE, IID_ID3D12_VERSIONED_ROOT_SIGNATURE_DESERIALIZER};
@@ -35,6 +35,7 @@ use mh_d3d12_raw::ComPtr;
 
 use crate::cache::{get_pso_cache_state, queue_rs_sidecar};
 use crate::engine::EmuDeviceOps;
+use crate::logic::RootParamSigInfo;
 use crate::EMU_SCRATCH_SPACE;
 
 const PLACEHOLDER_SPACE: u32 = 10_000;
@@ -71,7 +72,8 @@ pub struct RsEmuInfo {
     pub emu_srv: i32,
     pub emu_args: i32,
     pub emu_off: i32,
-    pub params: Vec<RsParamLayout>,
+    pub params: Arc<[RsParamLayout]>,
+    pub param_sig_info: Arc<[RootParamSigInfo]>,
     pub mesh: bool,
     pub variants_built: bool,
     pub gfx_variant_rs: Option<ComPtr<ID3D12RootSignature>>,
@@ -562,6 +564,16 @@ pub unsafe fn register_root_signature(
         comp_com = compute_com;
     }
 
+    let params_arc: Arc<[RsParamLayout]> = Arc::from(rw.params.as_slice());
+    let param_sig_info: Arc<[RootParamSigInfo]> = Arc::from(
+        rw.params
+            .iter()
+            .map(|p| RootParamSigInfo {
+                typ: p.typ,
+                num_dwords: p.num_dwords,
+            })
+            .collect::<Vec<_>>(),
+    );
     let info = Box::leak(Box::new(Mutex::new(RsEmuInfo {
         original_hash64: hash64,
         original_blob: blob_copy,
@@ -571,7 +583,8 @@ pub unsafe fn register_root_signature(
         emu_srv: rw.emu_srv,
         emu_args: rw.emu_args,
         emu_off: rw.emu_off,
-        params: rw.params.clone(),
+        params: params_arc,
+        param_sig_info,
         mesh: rw.rewrite_gfx && rw.emu_uav >= 0,
         variants_built,
         gfx_variant_rs: gfx_com,
@@ -724,7 +737,16 @@ pub unsafe fn ensure_rs_variants(
     info.emu_srv = rw.emu_srv;
     info.emu_args = rw.emu_args;
     info.emu_off = rw.emu_off;
-    info.params = rw.params;
+    info.param_sig_info = Arc::from(
+        rw.params
+            .iter()
+            .map(|p| RootParamSigInfo {
+                typ: p.typ,
+                num_dwords: p.num_dwords,
+            })
+            .collect::<Vec<_>>(),
+    );
+    info.params = Arc::from(rw.params);
     info.mesh = true;
     info.variants_built = true;
     true

@@ -1632,4 +1632,261 @@ mod tests {
         assert!(release_reserved_upload_slot(1, r2, &mut pending, &mut owner));
         assert_eq!(pending[1], 0);
     }
+
+    #[test]
+    fn barrier_fusion_env_and_slot_disjointness() {
+        assert!(barrier_fusion_enabled_from_env(None));
+        assert!(barrier_fusion_enabled_from_env(Some("")));
+        assert!(barrier_fusion_enabled_from_env(Some("auto")));
+        assert!(barrier_fusion_enabled_from_env(Some("on")));
+        assert!(barrier_fusion_enabled_from_env(Some("1")));
+        assert!(!barrier_fusion_enabled_from_env(Some("off")));
+        assert!(!barrier_fusion_enabled_from_env(Some("0")));
+        assert!(!barrier_fusion_enabled_from_env(Some("false")));
+
+        let stride = 2u64 << 20;
+        let layout_total = 0x1051_0100u64 + (16u64 << 20);
+        let total = layout_total + 31 * stride;
+        let mut allocs = Vec::new();
+        let fast_sz = 48u64 << 10;
+        for i in 0..32u32 {
+            let a = try_alloc_scratch_slot(
+                &allocs,
+                32,
+                stride,
+                total,
+                layout_total,
+                fast_sz,
+                fast_sz,
+                0,
+                true,
+            )
+            .expect("slot should fit");
+            assert_eq!(a.slot, i);
+            assert_eq!(a.base_offset, u64::from(i) * fast_sz);
+            allocs.push(a);
+        }
+        // 32 tight 48 KiB FAST slots occupy 1.5 MiB total (L2-resident), disjoint.
+        assert_eq!(allocs.last().unwrap().idx_hi, 32 * fast_sz);
+        // 33rd slot exceeds max_slots -> flush required.
+        assert!(try_alloc_scratch_slot(
+            &allocs,
+            32,
+            stride,
+            total,
+            layout_total,
+            fast_sz,
+            fast_sz,
+            0,
+            true,
+        )
+        .is_none());
+
+        // Oversized single dispatch exceeds cap (FAST) or slot_stride (FALLBACK) -> immediate path.
+        assert!(try_alloc_scratch_slot(
+            &[],
+            32,
+            stride,
+            total,
+            layout_total,
+            u64::from(K_SCRATCH_CAP) + 4,
+            u64::from(K_SCRATCH_CAP) + 4,
+            0,
+            true,
+        )
+        .is_none());
+        assert!(try_alloc_scratch_slot(
+            &[],
+            32,
+            stride,
+            total,
+            layout_total,
+            stride + 4,
+            stride + 4,
+            0,
+            false,
+        )
+        .is_none());
+
+        // Fallback vertex region overlap detection: slot 0 idx_region=1 MiB, vtx=[1 MiB, 1.5 MiB).
+        // Slot 1 starts at 2 MiB; its idx is [2 MiB, 2 MiB+4 KiB) (safe).
+        let fb0 = try_alloc_scratch_slot(
+            &[],
+            32,
+            stride,
+            total,
+            layout_total,
+            8192,
+            1 << 20,
+            512 << 10,
+            false,
+        )
+        .unwrap();
+        let fb1 = try_alloc_scratch_slot(
+            &[fb0],
+            32,
+            stride,
+            total,
+            layout_total,
+            8192,
+            1 << 20,
+            512 << 10,
+            false,
+        );
+        assert!(fb1.is_some());
+
+        // Huge idx_region pushing vtx into slot 1's vtx region triggers overlap reject!
+        let fb_overlap = try_alloc_scratch_slot(
+            &[fb0],
+            32,
+            stride,
+            total,
+            layout_total,
+            8192,
+            100 << 20,
+            512 << 10,
+            false,
+        );
+        let fb_overlap2 = try_alloc_scratch_slot(
+            &[fb_overlap.unwrap()],
+            32,
+            stride,
+            total,
+            layout_total,
+            8192,
+            98 << 20,
+            512 << 10,
+            false,
+        );
+        assert!(fb_overlap2.is_none());
+    }
+
+    #[test]
+    fn cs_emission_order_groups_stably_and_respects_uav() {
+        let keys = [(10u64, 1usize), (20, 2), (10, 1), (30, 3), (20, 2)];
+        let grouped = plan_cs_emission_order(&keys, false);
+        assert_eq!(grouped, vec![0, 2, 1, 4, 3]);
+        let strict = plan_cs_emission_order(&keys, true);
+        assert_eq!(strict, vec![0, 1, 2, 3, 4]);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Barrier Fusion & multi-slot scratch ring allocator (Hito 5A Fase 2)
+// ---------------------------------------------------------------------------
+
+/// Parses `MESH_HYBRID_BARRIER_FUSION` (`auto`/`on`/`1` -> `true`, `off`/`0`/`false` -> `false`).
+pub fn barrier_fusion_enabled_from_env(val: Option<&str>) -> bool {
+    match val {
+        None => true,
+        Some(raw) => {
+            let t = raw.trim();
+            !(t.eq_ignore_ascii_case("off") || t == "0" || t.eq_ignore_ascii_case("false"))
+        }
+    }
+}
+
+/// Disjoint byte ranges allocated inside the contiguous multi-slot scratch ring
+/// for a single deferred compute/graphics dispatch pair.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ScratchSlotAlloc {
+    pub slot: u32,
+    pub base_offset: u64,
+    pub idx_lo: u64,
+    pub idx_hi: u64,
+    pub vtx_lo: u64,
+    pub vtx_hi: u64,
+}
+
+#[inline]
+const fn ranges_overlap(a_lo: u64, a_hi: u64, b_lo: u64, b_hi: u64) -> bool {
+    a_lo < a_hi && b_lo < b_hi && a_lo < b_hi && b_lo < a_hi
+}
+
+/// Attempts to reserve the next slot in the contiguous scratch ring, verifying
+/// that index and vertex intervals do not overlap any already-queued dispatch.
+#[allow(clippy::too_many_arguments)]
+pub fn try_alloc_scratch_slot(
+    existing: &[ScratchSlotAlloc],
+    max_slots: u32,
+    slot_stride: u64,
+    total_scratch_bytes: u64,
+    scratch_layout_total: u64,
+    used_idx_bytes: u64,
+    idx_region: u64,
+    used_vtx_bytes: u64,
+    index_only: bool,
+) -> Option<ScratchSlotAlloc> {
+    let slot = existing.len() as u32;
+    if slot >= max_slots || used_idx_bytes == 0 {
+        return None;
+    }
+    let base = if index_only {
+        // Pack FAST (index-only) slots tightly so multi-dispatch batches stay L2-resident.
+        existing.last().map_or(0, |e| (e.idx_hi + 255) & !255)
+    } else {
+        if used_idx_bytes > slot_stride {
+            return None;
+        }
+        u64::from(slot).checked_mul(slot_stride)?
+    };
+    if base.checked_add(scratch_layout_total)? > total_scratch_bytes {
+        return None;
+    }
+    let idx_lo = base;
+    let idx_hi = base.checked_add(used_idx_bytes)?;
+    if index_only && idx_hi > u64::from(K_SCRATCH_CAP) {
+        return None;
+    }
+    let (vtx_lo, vtx_hi) = if index_only || used_vtx_bytes == 0 {
+        (0, 0)
+    } else {
+        if used_vtx_bytes > slot_stride {
+            return None;
+        }
+        let vlo = base.checked_add(idx_region)?;
+        let vhi = vlo.checked_add(used_vtx_bytes)?;
+        if vhi > base.checked_add(u64::from(K_SCRATCH_CAP))? {
+            return None;
+        }
+        (vlo, vhi)
+    };
+
+    for e in existing {
+        if ranges_overlap(idx_lo, idx_hi, e.idx_lo, e.idx_hi)
+            || ranges_overlap(idx_lo, idx_hi, e.vtx_lo, e.vtx_hi)
+            || ranges_overlap(vtx_lo, vtx_hi, e.idx_lo, e.idx_hi)
+            || ranges_overlap(vtx_lo, vtx_hi, e.vtx_lo, e.vtx_hi)
+        {
+            return None;
+        }
+    }
+
+    Some(ScratchSlotAlloc {
+        slot,
+        base_offset: base,
+        idx_lo,
+        idx_hi,
+        vtx_lo,
+        vtx_hi,
+    })
+}
+
+/// Computes the compute-pass emission order for a fused batch.
+///
+/// Groups dispatches by `(mesh_group_id_or_layout_hash, cs_pso_ptr)` stably so
+/// identical shaders execute back-to-back with minimal PSO switches. Falls back
+/// to strict submission order `0..keys.len()` whenever any dispatch binds a
+/// game UAV. Graphics (`VS`) ALWAYS executes in strict submission order.
+pub fn plan_cs_emission_order(keys: &[(u64, usize)], has_game_uav: bool) -> Vec<usize> {
+    let mut order: Vec<usize> = (0..keys.len()).collect();
+    if has_game_uav || keys.len() <= 1 {
+        return order;
+    }
+    let first = keys[0];
+    if keys.iter().all(|&k| k == first) {
+        return order;
+    }
+    order.sort_by_key(|&i| keys[i]);
+    order
 }

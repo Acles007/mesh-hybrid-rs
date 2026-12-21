@@ -13,13 +13,18 @@ use std::os::windows::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
+use mh_abi::meta_index::{
+    default_meta_index_path, entry_flags as mi_flags, MetaIndexBuilder, MetaIndexEntry, NO_BLOB,
+};
 use mh_abi::pipeline_lib::{default_pipeline_lib_path, make_pipeline_key, PipelineLibFile};
 use mh_abi::pso_cache::{
     compute_gfx_aux_hash, default_pso_cache_path, is_valid_stage, PsoCacheEntry, PsoCacheFile,
     PsoStage,
 };
-use mh_abi::registry::CONVERT_ABI_CURRENT;
-use mh_abi::{fnv1a64_le16, mix_identity_with_core, sha256_u64};
+use mh_abi::registry::{RegistryTable, CONVERT_ABI_CURRENT};
+use mh_abi::{
+    compute_stream_fast_hash, fast_hash64, fnv1a64_le16, mix_identity_with_core, sha256_u64,
+};
 use mh_d3d12_raw::guids::{
     CLSID_D3D12_SDK_CONFIGURATION, IID_ID3D10_DEVICE, IID_ID3D11_DEVICE, IID_ID3D12_DEVICE,
     IID_ID3D12_DEVICE1, IID_ID3D12_DEVICE2, IID_ID3D12_DEVICE6, IID_ID3D12_PIPELINE_LIBRARY1,
@@ -782,7 +787,7 @@ fn commit_driver_cache(dev6: Option<&ComPtr<ID3D12Device6>>, timeout_ms: i32) ->
 // Sidecars
 // ---------------------------------------------------------------------------
 
-fn index_ps_sidecars(dirs: &[String]) -> BTreeMap<u64, Vec<u8>> {
+fn index_shader_sidecars(dirs: &[String], suffixes: &[&str]) -> BTreeMap<u64, Vec<u8>> {
     let mut map = BTreeMap::new();
     for dir in dirs {
         let base = Path::new(dir);
@@ -797,7 +802,7 @@ fn index_ps_sidecars(dirs: &[String]) -> BTreeMap<u64, Vec<u8>> {
                     return None;
                 }
                 let lower = e.file_name().to_string_lossy().to_ascii_lowercase();
-                if lower.ends_with(".ps.dxil") || lower.ends_with(".ps.cso") {
+                if suffixes.iter().any(|suf| lower.ends_with(suf)) {
                     Some(e.path())
                 } else {
                     None
@@ -819,6 +824,197 @@ fn index_ps_sidecars(dirs: &[String]) -> BTreeMap<u64, Vec<u8>> {
         }
     }
     map
+}
+
+fn index_ps_sidecars(dirs: &[String]) -> BTreeMap<u64, Vec<u8>> {
+    index_shader_sidecars(dirs, &[".ps.dxil", ".ps.cso"])
+}
+
+/// Generates `meta_index.bin` (`MHMI` v1) as a sibling of `pipeline_lib.bin`
+/// for O(1) Zero-Parse runtime lookup in `d3d12.dll`.
+#[allow(clippy::too_many_arguments)]
+pub fn write_meta_index_for_warm(
+    pipeline_lib_path: &Path,
+    adapter_luid: u64,
+    driver_version: u64,
+    table: &RegistryTable,
+    artifacts: &[LoadedBundle],
+    shader_dirs: &[String],
+    ps_dirs: &[String],
+) -> Result<(PathBuf, usize, usize, usize), String> {
+    use mh_dxil::dxbc::shader_needs_native16;
+    use mh_dxil::meta::{
+        VARIANT_FLAG_AVAILABLE, VARIANT_FLAG_COMPACTED, VARIANT_FLAG_INDEX_R16,
+    };
+
+    let ms_map = index_shader_sidecars(shader_dirs, &[".ms.dxil", ".ms.cso"]);
+    let as_map = index_shader_sidecars(shader_dirs, &[".as.dxil", ".as.cso"]);
+    let ps_map = index_ps_sidecars(ps_dirs);
+
+    let mut builder = MetaIndexBuilder::new();
+    for a in artifacts {
+        if a.meta.layout_hash == 0 || a.dir.as_os_str().is_empty() {
+            continue;
+        }
+        let Ok(gfx_state) = fs::read(a.dir.join("gfx_state.bin")) else {
+            continue;
+        };
+        if gfx_state.is_empty() || !gfx_state.len().is_multiple_of(8) {
+            continue;
+        }
+        let Some(ms_bytes) = ms_map.get(&a.meta.dxil_ms_hash) else {
+            continue;
+        };
+        let ps_bytes: &[u8] = if a.meta.dxil_ps_hash != 0 {
+            let Some(pb) = ps_map.get(&a.meta.dxil_ps_hash) else {
+                continue;
+            };
+            pb.as_slice()
+        } else {
+            &[]
+        };
+        let as_bytes: &[u8] = if a.meta.dxil_as_hash != 0 {
+            let Some(ab) = as_map.get(&a.meta.dxil_as_hash) else {
+                continue;
+            };
+            ab.as_slice()
+        } else {
+            &[]
+        };
+
+        let ms_fast = fast_hash64(ms_bytes);
+        let ps_fast = if ps_bytes.is_empty() {
+            0
+        } else {
+            fast_hash64(ps_bytes)
+        };
+        let as_fast = if as_bytes.is_empty() {
+            0
+        } else {
+            fast_hash64(as_bytes)
+        };
+        let gfx_state_fast = fast_hash64(&gfx_state);
+        let stream_hash64 = compute_stream_fast_hash(
+            as_fast,
+            ms_fast,
+            ps_fast,
+            a.meta.root_sig_hash,
+            gfx_state_fast,
+            0,
+        );
+        let gfx_aux_hash = compute_gfx_aux_hash(&gfx_state, ps_bytes);
+
+        let res = table.resolve(a.meta.layout_hash);
+        if res.rejected {
+            continue;
+        }
+        let mut flags = 0u16;
+        let mut entry_index_size = 0u16;
+        let mut entry_uvi_size = 0u16;
+        let mut output_topology = 3u16;
+        let mut mesh_group_id = a.meta.mesh_group_id;
+        if let Some(e) = res.entry {
+            flags |= mi_flags::HAS_REGISTRY_ENTRY;
+            if res.use_fast_path {
+                flags |= mi_flags::USE_FAST_PATH;
+            }
+            entry_index_size = e.geometry.index_size;
+            entry_uvi_size = e.geometry.unique_vertex_index_size;
+            output_topology = e.geometry.output_topology;
+            mesh_group_id = e.identity.mesh_group_id;
+        }
+        if !as_bytes.is_empty() {
+            flags |= mi_flags::HAS_AS;
+        }
+        if output_topology == 2 {
+            flags |= mi_flags::IS_LINE;
+        }
+        if shader_needs_native16(ms_bytes) {
+            flags |= mi_flags::MS_NEEDS_LOWER16;
+        }
+        if !ps_bytes.is_empty() && shader_needs_native16(ps_bytes) {
+            flags |= mi_flags::PS_NEEDS_NATIVE16;
+        }
+
+        let fast_avail = (a.meta.fast.flags & VARIANT_FLAG_AVAILABLE) != 0
+            && !a.fast_cs.is_empty()
+            && !a.fast_vs.is_empty();
+        let (fast_cs_blob_idx, fast_cs_crc32, fast_vs_blob_idx, fast_vs_crc32) = if fast_avail {
+            flags |= mi_flags::FAST_AVAILABLE;
+            if (a.meta.fast.flags & VARIANT_FLAG_COMPACTED) != 0 {
+                flags |= mi_flags::FAST_COMPACTED;
+            }
+            if (a.meta.fast.flags & VARIANT_FLAG_INDEX_R16) != 0 {
+                flags |= mi_flags::FAST_INDEX_R16;
+            }
+            let (ci, cc) = builder.intern_blob(&a.fast_cs).map_err(|e| e.0)?;
+            let (vi, vc) = builder.intern_blob(&a.fast_vs).map_err(|e| e.0)?;
+            (ci, cc, vi, vc)
+        } else {
+            (NO_BLOB, 0, NO_BLOB, 0)
+        };
+
+        let (as_cs_blob_idx, as_cs_crc32) = if !a.as_cs.is_empty() {
+            builder.intern_blob(&a.as_cs).map_err(|e| e.0)?
+        } else {
+            (NO_BLOB, 0)
+        };
+
+        let fb_avail = (a.meta.fallback.flags & VARIANT_FLAG_AVAILABLE) != 0
+            && !a.fallback_cs.is_empty()
+            && !a.fallback_vs.is_empty();
+        if fb_avail {
+            flags |= mi_flags::FALLBACK_AVAILABLE;
+        }
+
+        builder
+            .push_entry(MetaIndexEntry {
+                stream_hash64,
+                ms_fast_hash: ms_fast,
+                ps_fast_hash: ps_fast,
+                as_fast_hash: as_fast,
+                gfx_state_fast_hash: gfx_state_fast,
+                root_sig_hash64: a.meta.root_sig_hash,
+                ms_len: ms_bytes.len() as u32,
+                ps_len: ps_bytes.len() as u32,
+                as_len: as_bytes.len() as u32,
+                gfx_state_len: gfx_state.len() as u32,
+                layout_hash: a.meta.layout_hash,
+                mesh_group_id,
+                ms_hash64: a.meta.dxil_ms_hash,
+                ps_hash64: a.meta.dxil_ps_hash,
+                as_hash64: a.meta.dxil_as_hash,
+                gfx_aux_hash,
+                bundle_crc32: a.meta.bundle_crc32,
+                entry_index_size,
+                entry_uvi_size,
+                output_topology,
+                flags,
+                fast_max_prims: a.meta.fast.max_prims,
+                fast_max_groups: a.meta.fast.max_groups,
+                fast_idx_region: a.meta.fast.idx_region,
+                fb_max_prims: a.meta.fallback.max_prims,
+                fb_max_groups: a.meta.fallback.max_groups,
+                fb_idx_region: a.meta.fallback.idx_region,
+                fast_cs_blob_idx,
+                fast_vs_blob_idx,
+                as_cs_blob_idx,
+                fast_cs_crc32,
+                fast_vs_crc32,
+                as_cs_crc32,
+                reserved: [0; 5],
+            })
+            .map_err(|e| e.0)?;
+    }
+
+    if builder.entry_count() == 0 {
+        return Err("no indexable entries (missing shader sidecars or gfx_state.bin)".to_string());
+    }
+    let out_path = default_meta_index_path(pipeline_lib_path);
+    let bytes = builder
+        .save_file(&out_path, adapter_luid, driver_version, CONVERT_ABI_CURRENT)
+        .map_err(|e| e.0)?;
+    Ok((out_path, builder.entry_count(), builder.blob_count(), bytes))
 }
 
 fn load_rs_sidecar(dirs: &[String], hash16: &str, suffix: &str) -> Option<Vec<u8>> {

@@ -636,6 +636,32 @@ fn run_warm(raw_args: &[String], opts: &WarmerOptions) -> i32 {
             return finish_report(t_start, &report_path, &mut report, opts.quiet, 1);
         }
 
+        if wr.pipeline_lib_written && wr.identity_ok && !report.pipeline_lib_path.is_empty() {
+            match mh_warmer::d3d12::write_meta_index_for_warm(
+                Path::new(&report.pipeline_lib_path),
+                wr.adapter_luid,
+                wr.driver_version,
+                &table,
+                &artifacts,
+                &shader_dirs,
+                &ps_dirs,
+            ) {
+                Ok((p, entries, blobs, bytes)) => {
+                    if !opts.quiet {
+                        println!(
+                            "meta_index: path={} entries={entries} blobs={blobs} bytes={bytes} written=1",
+                            p.display()
+                        );
+                    }
+                }
+                Err(e) => {
+                    if !opts.quiet {
+                        eprintln!("mesh_warmer: meta_index skipped: {e}");
+                    }
+                }
+            }
+        }
+
         for (i, j) in jobs.iter().enumerate() {
             let o = wr.outcomes.get(i).cloned().unwrap_or_else(|| JobOutcome {
                 ok: false,

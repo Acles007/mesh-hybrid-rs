@@ -21,7 +21,7 @@ Estado actual: **Hitos 0–4 completados (`v0.8.0` estable)**. `mh-abi` y `mh-dx
 | `crates/mh-proxy/` | Proxy `cdylib` → `d3d12.dll` (Hito 3): exports `.def` (70 symbols), 66 thunks `global_asm!`, `SlotTab` thread-safe, hooks COM y carga diferida Agility SDK. |
 | `crates/mh-warmer/` | Precompilador offline `mesh_warmer.exe` (Hito 2): CLI compatible con C++ v0.8.0, 5 etapas (`CsFast`, `CsFallback`, `GfxFast`, `GfxFallback`, `AsCs`), `NullVs`, `rayon`, `--target-exe`, `pso_cache.bin` v2 y `pipeline_lib.bin` MHPL v1. |
 | `scripts/` | Suites reproducibles de benchmark Hito 2 (`run_hito2_benchmark.ps1`) y Hito 3 / `v0.8.0` (`run_hito3_benchmark.ps1`, 7 modos Rust vs C++ v0.8.0 vs `MeshEmu` + sonda `rs_prewarmed`). |
-| `docs/` | Plan maestro (`RUST_PORT_PLAN.md`), mapa DXIL (`HITO1_DXIL_MAP.md`), análisis y benchmarks (`BENCHMARK.md`, `benchmark_results.json`, `BENCHMARK_HITO2.md`, `BENCHMARK_HITO3.md`, JSONs saneados). |
+| `docs/` | Plan maestro (`RUST_PORT_PLAN.md`), mapa DXIL (`HITO1_DXIL_MAP.md`), análisis y benchmarks (`BENCHMARK.md`, `benchmark_results.json`, `BENCHMARK_HITO2.md`, `BENCHMARK_HITO3.md`, `BENCHMARK_HITO5A.md`, JSONs saneados). |
 | `refs/` | **No versionado** (solo lectura local). Checkout de referencia `mesh-hybrid` C++ usado para validación cruzada. |
 
 ## Estado por hitos
@@ -33,6 +33,15 @@ Estado actual: **Hitos 0–4 completados (`v0.8.0` estable)**. `mh-abi` y `mh-dx
 | Hito 2 — Warmer offline paralelo (`mesh_warmer.exe`) | `mh-d3d12-raw`, `mh-warmer` | ✅ Completado |
 | Hito 3 — Motor de emulación + proxy `d3d12.dll` | `mh-emu`, `mh-proxy`, `mh-d3d12-raw`, `mh-dxil` | ✅ Completado |
 | Hito 4 — Release estable `v0.8.0` (70 exports, `--prepare`, perf `Indirect`, API/doc-tests) | workspace completo | ✅ Completado |
+| Hito 5A — PSO *zero-parse* O(1) (`MHMI` v1 + `EmuStandInPso`) + *Barrier Fusion* (`v0.9.0-alpha.0`) | `mh-abi`, `mh-d3d12-raw`, `mh-emu`, `mh-proxy`, `mh-warmer` | ✅ Completado (pre-release) |
+
+### Hito 5A verificado + Benchmark (`v0.9.0-alpha.0`, pre-release)
+
+- **Fase 1 — `CreatePipelineState` O(1):** `meta_index.bin` (`MHMI` v1, generado por `mesh_warmer.exe`) + `EmuStandInPso` (COM sin llamadas al driver). `ColdStart` `rs_prewarmed` **0.238 ms** (**−75.75 %** vs `meshemu_cold`, **−80.98 %** vs C++ prewarmed); `ColdStartHeavy` **2.098 ms** (**−78.14 %** / **−84.56 %**); sonda `dxil_parses=0`.
+- **Fase 2 — *Barrier Fusion* + anillo de scratch (`MESH_HYBRID_BARRIER_FUSION=auto|off`):** `MultiDispatch` `rs_fast` **11.64 µs GPU / 0.33 µs CPU** (**−13.25 % GPU / −77.24 % CPU** vs `meshemu_vs`; **−15.53 % / −81.03 %** vs `cpp_fast`). `Standard` **12.50 µs** (**−15.75 %** vs `cpp_fast`); `Large` **57.35 µs** (+3.60 % vs `cpp_fast`).
+- `d3d12.dll` **1 011 200 B**, **70 exports exactos**, **0** imports prohibidos; **84/84** tests, `clippy` sin warnings, **4/4** samples oficiales.
+- Hallazgo abierto para 5B: `FALLBACK` (stride `2 MiB`) es más lento que `FAST`.
+- Reporte y datos: [`docs/BENCHMARK_HITO5A.md`](docs/BENCHMARK_HITO5A.md), [`docs/benchmark_hito5a_results.json`](docs/benchmark_hito5a_results.json).
 
 ### Resumen `v0.8.0` (Hito 4)
 
