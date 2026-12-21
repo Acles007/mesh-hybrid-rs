@@ -9,8 +9,8 @@ use std::path::{Path, PathBuf};
 use mh_abi::crc32_ieee;
 use mh_abi::registry::CONVERT_ABI_CURRENT;
 use mh_dxil::meta::{
-    compute_bundle_crc, validate_variant_basic, MetaFile, K_AS_MAX_PAYLOAD_BYTES,
-    K_META_HEADER_SIZE, K_META_MAGIC, K_META_VERSION,
+    compute_bundle_crc_ex, tier0_vs_meta, validate_variant_basic, MetaFile,
+    K_AS_MAX_PAYLOAD_BYTES, K_META_HEADER_SIZE, K_META_MAGIC, K_META_VERSION,
 };
 
 const MAX_ARTIFACT_BYTES: u64 = 256 << 20;
@@ -24,6 +24,7 @@ pub struct LoadedBundle {
     pub fallback_cs: Vec<u8>,
     pub fallback_vs: Vec<u8>,
     pub as_cs: Vec<u8>,
+    pub tier0_vs: Vec<u8>,
 }
 
 /// Returns `<cache_root>/v<CONVERT_ABI_CURRENT>/<layout_hash_hex16>`.
@@ -94,20 +95,33 @@ pub fn load_bundle(cache_root: &Path, layout_hash: u64) -> Result<LoadedBundle, 
         return Err("meta.bin reserved0 non-zero".to_string());
     }
 
+    let has_as = meta.dxil_as_hash != 0;
     let as_cs_size = meta.reserved[0];
     let as_cs_crc = meta.reserved[1];
     let as_payload_bytes = meta.reserved[2];
-    if meta.dxil_as_hash == 0 {
-        if as_cs_size != 0 || as_cs_crc != 0 || as_payload_bytes != 0 {
-            return Err("meta.bin reserved fields non-zero".to_string());
+    let tier0_meta: Option<(u32, u32)> = if !has_as {
+        let all_zero = as_cs_size == 0 && as_cs_crc == 0 && as_payload_bytes == 0;
+        if all_zero {
+            None
+        } else {
+            if as_payload_bytes != 0 {
+                return Err("meta.bin reserved fields non-zero".to_string());
+            }
+            let Some(t) = tier0_vs_meta(&meta) else {
+                return Err("meta.bin invalid Tier-0 metadata in reserved fields".to_string());
+            };
+            Some(t)
         }
-    } else if as_cs_size == 0
-        || as_cs_crc == 0
-        || as_payload_bytes == 0
-        || as_payload_bytes > K_AS_MAX_PAYLOAD_BYTES
-    {
-        return Err("meta.bin invalid AS metadata in reserved fields".to_string());
-    }
+    } else {
+        if as_cs_size == 0
+            || as_cs_crc == 0
+            || as_payload_bytes == 0
+            || as_payload_bytes > K_AS_MAX_PAYLOAD_BYTES
+        {
+            return Err("meta.bin invalid AS metadata in reserved fields".to_string());
+        }
+        None
+    };
 
     if meta.layout_hash != layout_hash {
         return Err("meta.bin layout_hash mismatch".to_string());
@@ -129,10 +143,14 @@ pub fn load_bundle(cache_root: &Path, layout_hash: u64) -> Result<LoadedBundle, 
         meta.fallback.vs_size,
         meta.fallback.vs_crc32,
     )?;
-    let as_cs = if as_cs_size > 0 {
+    let as_cs = if has_as {
         read_artifact(&dir, "as_cs.dxil", as_cs_size, as_cs_crc)?
     } else {
         Vec::new()
+    };
+    let tier0_vs = match tier0_meta {
+        Some((sz, crc)) => read_artifact(&dir, "tier0_vs.dxil", sz, crc)?,
+        None => Vec::new(),
     };
 
     let crc_bytes =
@@ -149,13 +167,14 @@ pub fn load_bundle(cache_root: &Path, layout_hash: u64) -> Result<LoadedBundle, 
         return Err("bundle.crc32 mismatch".to_string());
     }
 
-    let computed = compute_bundle_crc(
+    let computed = compute_bundle_crc_ex(
         &meta,
         &fast_cs,
         &fast_vs,
         &fallback_cs,
         &fallback_vs,
         (!as_cs.is_empty()).then_some(as_cs.as_slice()),
+        (!tier0_vs.is_empty()).then_some(tier0_vs.as_slice()),
     );
     if computed != meta.bundle_crc32 {
         return Err("bundle crc32 content mismatch".to_string());
@@ -169,5 +188,6 @@ pub fn load_bundle(cache_root: &Path, layout_hash: u64) -> Result<LoadedBundle, 
         fallback_cs,
         fallback_vs,
         as_cs,
+        tier0_vs,
     })
 }

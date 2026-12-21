@@ -39,7 +39,7 @@ use crate::logic::RootParamSigInfo;
 use crate::EMU_SCRATCH_SPACE;
 
 const PLACEHOLDER_SPACE: u32 = 10_000;
-const EMU_OFF_DWORDS: u32 = 3;
+const EMU_OFF_DWORDS: u32 = 6;
 
 #[derive(Clone, Copy, Debug, Default)]
 pub struct RsParamLayout {
@@ -232,7 +232,7 @@ pub fn canonicalize_root_signature(blob: &[u8]) -> Option<Vec<u8>> {
 }
 
 /// Builds `gfx` and `compute` root signature variants appending `space 999`
-/// (`u0`, `t0`, `t1`, `b0[3]`).
+/// (`u0`, `t0`, `t1`, `b0[6]`).
 pub fn build_root_signature_variants(
     blob: &[u8],
     require_mesh_visibility: bool,

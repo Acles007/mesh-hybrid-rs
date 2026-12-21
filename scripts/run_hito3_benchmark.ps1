@@ -1,6 +1,6 @@
 ﻿#requires -Version 5.1
 <#
-run_hito3_benchmark.ps1 — Reproducible end-to-end benchmark for mesh-hybrid-rs (Hito 3 / Hito 4 / v0.8.0).
+run_hito3_benchmark.ps1 — Reproducible end-to-end benchmark for mesh-hybrid-rs (Hito 3 / Hito 4 / Hito 5A / Hito 5B v0.9.0).
 
 Compares Rust (d3d12.dll + mesh_warmer.exe) vs C++ v0.8.0 vs MeshEmu 0.3.1-beta across 7 modes
 on the real host GPU without modifying refs/ or -CppRepoRoot:
@@ -33,7 +33,12 @@ param(
     [int]$MultiFrames = 32,
     [int]$MultiWarmup = 32,
     [string[]]$Suites = @('All'),
-    [string]$OutDir = 'build\bench_hito3'
+    [string]$OutDir = 'build\bench_hito3',
+    [string]$RustBundlesSrc = '',
+    [string]$RustRegistrySrc = '',
+    [string]$RustSidecarRsSrc = '',
+    [string]$RustSidecarShSrc = '',
+    [string]$RustGfxStateSrc = ''
 )
 
 $ErrorActionPreference = 'Stop'
@@ -44,6 +49,11 @@ function Test-SuiteWanted {
     return ($SuiteList -contains 'All') -or ($SuiteList -contains $Name)
 }
 $RepoRoot = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
+if (-not $RustBundlesSrc) { $RustBundlesSrc = Join-Path $RepoRoot 'build\prep_hito5b\cache2\v11' }
+if (-not $RustRegistrySrc) { $RustRegistrySrc = Join-Path $RepoRoot 'build\prep_hito5b\registry_hito5b.bin' }
+if (-not $RustSidecarRsSrc) { $RustSidecarRsSrc = Join-Path $RepoRoot 'build\prep_hito5b\logs\warmup\rs' }
+if (-not $RustSidecarShSrc) { $RustSidecarShSrc = Join-Path $RepoRoot 'build\prep_hito5b\logs\warmup\shaders' }
+if (-not $RustGfxStateSrc) { $RustGfxStateSrc = Join-Path $RepoRoot 'build\prep_hito5b\capture_cache\v11\983fa4a8d7cae8a3\gfx_state.bin' }
 $BenchRoot = if ([System.IO.Path]::IsPathRooted($OutDir)) { $OutDir } else { Join-Path $RepoRoot $OutDir }
 $WorkDir = Join-Path $BenchRoot 'work'
 $LogsDir = Join-Path $BenchRoot 'logs'
@@ -230,6 +240,8 @@ function Get-CaptureSummary {
         exists = (Test-Path $Path)
         variant_fast_count = 0
         variant_fallback_count = 0
+        variant_tier0_count = 0
+        tier0_dispatches = 0
         indirect_fast_count = 0
         emulated_dispatches = 0
         skipped_dispatches = 0
@@ -265,6 +277,9 @@ function Get-CaptureSummary {
                 }
             } elseif ($msg -match 'variant=FALLBACK') {
                 $res.variant_fallback_count++
+            } elseif ($msg -match 'variant=TIER0') {
+                $res.variant_tier0_count++
+                if ($msg -match 'tier0=1') { $res.tier0_dispatches++ }
             }
             if ($msg -match 'emu: pso_cache cargado') { $res.loaded_pso_cache = $true }
             if ($msg -match 'emu: pipeline_lib cargado') { $res.loaded_pipeline_lib = $true }
@@ -363,7 +378,9 @@ foreach ($p in @(
     $RsProxyDll, $RsWarmerExe, $CppProxyDll, $CppWarmerExe, $CppDxcDir,
     $MeshEmuProxyDll, $MeshEmuConvSrc, $MeshEmuDumpSrc, $MeshEmuCacheSrc,
     $HarnessExe, $ShadersSrc, $AgilityCoreSrc, $BundlesSrc, $RegistrySrc,
-    $SidecarRsSrc, $SidecarShSrc, $RefScript
+    $SidecarRsSrc, $SidecarShSrc, $RefScript,
+    $RustBundlesSrc, $RustRegistrySrc, $RustSidecarRsSrc, $RustSidecarShSrc,
+    $RustGfxStateSrc
 )) {
     Assert-True (Test-Path $p) "Required input not found: $p"
 }
@@ -510,19 +527,33 @@ if ((Test-SuiteWanted 'Standard') -or (Test-SuiteWanted 'Large')) {
     }
 }
 
-# Generate fresh pso_cache.bin + pipeline_lib.bin using Rust and C++ warmers (16 bundles = 64 PSOs)
-$sharedWarmDir = Join-Path $WorkDir 'warm_inputs'
-New-Item -ItemType Directory -Force -Path (Join-Path $sharedWarmDir 'cache\translated\v11'), (Join-Path $sharedWarmDir 'logs'), (Join-Path $sharedWarmDir 'rs'), (Join-Path $sharedWarmDir 'shaders') | Out-Null
-Copy-Item -Recurse -Force (Join-Path $BundlesSrc '*') (Join-Path $sharedWarmDir 'cache\translated\v11')
-Copy-Item -Force $RegistrySrc (Join-Path $sharedWarmDir 'logs\mesh_registry.bin')
-Copy-Item -Force (Join-Path $SidecarRsSrc '*') (Join-Path $sharedWarmDir 'rs')
-Copy-Item -Force (Join-Path $SidecarShSrc '*') (Join-Path $sharedWarmDir 'shaders')
+# Generate fresh pso_cache.bin + pipeline_lib.bin using Rust and C++ warmers.
+# Rust Hito 5B: 16 bundles x 5 stages (cs_fast, cs_fallback, vs_fast, vs_fallback, vs_tier0) = 80 PSOs.
+# C++ legacy:   16 bundles x 4 stages (no vs_tier0) = 64 PSOs.
+$warmInputsRs = Join-Path $WorkDir 'warm_inputs_rs'
+$warmInputsCpp = Join-Path $WorkDir 'warm_inputs_cpp'
+foreach ($wdInput in @($warmInputsRs, $warmInputsCpp)) {
+    New-Item -ItemType Directory -Force -Path (Join-Path $wdInput 'cache\translated\v11'), (Join-Path $wdInput 'logs'), (Join-Path $wdInput 'rs'), (Join-Path $wdInput 'shaders') | Out-Null
+}
+Copy-Item -Recurse -Force (Join-Path $RustBundlesSrc '*') (Join-Path $warmInputsRs 'cache\translated\v11')
+Copy-Item -Force $RustRegistrySrc (Join-Path $warmInputsRs 'logs\mesh_registry.bin')
+Copy-Item -Force (Join-Path $RustSidecarRsSrc '*') (Join-Path $warmInputsRs 'rs')
+Copy-Item -Force (Join-Path $RustSidecarShSrc '*') (Join-Path $warmInputsRs 'shaders')
+foreach ($bd in @(Get-ChildItem (Join-Path $warmInputsRs 'cache\translated\v11') -Directory)) {
+    if (-not (Test-Path (Join-Path $bd.FullName 'gfx_state.bin'))) {
+        Copy-Item -Force $RustGfxStateSrc (Join-Path $bd.FullName 'gfx_state.bin')
+    }
+}
+Copy-Item -Recurse -Force (Join-Path $BundlesSrc '*') (Join-Path $warmInputsCpp 'cache\translated\v11')
+Copy-Item -Force $RegistrySrc (Join-Path $warmInputsCpp 'logs\mesh_registry.bin')
+Copy-Item -Force (Join-Path $SidecarRsSrc '*') (Join-Path $warmInputsCpp 'rs')
+Copy-Item -Force (Join-Path $SidecarShSrc '*') (Join-Path $warmInputsCpp 'shaders')
 
 $cacheRsDir = Join-Path $WorkDir 'cache_rs'
 $cacheCppDir = Join-Path $WorkDir 'cache_cpp'
 foreach ($pair in @(
-    @{ Name = 'rs'; Exe = $RsWarmerExe; Out = $cacheRsDir },
-    @{ Name = 'cpp'; Exe = $CppWarmerExe; Out = $cacheCppDir }
+    @{ Name = 'rs';  Exe = $RsWarmerExe;  Out = $cacheRsDir;  Inputs = $warmInputsRs;  ExpectedPsos = 80; SidecarRs = $RustSidecarRsSrc;  SidecarSh = $RustSidecarShSrc },
+    @{ Name = 'cpp'; Exe = $CppWarmerExe; Out = $cacheCppDir; Inputs = $warmInputsCpp; ExpectedPsos = 64; SidecarRs = $SidecarRsSrc;      SidecarSh = $SidecarShSrc }
 )) {
     $wd = Join-Path $WorkDir ("warmer_" + $pair.Name)
     New-Item -ItemType Directory -Force -Path (Join-Path $wd 'D3D12'), $pair.Out, (Join-Path $pair.Out 'logs') | Out-Null
@@ -533,13 +564,16 @@ foreach ($pair in @(
     $repPath = Join-Path $pair.Out 'warmer_report.json'
     $pcPath = Join-Path $pair.Out 'pso_cache.bin'
     $plPath = Join-Path $pair.Out 'pipeline_lib.bin'
-    $args = '--registry "{0}" --cache-root "{1}" --log-dir "{2}" --report "{3}" --pso-cache "{4}" --pipeline-lib "{5}" --exe-name bench_harness.exe --rs-dir "{6}" --shaders-dir "{7}" --sdk-version 618 --sdk-path .\D3D12\' -f (Join-Path $sharedWarmDir 'logs\mesh_registry.bin'), (Join-Path $sharedWarmDir 'cache\translated'), (Join-Path $pair.Out 'logs'), $repPath, $pcPath, $plPath, (Join-Path $sharedWarmDir 'rs'), (Join-Path $sharedWarmDir 'shaders')
+    $args = '--registry "{0}" --cache-root "{1}" --log-dir "{2}" --report "{3}" --pso-cache "{4}" --pipeline-lib "{5}" --exe-name bench_harness.exe --rs-dir "{6}" --shaders-dir "{7}" --sdk-version 618 --sdk-path .\D3D12\' -f (Join-Path $pair.Inputs 'logs\mesh_registry.bin'), (Join-Path $pair.Inputs 'cache\translated'), (Join-Path $pair.Out 'logs'), $repPath, $pcPath, $plPath, $pair.SidecarRs, $pair.SidecarSh
     [void](Invoke-ProcTimedOrThrow -FileName (Join-Path $wd 'mesh_warmer.exe') -ArgLine $args -WorkingDirectory $wd -EnvVars @{ MESH_HYBRID_PSO_CACHE = $null } -LogPath (Join-Path $LogsDir ("warmer_" + $pair.Name + '.log')))
     $wr = Get-Content -Raw -Path $repPath | ConvertFrom-Json
-    Assert-True ([int]$wr.psos_compiled -eq 64 -and [int]$wr.psos_failed -eq 0) ("warmer " + $pair.Name + " failed PSOs")
+    Assert-True ([int]$wr.psos_compiled -eq [int]$pair.ExpectedPsos -and [int]$wr.psos_failed -eq 0) ("warmer " + $pair.Name + " failed PSOs: compiled=" + $wr.psos_compiled + " failed=" + $wr.psos_failed + " expected=" + $pair.ExpectedPsos)
     Assert-True ([string]$wr.commit_status -eq 'ok') ("warmer " + $pair.Name + " commit not ok")
     Assert-True ([bool]$wr.pso_cache_written -and [bool]$wr.pipeline_lib_written) ("warmer " + $pair.Name + " missing cache output")
-    Write-Host ("      Warmer {0,-3}: 64/64 PSOs | pso_cache={1} B | pipeline_lib={2} B | time={3} ms" -f $pair.Name, (Get-Item $pcPath).Length, (Get-Item $plPath).Length, $wr.total_time_ms)
+    if ($pair.Name -eq 'rs') {
+        Assert-True ([int]$wr.bundles_valid -eq 16 -and [int]$wr.bundles_invalid -eq 0) ("warmer rs invalid bundles: " + $wr.bundles_invalid)
+    }
+    Write-Host ("      Warmer {0,-3}: {1}/{1} PSOs | pso_cache={2} B | pipeline_lib={3} B | time={4} ms" -f $pair.Name, [int]$wr.psos_compiled, (Get-Item $pcPath).Length, (Get-Item $plPath).Length, $wr.total_time_ms)
 }
 
 function New-RunDir {
@@ -566,8 +600,17 @@ function New-RunDir {
         Copy-Item (Join-Path $CppDxcDir 'dxil.dll') $dir -Force
         New-Item -ItemType Directory -Force -Path (Join-Path $dir 'cache\translated\v11'), (Join-Path $dir 'logs') | Out-Null
         if ($CacheMode -eq 'fast' -or $CacheMode -eq 'cold') {
-            Copy-Item -Recurse -Force (Join-Path $BundlesSrc '*') (Join-Path $dir 'cache\translated\v11')
-            Copy-Item -Force $RegistrySrc (Join-Path $dir 'logs\mesh_registry.bin')
+            $bSrc = if ($Kind -eq 'rust') { $RustBundlesSrc } else { $BundlesSrc }
+            $rSrc = if ($Kind -eq 'rust') { $RustRegistrySrc } else { $RegistrySrc }
+            Copy-Item -Recurse -Force (Join-Path $bSrc '*') (Join-Path $dir 'cache\translated\v11')
+            Copy-Item -Force $rSrc (Join-Path $dir 'logs\mesh_registry.bin')
+            if ($Kind -eq 'rust') {
+                foreach ($bd in @(Get-ChildItem (Join-Path $dir 'cache\translated\v11') -Directory)) {
+                    if (-not (Test-Path (Join-Path $bd.FullName 'gfx_state.bin'))) {
+                        Copy-Item -Force $RustGfxStateSrc (Join-Path $bd.FullName 'gfx_state.bin')
+                    }
+                }
+            }
         }
         if ($PsoCacheSrc) { Copy-Item -Force $PsoCacheSrc (Join-Path $dir 'cache\pso_cache.bin') }
         if ($PipeLibSrc) {
@@ -612,6 +655,8 @@ function Run-ThroughputMode {
         MESH_HYBRID_AUTO_FAST = $null
         MESH_HYBRID_NO_PSO_CACHE = $null
         MESH_HYBRID_BARRIER_FUSION = $null
+        MESH_HYBRID_TIER0 = $null
+        MESH_HYBRID_PACKED_ATTR = $null
         MESHEMU_NO_VS_MODE = $null
     }
 
@@ -653,7 +698,14 @@ function Run-ThroughputMode {
             Assert-True ($wCap.pso_failed -eq 0) "$ModeName $($sp.Name) warmup pso_failed=$($wCap.pso_failed)"
             Assert-True ($wCap.skipped_dispatches -eq 0) "$ModeName $($sp.Name) warmup skipped_dispatches=$($wCap.skipped_dispatches)"
             if ($sp.CacheMode -eq 'fast') {
-                Assert-True ($wCap.variant_fast_count -ge 1) "$ModeName $($sp.Name) warmup missing variant=FAST"
+                $tier0Force = ($sp.ContainsKey('Env') -and $sp.Env -and $sp.Env.ContainsKey('MESH_HYBRID_TIER0') -and $sp.Env['MESH_HYBRID_TIER0'] -eq 'force')
+                if ($tier0Force) {
+                    Assert-True ($wCap.variant_tier0_count -ge 1) "$ModeName $($sp.Name) warmup missing variant=TIER0"
+                    Assert-True ($wCap.tier0_dispatches -ge 1) "$ModeName $($sp.Name) warmup missing tier0=1"
+                    Assert-True ($wCap.variant_fast_count -eq 0) "$ModeName $($sp.Name) warmup unexpected variant=FAST under TIER0 force"
+                } else {
+                    Assert-True ($wCap.variant_fast_count -ge 1) "$ModeName $($sp.Name) warmup missing variant=FAST"
+                }
             } else {
                 Assert-True ($wCap.variant_fallback_count -ge 1) "$ModeName $($sp.Name) warmup missing variant=FALLBACK"
             }
@@ -766,17 +818,19 @@ function Run-ThroughputMode {
 }
 
 $directSpecs = @(
-    @{ Name = 'meshemu_vs';       Label = 'MeshEmu 0.3.1-beta VS-mode';             Dll = $MeshEmuProxyDll; Kind = 'meshemu'; CacheMode = 'vs' },
-    @{ Name = 'meshemu_fallback'; Label = 'MeshEmu 0.3.1-beta FALLBACK';            Dll = $MeshEmuProxyDll; Kind = 'meshemu'; CacheMode = 'fallback' },
-    @{ Name = 'cpp_fallback';     Label = 'mesh-hybrid C++ v0.8.0 FALLBACK';        Dll = $CppProxyDll;     Kind = 'cpp';     CacheMode = 'fallback' },
-    @{ Name = 'cpp_fast';         Label = 'mesh-hybrid C++ v0.8.0 FAST_R16';        Dll = $CppProxyDll;     Kind = 'cpp';     CacheMode = 'fast' },
-    @{ Name = 'rs_fallback';      Label = 'mesh-hybrid-rs Rust FALLBACK';           Dll = $RsProxyDll;      Kind = 'rust';    CacheMode = 'fallback' },
-    @{ Name = 'rs_fast';          Label = 'mesh-hybrid-rs Rust FAST_R16';           Dll = $RsProxyDll;      Kind = 'rust';    CacheMode = 'fast' }
+    @{ Name = 'meshemu_vs';            Label = 'MeshEmu 0.3.1-beta VS-mode';                    Dll = $MeshEmuProxyDll; Kind = 'meshemu'; CacheMode = 'vs' },
+    @{ Name = 'meshemu_fallback';      Label = 'MeshEmu 0.3.1-beta FALLBACK';                   Dll = $MeshEmuProxyDll; Kind = 'meshemu'; CacheMode = 'fallback' },
+    @{ Name = 'cpp_fallback';          Label = 'mesh-hybrid C++ v0.8.0 FALLBACK';               Dll = $CppProxyDll;     Kind = 'cpp';     CacheMode = 'fallback' },
+    @{ Name = 'cpp_fast';              Label = 'mesh-hybrid C++ v0.8.0 FAST_R16';               Dll = $CppProxyDll;     Kind = 'cpp';     CacheMode = 'fast' },
+    @{ Name = 'rs_fallback';           Label = 'mesh-hybrid-rs Rust FALLBACK (packed FP16)';   Dll = $RsProxyDll;      Kind = 'rust';    CacheMode = 'fallback'; Env = @{ MESH_HYBRID_PACKED_ATTR = 'auto' } },
+    @{ Name = 'rs_fallback_unpacked';  Label = 'mesh-hybrid-rs Rust FALLBACK (packed off)';     Dll = $RsProxyDll;      Kind = 'rust';    CacheMode = 'fallback'; Env = @{ MESH_HYBRID_PACKED_ATTR = 'off' } },
+    @{ Name = 'rs_fast';               Label = 'mesh-hybrid-rs Rust FAST_R16 (Tier0 auto->FAST)'; Dll = $RsProxyDll;   Kind = 'rust';    CacheMode = 'fast';     Env = @{ MESH_HYBRID_TIER0 = 'auto' } },
+    @{ Name = 'rs_tier0';              Label = 'mesh-hybrid-rs Rust TIER0 pull-VS (force)';     Dll = $RsProxyDll;      Kind = 'rust';    CacheMode = 'fast';     Env = @{ MESH_HYBRID_TIER0 = 'force' } }
 )
 $indirectSpecs = @(
     @{ Name = 'cpp_fallback'; Label = 'mesh-hybrid C++ v0.8.0 Indirect FALLBACK'; Dll = $CppProxyDll; Kind = 'cpp';  CacheMode = 'fallback' },
     @{ Name = 'cpp_fast';     Label = 'mesh-hybrid C++ v0.8.0 Indirect FAST_R16'; Dll = $CppProxyDll; Kind = 'cpp';  CacheMode = 'fast' },
-    @{ Name = 'rs_fallback';  Label = 'mesh-hybrid-rs Rust Indirect FALLBACK';    Dll = $RsProxyDll;  Kind = 'rust'; CacheMode = 'fallback' },
+    @{ Name = 'rs_fallback';  Label = 'mesh-hybrid-rs Rust Indirect FALLBACK (packed FP16)'; Dll = $RsProxyDll; Kind = 'rust'; CacheMode = 'fallback'; Env = @{ MESH_HYBRID_PACKED_ATTR = 'auto' } },
     @{ Name = 'rs_fast';      Label = 'mesh-hybrid-rs Rust Indirect FAST_R16';    Dll = $RsProxyDll;  Kind = 'rust'; CacheMode = 'fast' }
 )
 $multiSpecs = @(
@@ -838,6 +892,8 @@ $asBaseEnv = @{
     MESH_HYBRID_REGISTRY = $null
     MESH_HYBRID_CAPTURE = $null
     MESH_HYBRID_DUMP = $null
+    MESH_HYBRID_TIER0 = $null
+    MESH_HYBRID_PACKED_ATTR = $null
 }
 foreach ($sp in $asSpecs) {
     $dir = New-RunDir -SubPath ("AsMs\" + $sp.Name) -DllSrc $sp.Dll -Kind $sp.Kind -CacheMode 'fallback'
@@ -959,6 +1015,8 @@ function Run-ColdSuite {
                 MESH_HYBRID_CAPTURE = $null
                 MESH_HYBRID_DUMP = $null
                 MESH_HYBRID_AUTO_FAST = $null
+                MESH_HYBRID_TIER0 = $null
+                MESH_HYBRID_PACKED_ATTR = $null
                 MESHEMU_NO_VS_MODE = $null
             }
             $repLogDir = $null
@@ -1025,6 +1083,8 @@ function Run-ColdSuite {
         MESH_HYBRID_CAPTURE = '1'
         MESH_HYBRID_DUMP = $null
         MESH_HYBRID_AUTO_FAST = $null
+        MESH_HYBRID_TIER0 = $null
+        MESH_HYBRID_PACKED_ATTR = $null
         MESHEMU_NO_VS_MODE = $null
         MESH_HYBRID_CACHE_DIR = Join-Path $probeDir 'cache\translated'
         MESH_HYBRID_LOG_DIR = $probeLogDir
@@ -1109,9 +1169,9 @@ if ($null -ne $resAsMs)          { $modesOut['AsMs'] = $resAsMs }
 if ($null -ne $resCold1)         { $modesOut['ColdStart'] = $resCold1 }
 if ($null -ne $resCold16)        { $modesOut['ColdStartHeavy'] = $resCold16 }
 $results = [ordered]@{
-    schema = 'mesh-hybrid-rs-bench-v090a0'
-    milestone = 'Hito 5A'
-    version = '0.9.0-alpha.0'
+    schema = 'mesh-hybrid-rs-bench-v0900'
+    milestone = 'Hito 5B'
+    version = '0.9.0'
     generated_at_utc = (Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ')
     sanitized = $false
     host = [ordered]@{
@@ -1140,7 +1200,7 @@ $sanJson = Sanitize-Text -Text ($sanObj | ConvertTo-Json -Depth 20)
 Write-Utf8File -Path $sanPath -Text $sanJson
 
 $lines = New-Object System.Collections.Generic.List[string]
-$lines.Add('=== mesh-hybrid-rs v0.9.0-alpha.0 (Hito 5A) Benchmark Summary ===')
+$lines.Add('=== mesh-hybrid-rs v0.9.0 (Hito 5B) Benchmark Summary ===')
 $lines.Add(("UTC: {0} | GPU: {1} (MeshShaderTier={2}, SM={3}) | CPUs: {4} | Agility: {5}" -f $results.generated_at_utc, $gpuCaps.adapter_name, $gpuCaps.MeshShaderTier, $gpuCaps.HighestShaderModel, [Environment]::ProcessorCount, $agilityVer))
 $lines.Add(("d3d12.dll: Rust={0} B (exports={1}) | C++={2} B (exports={3}) | MeshEmu={4} B" -f $binInfo.rust_d3d12_dll.bytes, $binInfo.rust_d3d12_dll.export_count, $binInfo.cpp_d3d12_dll.bytes, $binInfo.cpp_d3d12_dll.export_count, $binInfo.meshemu_d3d12_dll.bytes))
 $lines.Add(("Rust d3d12.dll imports: {0}" -f ($binInfo.rust_d3d12_dll.imports -join ', ')))

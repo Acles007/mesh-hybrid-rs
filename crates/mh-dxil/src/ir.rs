@@ -1126,7 +1126,8 @@ fn resolve_rel_val(
     relative: bool,
 ) -> usize {
     if relative {
-        cur_val_id.wrapping_sub(raw as usize)
+        // LLVM bitcode relative IDs are 32-bit unsigned wraparound deltas.
+        (cur_val_id as u32).wrapping_sub(raw as u32) as usize
     } else {
         raw as usize
     }
@@ -1809,10 +1810,20 @@ fn decode_function_block(
                             Some((raw - 1) as usize)
                         };
                         args.push((CallArg::Metadata(md_ref), pty));
+                    } else if pty != 0 {
+                        // Fixed parameters are encoded as a bare value (LLVM
+                        // `getValue`): forward references do NOT carry an
+                        // inline type because the parameter type is known.
+                        let raw = *rec.ops.get(pos).ok_or_else(|| {
+                            DxilError::InvalidBitcode("CALL missing fixed arg".into())
+                        })?;
+                        pos += 1;
+                        let av = resolve_rel_val(raw, cur_id, relative);
+                        args.push((CallArg::Value(av), pty));
                     } else {
-                        let (av, aty) = read_val_and_ty(&rec.ops, &mut pos, cur_id, &local_values)?;
-                        let eff_ty = if pty != 0 { pty } else { aty };
-                        args.push((CallArg::Value(av), eff_ty));
+                        let (av, aty) =
+                            read_val_and_ty(&rec.ops, &mut pos, cur_id, &local_values)?;
+                        args.push((CallArg::Value(av), aty));
                     }
                     arg_idx += 1;
                 }
@@ -4270,6 +4281,99 @@ pub fn add_group_offset(
     Ok(GroupOffsetResult { lines: out, cbv_id })
 }
 
+/// Result of [`add_group_bounds`]: emission lines plus the appended CBV id.
+pub struct GroupBoundsResult {
+    pub lines: String,
+    pub cbv_id: i64,
+}
+
+/// Registers a 24-byte CBV at `space999, b0` holding root constants
+/// `{ox, oy, oz, nx, ny, nz}` (`<6 x i32>`) and emits handle creation plus
+/// two `cbufferLoadLegacy.i32` loads:
+/// - index 0 -> `%emu.ox`, `%emu.oy`, `%emu.oz`, `%emu.dimx` (`nx`)
+/// - index 1 -> `%emu.dimy` (`ny`), `%emu.dimz` (`nz`)
+///
+/// Used by the Tier-0 direct pull-VS converter. The legacy 3-dword
+/// [`add_group_offset`] layout is intentionally left untouched.
+pub fn add_group_bounds(
+    m: &mut IrModule,
+    res: &mut [String],
+    legacy_handles: bool,
+) -> Result<GroupBoundsResult, DxilError> {
+    ensure_type(m, "%dx.types.Handle", "{ i8* }");
+    ensure_type(m, "%dx.types.CBufRet.i32", "{ i32, i32, i32, i32 }");
+    ensure_type(m, "%dx.types.ResBind", "{ i32, i32, i32, i8 }");
+    ensure_type(m, "%dx.types.ResourceProperties", "{ i32, i32 }");
+    ensure_type(m, "%struct.EmuGroupBounds", "{ <6 x i32> }");
+    let mut lst = m.list_of(&res[2])?;
+    let cbv_id = lst.len() as i64;
+    let nid = m.add_md(&format!(
+        "!{{i32 {cbv_id}, %struct.EmuGroupBounds* undef, !\"\", i32 {EMU_SPACE}, i32 0, i32 1, i32 24, null}}"
+    ));
+    lst.push(format!("!{nid}"));
+    res[2] = format!("!{}", m.add_md(&format!("!{{{}}}", lst.join(", "))));
+    let ro = attr_group(m, "nounwind readonly");
+    ensure_decl(
+        m,
+        "dx.op.cbufferLoadLegacy.i32",
+        &format!(
+            "declare %dx.types.CBufRet.i32 @dx.op.cbufferLoadLegacy.i32(i32, %dx.types.Handle, i32) #{ro}"
+        ),
+    );
+    let mut out = String::new();
+    if legacy_handles {
+        ensure_decl(
+            m,
+            "dx.op.createHandle",
+            &format!(
+                "declare %dx.types.Handle @dx.op.createHandle(i32, i8, i32, i32, i1) #{ro}"
+            ),
+        );
+        let _ = writeln!(
+            out,
+            "  %emu.cb = call %dx.types.Handle @dx.op.createHandle(i32 57, i8 2, i32 {cbv_id}, i32 0, i1 false)"
+        );
+    } else {
+        ensure_decl(
+            m,
+            "dx.op.createHandleFromBinding",
+            &format!(
+                "declare %dx.types.Handle @dx.op.createHandleFromBinding(i32, %dx.types.ResBind, i32, i1) #{ro}"
+            ),
+        );
+        ensure_decl(
+            m,
+            "dx.op.annotateHandle",
+            &format!(
+                "declare %dx.types.Handle @dx.op.annotateHandle(i32, %dx.types.Handle, %dx.types.ResourceProperties) #{ro}"
+            ),
+        );
+        let _ = writeln!(
+            out,
+            "  %emu.hb = call %dx.types.Handle @dx.op.createHandleFromBinding(i32 217, %dx.types.ResBind {{ i32 0, i32 0, i32 {EMU_SPACE}, i8 2 }}, i32 0, i1 false)"
+        );
+        let _ = writeln!(
+            out,
+            "  %emu.cb = call %dx.types.Handle @dx.op.annotateHandle(i32 216, %dx.types.Handle %emu.hb, %dx.types.ResourceProperties {{ i32 13, i32 24 }})"
+        );
+    }
+    let _ = writeln!(
+        out,
+        "  %emu.gb0 = call %dx.types.CBufRet.i32 @dx.op.cbufferLoadLegacy.i32(i32 59, %dx.types.Handle %emu.cb, i32 0)"
+    );
+    let _ = writeln!(out, "  %emu.ox = extractvalue %dx.types.CBufRet.i32 %emu.gb0, 0");
+    let _ = writeln!(out, "  %emu.oy = extractvalue %dx.types.CBufRet.i32 %emu.gb0, 1");
+    let _ = writeln!(out, "  %emu.oz = extractvalue %dx.types.CBufRet.i32 %emu.gb0, 2");
+    let _ = writeln!(out, "  %emu.dimx = extractvalue %dx.types.CBufRet.i32 %emu.gb0, 3");
+    let _ = writeln!(
+        out,
+        "  %emu.gb1 = call %dx.types.CBufRet.i32 @dx.op.cbufferLoadLegacy.i32(i32 59, %dx.types.Handle %emu.cb, i32 1)"
+    );
+    let _ = writeln!(out, "  %emu.dimy = extractvalue %dx.types.CBufRet.i32 %emu.gb1, 0");
+    out.push_str("  %emu.dimz = extractvalue %dx.types.CBufRet.i32 %emu.gb1, 1");
+    Ok(GroupBoundsResult { lines: out, cbv_id })
+}
+
 pub fn label_of(ln: &str) -> Option<String> {
     if let Some(rest) = ln.strip_prefix("; <label>:") {
         let end = rest
@@ -4456,6 +4560,98 @@ pub fn plan_layout(
     let s8 = (off + 7) & !7;
     let s16 = (off + 15) & !15;
     let stride = if s16 - off <= 4 { s16 } else { s8 }.max(4);
+    (layout, stride)
+}
+
+/// Tier-1 packed-attribute predicate (Hito 5B).
+///
+/// An output signature element is safely compressible to `f16` in the packed
+/// vertex scratch layout iff it is:
+/// - not a system semantic (name does not start with `SV_`, case-insensitive),
+/// - a 32-bit float (`comp == 9`; no integers, no `min16*`),
+/// - interpolated (`interp != 1`, excluding `nointerpolation`),
+/// - a single row (`rows == 1`).
+///
+/// `SV_Position` is always excluded and therefore stays bit-exact `float32`.
+pub fn is_compressible_attr(e: &SigElem) -> bool {
+    !e.name.to_ascii_uppercase().starts_with("SV_")
+        && e.comp == 9
+        && e.interp != 1
+        && e.rows == 1
+}
+
+/// Deterministic element order matching [`plan_layout`]'s category sequencing
+/// (16-byte first, then 12-byte interleaved with 4-byte, then 8-byte, then the
+/// remaining 4-byte entries), skipping `plan_layout`'s padding placeholders.
+fn packed_layout_order<'a>(
+    outputs: &'a [SigElem],
+    ps_inputs: Option<&[SigElem]>,
+) -> Vec<&'a SigElem> {
+    let kept = kept_outputs(outputs, ps_inputs);
+    let mut by_size: BTreeMap<i64, Vec<&SigElem>> = BTreeMap::new();
+    for e in kept {
+        by_size.entry(row_bytes(e)).or_default().push(e);
+    }
+    let mut order: Vec<&SigElem> = Vec::new();
+    if let Some(v) = by_size.get(&16) {
+        order.extend(v.iter().copied());
+    }
+    let mut b4: std::collections::VecDeque<&SigElem> = by_size
+        .get(&4)
+        .map(|v| v.iter().copied().collect())
+        .unwrap_or_default();
+    if let Some(v) = by_size.get(&12) {
+        for &e in v {
+            order.push(e);
+            if let Some(x) = b4.pop_front() {
+                order.push(x);
+            }
+        }
+    }
+    if let Some(v) = by_size.get(&8) {
+        order.extend(v.iter().copied());
+    }
+    while let Some(e) = b4.pop_front() {
+        order.push(e);
+    }
+    // Guarantee `SV_Position` is element 0 (offset 0) for deterministic reads.
+    if let Some(pos) = order
+        .iter()
+        .position(|e| e.name.eq_ignore_ascii_case("SV_POSITION"))
+    {
+        let e = order.remove(pos);
+        order.insert(0, e);
+    }
+    order
+}
+
+/// Tier-1 packed vertex layout (`pso` FALLBACK with `PACKED_ATTR`).
+///
+/// - Compressible elements ([`is_compressible_attr`]): 2-byte aligned offset,
+///   size `cols * 2` bytes (single row of `f16` components).
+/// - Non-compressible elements: 4-byte aligned offset, size
+///   `rows * row_bytes(e)` (4 bytes per component, `float32` exact for
+///   `SV_Position`).
+/// - Final `vertex_bytes` is rounded up to a multiple of 4.
+pub fn plan_layout_packed(
+    outputs: &[SigElem],
+    ps_inputs: Option<&[SigElem]>,
+) -> (BTreeMap<i64, i64>, i64) {
+    let order = packed_layout_order(outputs, ps_inputs);
+    let mut layout = BTreeMap::new();
+    let mut off = 0i64;
+    for e in order {
+        if is_compressible_attr(e) {
+            off = (off + 1) & !1;
+            layout.insert(e.id, off);
+            off += e.cols * 2;
+        } else {
+            off = (off + 3) & !3;
+            layout.insert(e.id, off);
+            off += e.rows * row_bytes(e);
+        }
+    }
+    let stride = ((off + 3) & !3).max(4);
     (layout, stride)
 }
 

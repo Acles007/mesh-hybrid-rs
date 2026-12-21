@@ -747,7 +747,7 @@ pub fn build_registry_failure_json(
 }
 
 // ---------------------------------------------------------------------------
-// Bundle summary & job planning (5 stages)
+// Bundle summary & job planning (6 stages)
 // ---------------------------------------------------------------------------
 
 #[derive(Clone, Debug, Default)]
@@ -767,6 +767,7 @@ pub struct BundleSummary {
     pub fallback_cs_size: u32,
     pub fallback_vs_size: u32,
     pub as_cs_size: u32,
+    pub tier0_vs_size: u32,
     pub dir_name: String,
     pub invalid_reason: String,
 }
@@ -779,6 +780,7 @@ pub enum JobStage {
     VsFast = 2,
     VsFallback = 3,
     AsCs = 4,
+    VsTier0 = 5,
 }
 
 pub const fn stage_name(s: JobStage) -> &'static str {
@@ -788,6 +790,7 @@ pub const fn stage_name(s: JobStage) -> &'static str {
         JobStage::VsFast => "vs_fast",
         JobStage::VsFallback => "vs_fallback",
         JobStage::AsCs => "as_cs",
+        JobStage::VsTier0 => "vs_tier0",
     }
 }
 
@@ -795,11 +798,12 @@ pub const fn stage_variant(s: JobStage) -> &'static str {
     match s {
         JobStage::CsFast | JobStage::VsFast => "fast",
         JobStage::CsFallback | JobStage::VsFallback | JobStage::AsCs => "fallback",
+        JobStage::VsTier0 => "tier0",
     }
 }
 
 pub const fn is_graphics_stage(s: JobStage) -> bool {
-    matches!(s, JobStage::VsFast | JobStage::VsFallback)
+    matches!(s, JobStage::VsFast | JobStage::VsFallback | JobStage::VsTier0)
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -823,7 +827,7 @@ impl PlannedJob {
     }
 }
 
-/// Deterministic plan per valid bundle: `CsFast`, `CsFallback`, `AsCs`, `VsFast`, `VsFallback`.
+/// Deterministic plan per valid bundle: `CsFast`, `CsFallback`, `AsCs`, `VsFast`, `VsFallback`, `VsTier0`.
 pub fn plan_bundle_jobs(b: &BundleSummary, bundle_index: usize) -> Vec<PlannedJob> {
     if !b.valid {
         return Vec::new();
@@ -855,6 +859,9 @@ pub fn plan_bundle_jobs(b: &BundleSummary, bundle_index: usize) -> Vec<PlannedJo
     }
     if b.fallback_available && b.fallback_vs_size > 0 {
         push(JobStage::VsFallback);
+    }
+    if b.tier0_vs_size > 0 {
+        push(JobStage::VsTier0);
     }
     out
 }

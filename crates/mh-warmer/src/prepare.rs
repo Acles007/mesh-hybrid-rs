@@ -19,15 +19,16 @@ use mh_abi::registry::{is_fallback_required, MregFlags, RegistryTable, CONVERT_A
 use mh_d3d12_raw::DxcSession;
 use mh_dxil::convert_as::convert_as_from_dxbc;
 use mh_dxil::convert_ms::{convert_ms_from_dxbc, convert_ms_to_vs_from_dxbc, gen_vs, ConvertMsOptions};
+use mh_dxil::convert_ms_to_pull_vs_from_dxbc;
 use mh_dxil::dxbc::shader_needs_native16;
 use mh_dxil::ir::{disassemble_dxbc_to_ll, parse_ps_inputs};
 use mh_dxil::meta::{
-    compute_bundle_crc, extract_as_info_from_dxbc, extract_ms_meta_from_dxbc,
-    should_prefer_direct_r16_with_mode, MetaFile, MsMeta, VariantMeta, K_DRAW_ARGS_OFFSET,
-    K_MAX_FAST_GROUPS, K_META_HEADER_SIZE, K_META_MAGIC, K_META_VERSION, K_SCRATCH_CAP,
-    K_TRASH_OFFSET, VARIANT_FLAG_AMPLIFICATION, VARIANT_FLAG_AVAILABLE, VARIANT_FLAG_COMPACTED,
-    VARIANT_FLAG_INDEX_ONLY, VARIANT_FLAG_INDEX_R16, VARIANT_FLAG_NAN_FREE_FAST,
-    VARIANT_FLAG_NAN_SANITIZED,
+    compute_bundle_crc_ex, extract_as_info_from_dxbc, extract_ms_meta_from_dxbc,
+    set_tier0_vs_meta, should_prefer_direct_r16_with_mode, MetaFile, MsMeta, VariantMeta,
+    K_DRAW_ARGS_OFFSET, K_MAX_FAST_GROUPS, K_META_HEADER_SIZE, K_META_MAGIC, K_META_VERSION,
+    K_SCRATCH_CAP, K_TRASH_OFFSET, VARIANT_FLAG_AMPLIFICATION, VARIANT_FLAG_AVAILABLE,
+    VARIANT_FLAG_COMPACTED, VARIANT_FLAG_INDEX_ONLY, VARIANT_FLAG_INDEX_R16,
+    VARIANT_FLAG_NAN_FREE_FAST, VARIANT_FLAG_NAN_SANITIZED, VARIANT_FLAG_PACKED_ATTR,
 };
 
 use crate::bundle::{bundle_dir, load_bundle};
@@ -193,6 +194,23 @@ fn fast_r16_mode_override() -> Option<String> {
         .filter(|s| !s.is_empty())
 }
 
+/// Same env contract as runtime `mh_emu::logic::packed_attr_enabled_from_env`.
+fn packed_attr_enabled() -> bool {
+    match std::env::var("MESH_HYBRID_PACKED_ATTR") {
+        Ok(raw) => {
+            let t = raw.trim();
+            if t.is_empty() {
+                true
+            } else {
+                !(t.eq_ignore_ascii_case("off")
+                    || t == "0"
+                    || t.eq_ignore_ascii_case("false"))
+            }
+        }
+        Err(_) => true,
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn convert_and_write_bundle(
     dxc: &DxcSession,
@@ -228,7 +246,8 @@ fn convert_and_write_bundle(
         as_payload_bytes = as_info.payload_bytes;
     }
 
-    let fb_opts = ConvertMsOptions::fallback(has_as, as_payload_bytes);
+    let mut fb_opts = ConvertMsOptions::fallback(has_as, as_payload_bytes);
+    fb_opts.packed_attr = packed_attr_enabled();
     let fb_res = convert_ms_from_dxbc(ms_bytes, ps_opt, &fb_opts)
         .map_err(|e| format!("fb_convert_ms_failed: {e}"))?;
     let fb_vs_ll = gen_vs(&fb_res.meta, &fb_res.outputs, ps_inputs.as_deref())
@@ -262,6 +281,9 @@ fn convert_and_write_bundle(
     if has_as {
         fb_flags |= VARIANT_FLAG_AMPLIFICATION;
     }
+    if fb_res.meta.packed_attr {
+        fb_flags |= VARIANT_FLAG_PACKED_ATTR;
+    }
     meta.fallback = VariantMeta {
         max_verts: fb_res.meta.max_verts as u32,
         max_prims: fb_res.meta.max_prims as u32,
@@ -294,6 +316,7 @@ fn convert_and_write_bundle(
 
     let mut fast_cs = Vec::new();
     let mut fast_vs = Vec::new();
+    let mut tier0_vs = Vec::new();
     let can_try_fast = allow_fast && !force_fallback && !has_as && ms_meta.output_topology == 3;
     if can_try_fast {
         let ms_ll = disassemble_dxbc_to_ll(ms_bytes).ok();
@@ -360,13 +383,30 @@ fn convert_and_write_bundle(
         }
     }
 
-    meta.bundle_crc32 = compute_bundle_crc(
+    // Tier-0 direct pull-VS (non-fatal: keeps fast on failure).
+    if can_try_fast && !fast_cs.is_empty() && !fast_vs.is_empty() {
+        let sanitize_nan = !trust_asset_finite;
+        if let Ok(t0_res) = convert_ms_to_pull_vs_from_dxbc(ms_bytes, sanitize_nan) {
+            if let Ok(t0_bin) = dxc.assemble_and_validate(&t0_res.ll) {
+                if !t0_bin.is_empty() {
+                    let t0_crc = crc32_ieee(&t0_bin);
+                    if t0_crc != 0 {
+                        set_tier0_vs_meta(&mut meta, t0_bin.len() as u32, t0_crc);
+                        tier0_vs = t0_bin;
+                    }
+                }
+            }
+        }
+    }
+
+    meta.bundle_crc32 = compute_bundle_crc_ex(
         &meta,
         &fast_cs,
         &fast_vs,
         &fallback_cs,
         &fallback_vs,
         (!as_cs.is_empty()).then_some(as_cs.as_slice()),
+        (!tier0_vs.is_empty()).then_some(tier0_vs.as_slice()),
     );
 
     let dir = bundle_dir(cache_root, layout_hash);
@@ -386,6 +426,10 @@ fn convert_and_write_bundle(
     if !as_cs.is_empty() {
         write_atomic(&dir.join("as_cs.dxil"), &as_cs)
             .map_err(|e| format!("write_as_cs_failed: {e}"))?;
+    }
+    if !tier0_vs.is_empty() {
+        write_atomic(&dir.join("tier0_vs.dxil"), &tier0_vs)
+            .map_err(|e| format!("write_tier0_vs_failed: {e}"))?;
     }
     write_atomic(&dir.join("meta.bin"), &meta.to_le_bytes())
         .map_err(|e| format!("write_meta_failed: {e}"))?;

@@ -352,6 +352,7 @@ unsafe fn make_emu_cl_ops(cl: *mut c_void) -> EmuClOps {
         ia_set_primitive_topology: None,
         dispatch: None,
         draw_indexed_instanced: None,
+        draw_instanced: None,
         execute_indirect: None,
         copy_buffer_region: None,
         create_buffer: None,
@@ -394,6 +395,7 @@ unsafe fn make_emu_cl_ops(cl: *mut c_void) -> EmuClOps {
             ia_set_primitive_topology: orig_fn(&T_CL_IA_SET_PRIMITIVE_TOPOLOGY, cl),
             dispatch: orig_fn(&T_CL_DISPATCH, cl),
             draw_indexed_instanced: orig_fn(&T_CL_DRAW_INDEXED_INSTANCED, cl),
+            draw_instanced: orig_fn(&T_CL_DRAW_INSTANCED, cl),
             execute_indirect: orig_fn(&T_CL_EXECUTE_INDIRECT, cl),
             copy_buffer_region: orig_fn(&T_CL_COPY_BUFFER_REGION, cl),
             create_buffer: Some(orig_emu_create_buffer),
@@ -1955,6 +1957,8 @@ unsafe extern "system" fn hk_cl_draw_instanced(
     start_v: u32,
     start_i: u32,
 ) {
+    // SAFETY: Flush deferred Barrier Fusion dispatches before the game's DrawInstanced.
+    unsafe { maybe_flush_pending(self_) };
     if track::any_emu_active() {
         // SAFETY: `self_` is a live hooked command list.
         let ops = unsafe { make_emu_cl_ops(self_ as *mut c_void) };

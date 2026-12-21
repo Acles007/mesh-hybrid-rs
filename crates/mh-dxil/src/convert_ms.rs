@@ -12,9 +12,10 @@ use crate::ir::{
     add_group_offset, alignment, attr_group, call_post_dominates, collect_payload_fields,
     comp_type_name, disassemble_dxbc_to_ll, drop_unused_decls, emit_non_finite_check,
     emit_sanitize_single, ensure_decl, ensure_type, entry_fn_name, entry_info_of,
-    format_gep_indices, gcd, hlsl_type, interp_name, is_integer_literal,
-    is_system_generated_ps_input, label_of, lower_native16, md_items, md_ref, parse_int,
-    parse_ps_inputs, parse_sig_elements, plan_layout, row_bytes, shader_kind_of, strip_debug_info,
+    format_gep_indices, gcd, hlsl_type, interp_name, is_compressible_attr, is_integer_literal,
+    is_system_generated_ps_input, kept_outputs, label_of, lower_native16, md_items, md_ref,
+    parse_int, parse_ps_inputs, parse_sig_elements, plan_layout, plan_layout_packed, row_bytes,
+    shader_kind_of, strip_debug_info,
     IrModule, PayloadField, SigElem, AS_DISPATCH_ARGS_OFFSET, AS_MAX_PAYLOAD_BYTES,
     AS_PAYLOAD_POOL_OFFSET, AS_WORKLIST_OFFSET, DRAW_ARGS, EMU_SPACE, INDIRECT_COUNT_OFFSET,
     INDIRECT_DRAW_ARG_STRIDE, MAX_FAST_GROUPS, SCRATCH_CAP, TRASH,
@@ -31,6 +32,9 @@ pub struct ConvertMsOptions {
     pub has_as: bool,
     pub as_payload_bytes: u32,
     pub lower16: bool,
+    /// Tier-1 packed-attribute fallback layout flag (Hito 5B contract hook;
+    /// packing logic itself is implemented in a later wave).
+    pub packed_attr: bool,
 }
 
 impl ConvertMsOptions {
@@ -44,6 +48,7 @@ impl ConvertMsOptions {
             has_as,
             as_payload_bytes,
             lower16: true,
+            packed_attr: false,
         }
     }
 
@@ -57,6 +62,7 @@ impl ConvertMsOptions {
             has_as: false,
             as_payload_bytes: 0,
             lower16: true,
+            packed_attr: false,
         }
     }
 
@@ -70,6 +76,7 @@ impl ConvertMsOptions {
             has_as: false,
             as_payload_bytes: 0,
             lower16: true,
+            packed_attr: false,
         }
     }
 
@@ -83,6 +90,7 @@ impl ConvertMsOptions {
             has_as: false,
             as_payload_bytes: 0,
             lower16: true,
+            packed_attr: false,
         }
     }
 }
@@ -99,6 +107,8 @@ pub struct MsConvertMeta {
     pub compacted: bool,
     pub is_line: bool,
     pub index_size: i64,
+    /// Tier-1 packed-attribute fallback layout flag (Hito 5B contract hook).
+    pub packed_attr: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -162,7 +172,7 @@ fn parse_gid_or_tid(code: &str) -> Option<(String, &'static str, usize)> {
     Some((lhs.to_string(), op, c))
 }
 
-fn parse_vs_tid(code: &str) -> Option<(String, &'static str, usize)> {
+pub(crate) fn parse_vs_tid(code: &str) -> Option<(String, &'static str, usize)> {
     let t = code.trim();
     let (lhs, rhs) = t.split_once(" = call i32 @dx.op.")?;
     if !lhs.starts_with('%') {
@@ -187,17 +197,17 @@ fn parse_vs_tid(code: &str) -> Option<(String, &'static str, usize)> {
     }
 }
 
-struct ParsedStoreVo {
-    ty: String,
-    sig_id: i64,
-    row: String,
-    col: i64,
-    vty: String,
-    val: String,
-    vi: String,
+pub(crate) struct ParsedStoreVo {
+    pub(crate) ty: String,
+    pub(crate) sig_id: i64,
+    pub(crate) row: String,
+    pub(crate) col: i64,
+    pub(crate) vty: String,
+    pub(crate) val: String,
+    pub(crate) vi: String,
 }
 
-fn parse_store_vo(code: &str) -> Option<ParsedStoreVo> {
+pub(crate) fn parse_store_vo(code: &str) -> Option<ParsedStoreVo> {
     let t = code.trim();
     let rest = t.strip_prefix("call void @dx.op.storeVertexOutput.")?;
     let (ty, args_rest) = rest.split_once('(')?;
@@ -222,7 +232,7 @@ fn parse_store_vo(code: &str) -> Option<ParsedStoreVo> {
     })
 }
 
-fn parse_set_mesh_counts(code: &str) -> Option<(String, String)> {
+pub(crate) fn parse_set_mesh_counts(code: &str) -> Option<(String, String)> {
     let t = code.trim();
     let args = t
         .strip_prefix("call void @dx.op.setMeshOutputCounts(")?
@@ -236,7 +246,7 @@ fn parse_set_mesh_counts(code: &str) -> Option<(String, String)> {
     Some((v, p))
 }
 
-fn parse_emit_indices(code: &str) -> Option<(String, String, String, String)> {
+pub(crate) fn parse_emit_indices(code: &str) -> Option<(String, String, String, String)> {
     let t = code.trim();
     let args = t
         .strip_prefix("call void @dx.op.emitIndices(")?
@@ -468,11 +478,6 @@ pub fn convert_ms(
     if outputs.is_empty() {
         return Err(DxilError::InvalidIr("no vertex outputs".into()));
     }
-    let (layout, vertex_bytes) = if !opts.index_only {
-        plan_layout(&outputs, ps_inputs)
-    } else {
-        (BTreeMap::new(), 0)
-    };
 
     let props_ref =
         md_ref(&ei.eitems[4]).ok_or_else(|| DxilError::InvalidIr("no shader flags".into()))?;
@@ -526,6 +531,25 @@ pub fn convert_ms(
             "line topology only supported in FALLBACK mode".into(),
         ));
     }
+
+    // Tier-1 packed-attribute layout (FALLBACK triangle only). If no kept
+    // output is compressible, fall back automatically to the normal float32
+    // layout and report `meta.packed_attr = false`.
+    let packed_attr_active = opts.packed_attr
+        && !opts.index_only
+        && !is_line
+        && kept_outputs(&outputs, ps_inputs)
+            .iter()
+            .any(|e| is_compressible_attr(e));
+    let (layout, vertex_bytes) = if !opts.index_only {
+        if packed_attr_active {
+            plan_layout_packed(&outputs, ps_inputs)
+        } else {
+            plan_layout(&outputs, ps_inputs)
+        }
+    } else {
+        (BTreeMap::new(), 0)
+    };
 
     let mut ms_payload_bytes = opts.as_payload_bytes as i64;
     if opts.has_as && ms_payload_bytes == 0 && st.len() >= 5 {
@@ -631,7 +655,9 @@ pub fn convert_ms(
     if opts.compacted {
         out_flags |= 0x8_0000;
     }
-    if use_r16 {
+    if use_r16 || packed_attr_active {
+        // PACKED_ATTR emits i16 raw stores / f32->f16 conversion, which the
+        // validator requires to be declared alongside the R16 index path.
         out_flags |= 0x20;
     }
     let mut new_props = vec![
@@ -767,13 +793,22 @@ pub fn convert_ms(
             ),
         );
     }
-    if use_r16 {
+    if use_r16 || packed_attr_active {
         ensure_decl(
             &mut m,
             "dx.op.rawBufferStore.i16",
             &format!(
                 "declare void @dx.op.rawBufferStore.i16(i32, %dx.types.Handle, i32, i32, i16, i16, i16, i16, i8, i32) #{nounwind}"
             ),
+        );
+    }
+    if packed_attr_active {
+        // Exact declaration emitted by DXC for the HLSL `f32tof16` intrinsic
+        // (DXIL opcode 130, returns the low 16 bits in an i32).
+        ensure_decl(
+            &mut m,
+            "dx.op.legacyF32ToF16",
+            &format!("declare i32 @dx.op.legacyF32ToF16(i32, float) #{readnone}"),
         );
     }
     if opts.compacted || !tail_fill {
@@ -901,9 +936,67 @@ pub fn convert_ms(
                 continue;
             };
             let is_pos = elem.name.eq_ignore_ascii_case("SV_POSITION");
+            let compressible = packed_attr_active && is_compressible_attr(elem);
             let rb = row_bytes(elem);
             let t1 = next_tmp(counter);
             out.push(format!("  {t1} = mul i32 {}, {vertex_bytes}", ps.vi));
+            if compressible {
+                // Tier-1 packed scratch: store this attribute as f16 components
+                // (`rows == 1`, `cols * 2` bytes, 2-byte aligned).
+                let base_addr = next_tmp(counter);
+                out.push(format!("  {base_addr} = add i32 %emu.vb, {t1}"));
+                for (&c, (ty, val)) in &ps.comps {
+                    let raw_f32 = match ty.as_str() {
+                        "f32" => val.clone(),
+                        "f16" => {
+                            let sv = next_tmp(counter);
+                            out.push(format!("  {sv} = fpext half {val} to float"));
+                            sv
+                        }
+                        "i32" => {
+                            let sv = next_tmp(counter);
+                            out.push(format!("  {sv} = bitcast i32 {val} to float"));
+                            sv
+                        }
+                        "i16" => {
+                            let ext = next_tmp(counter);
+                            out.push(format!("  {ext} = sext i16 {val} to i32"));
+                            let sv = next_tmp(counter);
+                            out.push(format!("  {sv} = bitcast i32 {ext} to float"));
+                            sv
+                        }
+                        other => {
+                            return Err(DxilError::Unsupported(format!(
+                                "storeVertexOutput.{other} unsupported"
+                            )))
+                        }
+                    };
+                    let fval = if opts.sanitize_nan {
+                        *nan_sanitized = true;
+                        emit_sanitize_single(out, "t", counter, &raw_f32)
+                    } else {
+                        raw_f32
+                    };
+                    let h = next_tmp(counter);
+                    out.push(format!(
+                        "  {h} = call i32 @dx.op.legacyF32ToF16(i32 130, float {fval})"
+                    ));
+                    let h16 = next_tmp(counter);
+                    out.push(format!("  {h16} = trunc i32 {h} to i16"));
+                    let boff = base_off + 2 * c;
+                    let addr = if boff != 0 {
+                        let a = next_tmp(counter);
+                        out.push(format!("  {a} = add i32 {base_addr}, {boff}"));
+                        a
+                    } else {
+                        base_addr.clone()
+                    };
+                    out.push(format!(
+                        "  call void @dx.op.rawBufferStore.i16(i32 140, %dx.types.Handle %emu.uav, i32 {addr}, i32 undef, i16 {h16}, i16 undef, i16 undef, i16 undef, i8 1, i32 2)"
+                    ));
+                }
+                continue;
+            }
             let mut dyn_parts = vec![t1];
             let mut cnst = base_off;
             let mut row_align = vertex_bytes;
@@ -1575,6 +1668,7 @@ pub fn convert_ms(
             compacted: opts.compacted,
             is_line,
             index_size: out_index_size,
+            packed_attr: packed_attr_active,
         },
         outputs,
         nan_sanitized,
@@ -2024,6 +2118,10 @@ pub fn gen_vs(
         }
     }
 
+    if meta.packed_attr {
+        return gen_vs_packed(meta, &ms_by_sem, &wanted);
+    }
+
     let stride = meta.vertex_bytes;
     let unit = if stride % 16 == 0 {
         16
@@ -2125,6 +2223,110 @@ pub fn gen_vs(
     );
     out.push_str(&loads.join("\n"));
     out.push('\n');
+    out.push_str(&reads.join("\n"));
+    out.push_str("\n\n    return o;\n}\n");
+    Ok(out)
+}
+
+/// Packed-attribute HLSL vertex shader reader for the mixed Tier-1 layout.
+///
+/// Uses `StructuredBuffer<uint>` so both 2-byte aligned `f16` components and
+/// 4-byte aligned `float32`/integer components can be addressed by byte offset.
+/// Recomputes [`is_compressible_attr`] on the matching mesh-shader output so it
+/// agrees exactly with [`plan_layout_packed`] and `convert_ms`. `SV_Position`
+/// is never compressible and is read verbatim through `asfloat`.
+fn gen_vs_packed(
+    meta: &MsConvertMeta,
+    ms_by_sem: &BTreeMap<(String, i64), &SigElem>,
+    wanted: &[&SigElem],
+) -> Result<String, DxilError> {
+    let stride = meta.vertex_bytes;
+    if stride <= 0 || stride % 4 != 0 {
+        return Err(DxilError::Unsupported(format!(
+            "packed vertex_bytes {stride} is not a positive multiple of 4"
+        )));
+    }
+    let mut fields = Vec::new();
+    let mut reads = Vec::new();
+    for (i, e) in wanted.iter().enumerate() {
+        let e = *e;
+        if e.rows != 1 || e.sem_idx.len() != 1 {
+            return Err(DxilError::Unsupported(format!(
+                "array signature element {} unsupported",
+                e.name
+            )));
+        }
+        let si = e.sem_idx[0];
+        let sv = e.name.to_ascii_uppercase().starts_with("SV_");
+        let sem = if !sv || si != 0 {
+            format!("{}{si}", e.name)
+        } else {
+            e.name.clone()
+        };
+        let ty = hlsl_type(e.comp, e.cols)?;
+        let interp = interp_name(e.interp);
+        let field = format!("    {interp} {ty} f{i} : {sem};").replace("     ", "    ");
+        fields.push(field);
+        let Some(&me) = ms_by_sem.get(&(e.name.to_ascii_uppercase(), si)) else {
+            reads.push(format!(
+                "    o.f{i} = ({ty})0;  // not written by the mesh shader"
+            ));
+            continue;
+        };
+        let Some(&off) = meta.layout.get(&me.id) else {
+            return Err(DxilError::Unsupported(format!(
+                "array signature element {} unsupported",
+                e.name
+            )));
+        };
+        let base = comp_type_name(e.comp)?;
+        let compressible = is_compressible_attr(me);
+        let mut exprs = Vec::with_capacity(e.cols as usize);
+        for k in 0..e.cols {
+            if compressible {
+                let byte = off + 2 * k;
+                let word = byte / 4;
+                let shift = ((byte % 4) / 2) * 16;
+                exprs.push(format!(
+                    "f16tof32((Emu[vb + {word}] >> {shift}) & 0xFFFF)"
+                ));
+            } else {
+                let byte = off + 4 * k;
+                let word = byte / 4;
+                let w = format!("Emu[vb + {word}]");
+                if base == "float" || base == "min16float" {
+                    exprs.push(format!("asfloat({w})"));
+                } else if base == "int" || base == "min16int" {
+                    exprs.push(format!("asint({w})"));
+                } else {
+                    exprs.push(format!("({base})({w})"));
+                }
+            }
+        }
+        let rhs = if exprs.len() == 1 {
+            exprs[0].clone()
+        } else {
+            format!("{ty}({})", exprs.join(", "))
+        };
+        reads.push(format!("    o.f{i} = {rhs};"));
+    }
+
+    let mut out = String::new();
+    out.push_str("// Generated by mesh-hybrid-rs converter (ABI v11).\n");
+    let _ = writeln!(
+        out,
+        "StructuredBuffer<uint> Emu : register(t0, space{EMU_SPACE});\n"
+    );
+    out.push_str("struct VSOut {\n");
+    out.push_str(&fields.join("\n"));
+    out.push_str("\n};\n\n");
+    out.push_str("VSOut main(uint vid : SV_VertexID)\n{\n    VSOut o;\n");
+    let _ = writeln!(
+        out,
+        "    uint vb = {} + vid * {};",
+        meta.idx_region / 4,
+        stride / 4
+    );
     out.push_str(&reads.join("\n"));
     out.push_str("\n\n    return o;\n}\n");
     Ok(out)
@@ -2287,5 +2489,157 @@ declare void @dx.op.emitIndices(i32, i32, i32, i32, i32)\n\
         assert!(res.ll.contains("bitcast i32"));
         assert!(!res.ll.contains("getMeshPayload"));
         assert!(!res.ll.contains("addrspacecast"));
+    }
+
+    fn se(
+        id: i64,
+        name: &str,
+        comp: i64,
+        interp: i64,
+        rows: i64,
+        cols: i64,
+        si: i64,
+    ) -> SigElem {
+        SigElem {
+            id,
+            name: name.to_string(),
+            comp,
+            sem_idx: vec![si],
+            kind: 0,
+            interp,
+            rows,
+            cols,
+            start_row: 0,
+            start_col: 0,
+        }
+    }
+
+    #[test]
+    fn packed_layout_reduces_stride_and_keeps_position_and_non_compressible_f32() {
+        let outputs = vec![
+            se(0, "SV_Position", 9, 4, 1, 4, 0),
+            se(1, "POSITION", 9, 2, 1, 3, 0),
+            se(2, "NORMAL", 9, 2, 1, 3, 0),
+            se(3, "BLENDINDICES", 4, 2, 1, 4, 0), // integer comp: not compressible
+            se(4, "COLOR", 9, 1, 1, 4, 0),         // nointerpolation: not compressible
+        ];
+        let ps: Vec<SigElem> = outputs
+            .iter()
+            .filter(|e| !e.name.eq_ignore_ascii_case("SV_Position"))
+            .cloned()
+            .collect();
+
+        // Predicate checks, including SV_* / rows / min16.
+        assert!(is_compressible_attr(&outputs[1]));
+        assert!(!is_compressible_attr(&outputs[0])); // SV_Position
+        assert!(!is_compressible_attr(&se(9, "SV_ClipDistance", 9, 2, 1, 1, 0)));
+        assert!(!is_compressible_attr(&outputs[3])); // integer
+        assert!(!is_compressible_attr(&outputs[4])); // nointerpolation
+        assert!(!is_compressible_attr(&se(10, "ROW", 9, 2, 2, 1, 0))); // rows != 1
+        assert!(!is_compressible_attr(&se(11, "MIN16", 8, 2, 1, 4, 0))); // min16float
+
+        let (normal, normal_stride) = plan_layout(&outputs, Some(&ps));
+        let (packed, packed_stride) = plan_layout_packed(&outputs, Some(&ps));
+
+        assert_eq!(normal_stride, 80);
+        assert_eq!(packed_stride, 60);
+        assert_eq!(packed_stride % 4, 0);
+        assert!(packed_stride < normal_stride);
+
+        // SV_Position stays exact float32 at offset 0.
+        assert_eq!(packed[&0], 0);
+        assert_eq!(packed[&0], normal[&0]);
+        // Compressible float3 pairs become 6 bytes each at 2-byte alignment.
+        assert_eq!(packed[&1], 48);
+        assert_eq!(packed[&2], 54);
+        assert_eq!(packed[&1] % 2, 0);
+        assert_eq!(packed[&2] % 2, 0);
+        // Non-compressible integer / nointerpolation elements keep 4-byte
+        // aligned float32-sized slots (cols * 4 = 16 bytes).
+        assert_eq!(packed[&3], normal[&3]);
+        assert_eq!(packed[&4], normal[&4]);
+        assert_eq!(packed[&3] % 4, 0);
+        assert_eq!(packed[&4] % 4, 0);
+    }
+
+    const MS_PACKED: &str = "\
+define void @main() {\n\
+  %tid = call i32 @dx.op.threadIdInGroup.i32(i32 95, i32 0)\n\
+  call void @dx.op.setMeshOutputCounts(i32 168, i32 64, i32 126)\n\
+  call void @dx.op.storeVertexOutput.f32(i32 171, i32 0, i32 0, i8 0, float 1.0, i32 %tid)\n\
+  call void @dx.op.storeVertexOutput.f32(i32 171, i32 0, i32 0, i8 1, float 2.0, i32 %tid)\n\
+  call void @dx.op.storeVertexOutput.f32(i32 171, i32 0, i32 0, i8 2, float 3.0, i32 %tid)\n\
+  call void @dx.op.storeVertexOutput.f32(i32 171, i32 0, i32 0, i8 3, float 1.0, i32 %tid)\n\
+  call void @dx.op.storeVertexOutput.f32(i32 171, i32 1, i32 0, i8 0, float 4.0, i32 %tid)\n\
+  call void @dx.op.storeVertexOutput.f32(i32 171, i32 1, i32 0, i8 1, float 5.0, i32 %tid)\n\
+  call void @dx.op.emitIndices(i32 169, i32 0, i32 0, i32 1, i32 2)\n\
+  ret void\n\
+}\n\
+declare i32 @dx.op.threadIdInGroup.i32(i32, i32)\n\
+declare void @dx.op.setMeshOutputCounts(i32, i32, i32)\n\
+declare void @dx.op.storeVertexOutput.f32(i32, i32, i32, i8, float, i32)\n\
+declare void @dx.op.emitIndices(i32, i32, i32, i32, i32)\n\
+!dx.shaderModel = !{!3}\n\
+!dx.entryPoints = !{!5}\n\
+!3 = !{!\"ms\", i32 6, i32 5}\n\
+!5 = !{void ()* @main, !\"main\", !6, null, !13}\n\
+!6 = !{null, !7, null}\n\
+!7 = !{!8, !16}\n\
+!8 = !{i32 0, !\"SV_Position\", i8 9, i8 3, !9, i8 4, i32 1, i8 4, i32 0, i8 0, !10}\n\
+!9 = !{i32 0}\n\
+!10 = !{i32 3, i32 15}\n\
+!16 = !{i32 1, !\"TEXCOORD\", i8 9, i8 0, !9, i8 2, i32 1, i8 2, i32 1, i8 0, !10}\n\
+!13 = !{i32 0, i64 0, i32 9, !14}\n\
+!14 = !{!15, i32 64, i32 126, i32 2, i32 0}\n\
+!15 = !{i32 128, i32 1, i32 1}\n";
+
+    #[test]
+    fn packed_fallback_ir_and_vs_hlsl() {
+        let ps = [
+            se(0, "SV_Position", 9, 4, 1, 4, 0),
+            se(1, "TEXCOORD", 9, 2, 1, 2, 0),
+        ];
+        let mut opts = ConvertMsOptions::fallback(false, 0);
+        opts.packed_attr = true;
+        let res = convert_ms(MS_PACKED, Some(&ps), &opts).unwrap();
+        assert!(res.meta.packed_attr);
+        assert_eq!(res.meta.vertex_bytes, 20);
+        assert_eq!(res.meta.layout[&0], 0);
+        assert_eq!(res.meta.layout[&1], 16);
+        assert!(res.ll.contains("@dx.op.legacyF32ToF16(i32 130"));
+        assert!(res.ll.contains("declare i32 @dx.op.legacyF32ToF16"));
+        assert!(res.ll.contains("@dx.op.rawBufferStore.i16"));
+        assert!(res.ll.contains("i8 1, i32 2)"));
+
+        let vs = gen_vs(&res.meta, &res.outputs, Some(&ps)).unwrap();
+        assert!(vs.starts_with("// Generated by mesh-hybrid-rs converter (ABI v11)."));
+        assert!(vs.contains("StructuredBuffer<uint> Emu : register(t0, space999);"));
+        assert!(vs.contains("f16tof32"));
+        assert!(vs.contains(": SV_Position;"));
+        let pos_read = vs
+            .lines()
+            .find(|l| l.trim_start().starts_with("o.f0 ="))
+            .expect("SV_Position read");
+        assert!(pos_read.contains("asfloat"));
+        assert!(pos_read.contains("Emu[vb + 0]"));
+
+        // Automatic fallback when no attribute is compressible.
+        let mut opts_no_attr = ConvertMsOptions::fallback(false, 0);
+        opts_no_attr.packed_attr = true;
+        let none = convert_ms(MS_TRI, None, &opts_no_attr).unwrap();
+        assert!(!none.meta.packed_attr);
+        assert_eq!(none.meta.vertex_bytes, 16);
+        assert!(!none.ll.contains("legacyF32ToF16"));
+
+        // FAST and LINE ignore packed_attr and report meta.packed_attr = false.
+        let mut fast_opts = ConvertMsOptions::fast_r16_direct(false);
+        fast_opts.packed_attr = true;
+        let fast = convert_ms(MS_TRI, None, &fast_opts).unwrap();
+        assert!(!fast.meta.packed_attr);
+        let mut line_opts = ConvertMsOptions::fallback(false, 0);
+        line_opts.packed_attr = true;
+        let line = convert_ms(MS_LINE, None, &line_opts).unwrap();
+        assert!(line.meta.is_line);
+        assert!(!line.meta.packed_attr);
     }
 }

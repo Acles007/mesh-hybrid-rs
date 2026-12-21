@@ -41,6 +41,7 @@ pub mod convert_ms;
 pub mod dxbc;
 pub mod ir;
 pub mod meta;
+pub mod pull_vs;
 
 /// Converter ABI version aligned with `mh_abi::registry::CONVERT_ABI_CURRENT`.
 pub const CONVERT_ABI_CURRENT: u32 = mh_abi::registry::CONVERT_ABI_CURRENT;
@@ -97,11 +98,15 @@ pub use dxbc::{
     DxbcSigElement, DxilProgramHeader, Psv0Info, RdefHeader,
 };
 pub use meta::{
-    cache_meta_matches_request, compute_bundle_crc, extract_as_info_from_dxbc,
-    extract_ms_meta_from_dxbc, parse_as_info, parse_ms_disassembly, parse_ms_info,
-    should_prefer_direct_r16, should_prefer_direct_r16_from_dxbc,
-    should_prefer_direct_r16_with_mode, validate_variant_basic, AsInfo, CacheMatchRequest,
-    MetaFile, MsInfo, MsMeta, VariantMeta,
+    cache_meta_matches_request, compute_bundle_crc, compute_bundle_crc_ex,
+    extract_as_info_from_dxbc, extract_ms_meta_from_dxbc, parse_as_info, parse_ms_disassembly,
+    parse_ms_info, set_tier0_vs_meta, should_prefer_direct_r16,
+    should_prefer_direct_r16_from_dxbc, should_prefer_direct_r16_with_mode, tier0_vs_meta,
+    validate_variant_basic, AsInfo, CacheMatchRequest, MetaFile, MsInfo, MsMeta, VariantMeta,
+};
+pub use pull_vs::{
+    analyze_pull_vs_eligibility, analyze_pull_vs_eligibility_from_dxbc, convert_ms_to_pull_vs,
+    convert_ms_to_pull_vs_from_dxbc, PullVsConvertResult, PullVsEligibility,
 };
 
 #[cfg(test)]

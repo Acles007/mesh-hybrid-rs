@@ -36,7 +36,11 @@ pub mod entry_flags {
     pub const FAST_COMPACTED: u16 = 1 << 7;
     pub const FAST_INDEX_R16: u16 = 1 << 8;
     pub const FALLBACK_AVAILABLE: u16 = 1 << 9;
-    pub const KNOWN_MASK: u16 = 0x03FF;
+    /// Tier-0 direct pull-VS artifacts are present (`tier0_vs_blob_idx`/`tier0_vs_crc32`).
+    pub const TIER0_AVAILABLE: u16 = 1 << 10;
+    /// Fallback packed-attribute vertex layout is present (`fb_max_verts`/`fb_vertex_bytes`).
+    pub const FALLBACK_PACKED_ATTR: u16 = 1 << 11;
+    pub const KNOWN_MASK: u16 = 0x0FFF;
 }
 
 /// 64-byte little-endian header of `meta_index.bin` (`MHMI` v1).
@@ -142,7 +146,16 @@ pub struct MetaIndexEntry {
     pub fast_cs_crc32: u32,
     pub fast_vs_crc32: u32,
     pub as_cs_crc32: u32,
-    pub reserved: [u32; 5],
+    /// Blob index for Tier-0 direct pull-VS (`NO_BLOB` when unavailable).
+    pub tier0_vs_blob_idx: u32,
+    /// CRC-32 of the Tier-0 direct pull-VS blob (0 when unavailable).
+    pub tier0_vs_crc32: u32,
+    /// Fallback packed-attribute max vertex count metadata.
+    pub fb_max_verts: u32,
+    /// Fallback packed-attribute vertex stride in bytes metadata.
+    pub fb_vertex_bytes: u32,
+    /// Reserved tail word; must always be 0.
+    pub reserved_tail: u32,
 }
 
 impl Default for MetaIndexEntry {
@@ -181,7 +194,11 @@ impl Default for MetaIndexEntry {
             fast_cs_crc32: 0,
             fast_vs_crc32: 0,
             as_cs_crc32: 0,
-            reserved: [0; 5],
+            tier0_vs_blob_idx: NO_BLOB,
+            tier0_vs_crc32: 0,
+            fb_max_verts: 0,
+            fb_vertex_bytes: 0,
+            reserved_tail: 0,
         }
     }
 }
@@ -227,11 +244,11 @@ impl MetaIndexEntry {
         b[160..164].copy_from_slice(&self.fast_cs_crc32.to_le_bytes());
         b[164..168].copy_from_slice(&self.fast_vs_crc32.to_le_bytes());
         b[168..172].copy_from_slice(&self.as_cs_crc32.to_le_bytes());
-        b[172..176].copy_from_slice(&self.reserved[0].to_le_bytes());
-        b[176..180].copy_from_slice(&self.reserved[1].to_le_bytes());
-        b[180..184].copy_from_slice(&self.reserved[2].to_le_bytes());
-        b[184..188].copy_from_slice(&self.reserved[3].to_le_bytes());
-        b[188..192].copy_from_slice(&self.reserved[4].to_le_bytes());
+        b[172..176].copy_from_slice(&self.tier0_vs_blob_idx.to_le_bytes());
+        b[176..180].copy_from_slice(&self.tier0_vs_crc32.to_le_bytes());
+        b[180..184].copy_from_slice(&self.fb_max_verts.to_le_bytes());
+        b[184..188].copy_from_slice(&self.fb_vertex_bytes.to_le_bytes());
+        b[188..192].copy_from_slice(&self.reserved_tail.to_le_bytes());
         b
     }
 
@@ -270,13 +287,11 @@ impl MetaIndexEntry {
             fast_cs_crc32: read_u32(b, 160),
             fast_vs_crc32: read_u32(b, 164),
             as_cs_crc32: read_u32(b, 168),
-            reserved: [
-                read_u32(b, 172),
-                read_u32(b, 176),
-                read_u32(b, 180),
-                read_u32(b, 184),
-                read_u32(b, 188),
-            ],
+            tier0_vs_blob_idx: read_u32(b, 172),
+            tier0_vs_crc32: read_u32(b, 176),
+            fb_max_verts: read_u32(b, 180),
+            fb_vertex_bytes: read_u32(b, 184),
+            reserved_tail: read_u32(b, 188),
         }
     }
 }
@@ -372,9 +387,7 @@ impl MetaIndexBuilder {
         if self.entries.len() >= MAX_ENTRIES as usize {
             return Err(MetaIndexError("too many entries".to_string()));
         }
-        if entry.reserved != [0; 5] {
-            return Err(MetaIndexError("non-zero reserved fields".to_string()));
-        }
+        validate_entry_fields(&entry).map_err(|m| MetaIndexError(m.to_string()))?;
         self.entries.push(entry);
         Ok(())
     }
@@ -533,8 +546,8 @@ impl MetaIndexTable {
                 .try_into()
                 .map_err(|_| MetaIndexError("entry read failed".to_string()))?;
             let e = MetaIndexEntry::from_le_bytes(raw);
-            if e.reserved != [0; 5] {
-                return err("entry reserved non-zero");
+            if let Err(msg) = validate_entry_fields(&e) {
+                return err(msg);
             }
             if (e.flags & !entry_flags::KNOWN_MASK) != 0 {
                 return err("entry unknown flags");
@@ -583,6 +596,16 @@ impl MetaIndexTable {
                     return err("blob index out of bounds");
                 };
                 if crc32_ieee(blob) != expect_crc {
+                    return err("entry blob crc mismatch");
+                }
+            }
+            // Tier-0 fields are only interpreted when the flag is active; when the
+            // flag is clear they are ignored (legacy entries have all-zero bytes).
+            if e.has_flag(entry_flags::TIER0_AVAILABLE) {
+                let Some(blob) = blobs.get(e.tier0_vs_blob_idx as usize) else {
+                    return err("blob index out of bounds");
+                };
+                if crc32_ieee(blob) != e.tier0_vs_crc32 {
                     return err("entry blob crc mismatch");
                 }
             }
@@ -647,6 +670,25 @@ impl MetaIndexTable {
         }
         self.blobs.get(idx as usize).map(Vec::as_slice)
     }
+}
+
+/// Validates per-entry field contracts shared by `push_entry` and `from_bytes`.
+///
+/// Legacy entries (all-zero reserved bytes) load cleanly because the Tier-0
+/// word (`tier0_vs_blob_idx`) is only interpreted when `TIER0_AVAILABLE` is set.
+fn validate_entry_fields(e: &MetaIndexEntry) -> Result<(), &'static str> {
+    if e.reserved_tail != 0 {
+        return Err("entry reserved tail non-zero");
+    }
+    if e.has_flag(entry_flags::TIER0_AVAILABLE) {
+        if e.tier0_vs_blob_idx == NO_BLOB {
+            return Err("tier0 available without blob");
+        }
+        if e.tier0_vs_crc32 == 0 {
+            return Err("tier0 available with zero crc");
+        }
+    }
+    Ok(())
 }
 
 #[inline]
@@ -731,7 +773,11 @@ mod tests {
                 fast_cs_crc32: cs_crc,
                 fast_vs_crc32: vs_crc,
                 as_cs_crc32: 0,
-                reserved: [0; 5],
+                tier0_vs_blob_idx: NO_BLOB,
+                tier0_vs_crc32: 0,
+                fb_max_verts: 64,
+                fb_vertex_bytes: 32,
+                reserved_tail: 0,
             })
             .unwrap();
         }
@@ -803,5 +849,90 @@ mod tests {
         let mut truncated = valid.clone();
         truncated.pop();
         assert!(MetaIndexTable::from_bytes(&truncated, 1, 2, 11).is_err());
+    }
+
+    #[test]
+    fn tier0_and_fallback_fields_roundtrip_and_validate() {
+        let tier0 = vec![0x33u8; 96];
+        let mut b = MetaIndexBuilder::new();
+        let (t_idx, t_crc) = b.intern_blob(&tier0).unwrap();
+        let entry = MetaIndexEntry {
+            stream_hash64: 7,
+            flags: entry_flags::TIER0_AVAILABLE | entry_flags::FALLBACK_PACKED_ATTR,
+            tier0_vs_blob_idx: t_idx,
+            tier0_vs_crc32: t_crc,
+            fb_max_verts: 64,
+            fb_vertex_bytes: 32,
+            ..MetaIndexEntry::default()
+        };
+        b.push_entry(entry).unwrap();
+        let bytes = b.to_bytes(1, 2, 11).unwrap();
+        assert_eq!(&bytes[64 + 172..64 + 176], &t_idx.to_le_bytes());
+        assert_eq!(&bytes[64 + 176..64 + 180], &t_crc.to_le_bytes());
+        assert_eq!(&bytes[64 + 180..64 + 184], &64u32.to_le_bytes());
+        assert_eq!(&bytes[64 + 184..64 + 188], &32u32.to_le_bytes());
+        assert_eq!(&bytes[64 + 188..64 + 192], &0u32.to_le_bytes());
+        let tbl = MetaIndexTable::from_bytes(&bytes, 1, 2, 11).unwrap();
+        let e = tbl.lookup(&MetaIndexQuery {
+            stream_hash64: 7,
+            ..MetaIndexQuery::default()
+        });
+        let e = e.expect("lookup tier0 entry");
+        assert_eq!(e.tier0_vs_blob_idx, t_idx);
+        assert_eq!(e.tier0_vs_crc32, t_crc);
+        assert_eq!(e.fb_max_verts, 64);
+        assert_eq!(e.fb_vertex_bytes, 32);
+        assert_eq!(tbl.blob(e.tier0_vs_blob_idx).unwrap(), tier0.as_slice());
+
+        // Reject invalid reserved tail / tier0 flag combinations in the builder.
+        let mut bad = entry;
+        bad.reserved_tail = 1;
+        assert!(MetaIndexBuilder::new().push_entry(bad).is_err());
+
+        let mut bad = entry;
+        bad.tier0_vs_blob_idx = NO_BLOB;
+        assert!(MetaIndexBuilder::new().push_entry(bad).is_err());
+
+        let mut bad = entry;
+        bad.tier0_vs_crc32 = 0;
+        assert!(MetaIndexBuilder::new().push_entry(bad).is_err());
+    }
+
+    #[test]
+    fn legacy_entries_with_zero_reserved_words_load_ok() {
+        let blob = vec![0x55u8; 16];
+        let mut b = MetaIndexBuilder::new();
+        let (idx, crc) = b.intern_blob(&blob).unwrap();
+        b.push_entry(MetaIndexEntry {
+            stream_hash64: 9,
+            flags: entry_flags::FAST_AVAILABLE,
+            fast_cs_blob_idx: idx,
+            fast_cs_crc32: crc,
+            // Defaults write NO_BLOB at offset 172; legacy files wrote 0.
+            ..MetaIndexEntry::default()
+        })
+        .unwrap();
+        let mut bytes = b.to_bytes(1, 2, 11).unwrap();
+        // Emulate a pre-Tier0 file: all five former reserved u32 words are zero.
+        bytes[64 + 172..64 + 192].fill(0);
+        let payload_crc = crc32_ieee(&bytes[64..]);
+        let mut hdr_arr = [0u8; 64];
+        hdr_arr.copy_from_slice(&bytes[..64]);
+        let mut h = MetaIndexHeader::from_le_bytes(&hdr_arr);
+        h.payload_crc32 = payload_crc;
+        let hc = h.compute_header_crc();
+        h.header_crc32 = hc;
+        bytes[..64].copy_from_slice(&h.to_le_bytes());
+
+        let tbl = MetaIndexTable::from_bytes(&bytes, 1, 2, 11).unwrap();
+        let e = tbl
+            .lookup(&MetaIndexQuery {
+                stream_hash64: 9,
+                ..MetaIndexQuery::default()
+            })
+            .expect("legacy entry should load");
+        assert_eq!(e.tier0_vs_blob_idx, 0);
+        assert_eq!(e.tier0_vs_crc32, 0);
+        assert_eq!(e.reserved_tail, 0);
     }
 }

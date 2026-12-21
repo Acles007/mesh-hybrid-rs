@@ -2,7 +2,7 @@
 //!
 //! Provides byte-for-byte parity with `mesh-hybrid` C++ v0.8.0:
 //! - [`registry`]: `mesh_registry.bin` v1 (ABI 11, explicit LE, CRC32, O(1) open-addressing lookup)
-//! - [`pso_cache`]: `pso_cache.bin` v2 (`AdapterLuid`, `driver_version`, stages `0..=4` incl. `AsCs`)
+//! - [`pso_cache`]: `pso_cache.bin` v2 (`AdapterLuid`, `driver_version`, stages `0..=5` incl. `AsCs` and `GfxTier0`)
 //! - [`pipeline_lib`]: `pipeline_lib.bin` MHPL v1 (64-byte header, header + payload CRC32)
 //! - [`crc32`]: IEEE 802.3 CRC-32 (`0xEDB88320`)
 //! - [`hash`]: SplitMix64 `mix64`, FNV-1a 64, SHA-256 (FIPS 180-4), and canonical `layout_hash`

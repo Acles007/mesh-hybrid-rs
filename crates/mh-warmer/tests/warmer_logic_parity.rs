@@ -241,6 +241,36 @@ fn discovery_and_5_stage_planning() {
 }
 
 #[test]
+fn tier0_stage_metadata_and_planning() {
+    assert_eq!(stage_name(JobStage::VsTier0), "vs_tier0");
+    assert_eq!(stage_variant(JobStage::VsTier0), "tier0");
+    assert!(is_graphics_stage(JobStage::VsTier0));
+
+    let b = BundleSummary {
+        valid: true,
+        layout_hash: 0xabc,
+        fast_available: true,
+        fast_cs_size: 100,
+        fast_vs_size: 200,
+        fallback_available: true,
+        fallback_cs_size: 300,
+        fallback_vs_size: 400,
+        tier0_vs_size: 50,
+        ..BundleSummary::default()
+    };
+    let jobs = plan_bundle_jobs(&b, 1);
+    assert_eq!(jobs.len(), 5);
+    let tier0 = jobs
+        .iter()
+        .find(|j| j.stage == JobStage::VsTier0)
+        .expect("tier0 job must be planned");
+    assert_eq!(tier0.stage_name(), "vs_tier0");
+    assert_eq!(tier0.variant_name(), "tier0");
+    assert_eq!(tier0.bundle_index, 1);
+    assert_eq!(jobs.last().unwrap().stage, JobStage::VsTier0);
+}
+
+#[test]
 fn rayon_scheduler_is_deterministic_and_catches_panics() {
     let jobs: Vec<PlannedJob> = (0u64..8)
         .map(|i| PlannedJob {

@@ -1,6 +1,8 @@
 //! Binary contract `pso_cache.bin` v2 (Hito 5B / Hito 6.1 / Hito 7 Fase 3).
 //!
 //! Byte-for-byte mirror of `refs/mesh-hybrid-cpp/shared/pso_cache.h`.
+//! Stages cover `0..=5` (`CsFast`, `CsFallback`, `GfxFast`, `GfxFallback`,
+//! `AsCs`, and Hito 5B `GfxTier0`).
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -31,6 +33,8 @@ pub enum PsoStage {
     GfxFast = 2,
     GfxFallback = 3,
     AsCs = 4,
+    /// Tier-0 direct pull-VS graphics stage (MS -> Pull-VS without compute/scratch).
+    GfxTier0 = 5,
 }
 
 impl PsoStage {
@@ -41,6 +45,7 @@ impl PsoStage {
             2 => Some(Self::GfxFast),
             3 => Some(Self::GfxFallback),
             4 => Some(Self::AsCs),
+            5 => Some(Self::GfxTier0),
             _ => None,
         }
     }
@@ -48,7 +53,7 @@ impl PsoStage {
 
 #[inline]
 pub const fn is_valid_stage(stage: u32) -> bool {
-    stage <= PsoStage::AsCs as u32
+    stage <= PsoStage::GfxTier0 as u32
 }
 
 /// Returns `true` for pointer-free POD graphics pipeline state subobject types
@@ -583,4 +588,18 @@ fn read_u64(b: &[u8], off: usize) -> u64 {
         b[off + 6],
         b[off + 7],
     ])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn gfx_tier0_stage_is_valid() {
+        assert_eq!(PsoStage::from_u32(5), Some(PsoStage::GfxTier0));
+        assert_eq!(PsoStage::GfxTier0 as u32, 5);
+        assert!(is_valid_stage(0));
+        assert!(is_valid_stage(5));
+        assert!(!is_valid_stage(6));
+    }
 }

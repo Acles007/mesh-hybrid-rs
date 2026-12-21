@@ -607,6 +607,7 @@ fn gpu_warm_all_5_stages_zero_rejected_blobs_and_null_vs() {
                 let _p = unsafe { ComPtr::from_raw(out as *mut ID3D12PipelineState) }.unwrap();
                 cache_reloaded += 1;
             }
+            PsoStage::GfxTier0 => panic!("unexpected GfxTier0 entry in synthetic bundle cache"),
         }
     }
     assert_eq!(cache_reloaded, 7, "expected 7/7 pso_cache.bin v2 blobs reloaded");
@@ -730,6 +731,7 @@ fn gpu_warm_all_5_stages_zero_rejected_blobs_and_null_vs() {
                 let _p = unsafe { ComPtr::from_raw(out as *mut ID3D12PipelineState) }.unwrap();
                 pl_reloaded += 1;
             }
+            PsoStage::GfxTier0 => panic!("unexpected GfxTier0 entry in synthetic pipeline lib"),
         }
     }
     assert_eq!(pl_reloaded, 7, "expected 7/7 pipeline_lib.bin MHPL v1 pipelines reloaded");

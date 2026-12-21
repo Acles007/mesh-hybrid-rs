@@ -55,7 +55,9 @@ pub const VARIANT_FLAG_REJECTED: u32 = 1 << 5;
 pub const VARIANT_FLAG_NAN_FREE_FAST: u32 = 1 << 6;
 pub const VARIANT_FLAG_INDEX_R16: u32 = 1 << 7;
 pub const VARIANT_FLAG_COMPACTED: u32 = 1 << 8;
-pub const KNOWN_VARIANT_FLAGS_MASK: u32 = 0x1FF;
+/// Fallback variant uses packed-attribute vertex layout (Hito 5B Tier-1 hook).
+pub const VARIANT_FLAG_PACKED_ATTR: u32 = 1 << 9;
+pub const KNOWN_VARIANT_FLAGS_MASK: u32 = 0x3FF;
 
 pub const K_HR_FAIL: i32 = 0x8000_4005u32 as i32;
 pub const K_HR_INVALID_ARG: i32 = 0x8007_0057u32 as i32;
@@ -232,8 +234,34 @@ pub struct MetaFile {
     pub fast: VariantMeta,
     pub fallback: VariantMeta,
     pub bundle_crc32: u32,
-    /// `[as_cs_size, as_cs_crc32, as_payload_bytes]` when `dxil_as_hash != 0`.
+    /// When `dxil_as_hash != 0`: `[as_cs_size, as_cs_crc32, as_payload_bytes]`.
+    ///
+    /// When `dxil_as_hash == 0` (Hito 5B Tier-0 contract):
+    /// `[tier0_vs_size, tier0_vs_crc32, 0]`, accessed through
+    /// [`tier0_vs_meta`] / [`set_tier0_vs_meta`].
     pub reserved: [u32; 3],
+}
+
+/// Returns `(tier0_vs_size, tier0_vs_crc32)` for non-AS metas.
+///
+/// Returns `None` when `dxil_as_hash != 0` (the `reserved` words belong to the
+/// amplification-shader contract) or when no Tier-0 VS artifact is recorded.
+pub fn tier0_vs_meta(meta: &MetaFile) -> Option<(u32, u32)> {
+    if meta.dxil_as_hash != 0 {
+        return None;
+    }
+    let size = meta.reserved[0];
+    let crc = meta.reserved[1];
+    if size == 0 || crc == 0 {
+        return None;
+    }
+    Some((size, crc))
+}
+
+/// Records the Tier-0 direct pull-VS `(size, crc32)` in `MetaFile::reserved`
+/// (`reserved[2]` is cleared). Must only be used when `dxil_as_hash == 0`.
+pub fn set_tier0_vs_meta(meta: &mut MetaFile, size: u32, crc: u32) {
+    meta.reserved = [size, crc, 0];
 }
 
 impl MetaFile {
@@ -298,7 +326,10 @@ impl MetaFile {
     }
 }
 
-/// Computes the ABI 11 `bundle_crc32` (CRC-32 IEEE over zeroed-CRC `MetaFile` + artifacts).
+/// Computes the ABI 11 `bundle_crc32` over zeroed-CRC `MetaFile` + artifacts.
+///
+/// This is the legacy entry point (no Tier-0 pull-VS artifact); it is
+/// equivalent to [`compute_bundle_crc_ex`] with `tier0_vs = None`.
 pub fn compute_bundle_crc(
     meta: &MetaFile,
     fast_cs: &[u8],
@@ -306,6 +337,22 @@ pub fn compute_bundle_crc(
     fb_cs: &[u8],
     fb_vs: &[u8],
     as_cs: Option<&[u8]>,
+) -> u32 {
+    compute_bundle_crc_ex(meta, fast_cs, fast_vs, fb_cs, fb_vs, as_cs, None)
+}
+
+/// Like [`compute_bundle_crc`], optionally appending the Tier-0 pull-VS blob
+/// last when `tier0_vs` is `Some` and non-empty. Passing `None` (or an empty
+/// slice) preserves byte-for-byte parity with the legacy bundle CRC.
+#[allow(clippy::too_many_arguments)]
+pub fn compute_bundle_crc_ex(
+    meta: &MetaFile,
+    fast_cs: &[u8],
+    fast_vs: &[u8],
+    fb_cs: &[u8],
+    fb_vs: &[u8],
+    as_cs: Option<&[u8]>,
+    tier0_vs: Option<&[u8]>,
 ) -> u32 {
     let mut meta_bytes = meta.to_le_bytes();
     meta_bytes[192..196].fill(0);
@@ -326,6 +373,11 @@ pub fn compute_bundle_crc(
     if let Some(a) = as_cs {
         if !a.is_empty() {
             st = crc32_ieee_update(st, a);
+        }
+    }
+    if let Some(t) = tier0_vs {
+        if !t.is_empty() {
+            st = crc32_ieee_update(st, t);
         }
     }
     st ^ 0xFFFF_FFFF
@@ -727,6 +779,9 @@ pub fn validate_variant_basic(v: &VariantMeta, is_fast: bool) -> Result<(), Dxil
             return err("COMPACTED requires AVAILABLE|INDEX_ONLY");
         }
     }
+    if (v.flags & VARIANT_FLAG_PACKED_ATTR) != 0 && is_fast {
+        return err("PACKED_ATTR flag invalid on fast variant");
+    }
     if is_fast {
         if avail != index_only {
             return err("fast variant AVAILABLE/INDEX_ONLY incoherent");
@@ -1047,7 +1102,7 @@ define void @main() {\n\
         while mg > 0 && ir + mg * vtx_per_g > cap {
             mg -= 1;
         }
-        let fb_line = VariantMeta {
+        let mut fb_line = VariantMeta {
             max_verts: 8,
             max_prims: 12,
             vertex_bytes: 16,
@@ -1065,5 +1120,60 @@ define void @main() {\n\
             ..Default::default()
         };
         assert!(validate_variant_basic(&fb_line, false).is_ok());
+
+        // PACKED_ATTR is a fallback-only flag (Tier-1 packed vertex scratch).
+        fb_line.flags |= VARIANT_FLAG_PACKED_ATTR;
+        assert!(validate_variant_basic(&fb_line, false).is_ok());
+        let mut fast_packed = fast_r16_direct;
+        fast_packed.flags |= VARIANT_FLAG_PACKED_ATTR;
+        assert!(validate_variant_basic(&fast_packed, true).is_err());
+    }
+
+    #[test]
+    fn tier0_meta_contract_and_bundle_crc_ex() {
+        let mut mf = MetaFile {
+            magic: K_META_MAGIC,
+            version: K_META_VERSION,
+            header_size: K_META_HEADER_SIZE as u16,
+            convert_abi: crate::CONVERT_ABI_CURRENT,
+            ..Default::default()
+        };
+        assert_eq!(tier0_vs_meta(&mf), None);
+        set_tier0_vs_meta(&mut mf, 1234, 0xABCD_EF01);
+        assert_eq!(mf.reserved, [1234, 0xABCD_EF01, 0]);
+        assert_eq!(tier0_vs_meta(&mf), Some((1234, 0xABCD_EF01)));
+
+        // With AS present the reserved words stay AS-owned.
+        let mut as_mf = mf;
+        as_mf.dxil_as_hash = 1;
+        assert_eq!(tier0_vs_meta(&as_mf), None);
+
+        let legacy = compute_bundle_crc(&mf, b"fcs", b"fvs", b"bcs", b"bvs", Some(b"acs"));
+        assert_eq!(
+            legacy,
+            compute_bundle_crc_ex(&mf, b"fcs", b"fvs", b"bcs", b"bvs", Some(b"acs"), None)
+        );
+        assert_eq!(
+            legacy,
+            compute_bundle_crc_ex(
+                &mf,
+                b"fcs",
+                b"fvs",
+                b"bcs",
+                b"bvs",
+                Some(b"acs"),
+                Some(&[])
+            )
+        );
+        let with_tier0 = compute_bundle_crc_ex(
+            &mf,
+            b"fcs",
+            b"fvs",
+            b"bcs",
+            b"bvs",
+            Some(b"acs"),
+            Some(b"tier0-vs"),
+        );
+        assert_ne!(legacy, with_tier0);
     }
 }

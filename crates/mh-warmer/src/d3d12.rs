@@ -390,7 +390,7 @@ fn append_emu_params(params: &mut Vec<D3D12RootParameter1>) {
     params.push(make_uav(0, K_EMU_SPACE));
     params.push(make_srv(0, K_EMU_SPACE, D3D12_ROOT_DESCRIPTOR_FLAG_DATA_VOLATILE));
     params.push(make_srv(1, K_EMU_SPACE, D3D12_ROOT_DESCRIPTOR_FLAG_DATA_VOLATILE));
-    params.push(make_root_constants(0, K_EMU_SPACE, 3));
+    params.push(make_root_constants(0, K_EMU_SPACE, 6));
 }
 
 fn make_sample_base_params() -> Vec<D3D12RootParameter1> {
@@ -844,7 +844,8 @@ pub fn write_meta_index_for_warm(
 ) -> Result<(PathBuf, usize, usize, usize), String> {
     use mh_dxil::dxbc::shader_needs_native16;
     use mh_dxil::meta::{
-        VARIANT_FLAG_AVAILABLE, VARIANT_FLAG_COMPACTED, VARIANT_FLAG_INDEX_R16,
+        tier0_vs_meta, VARIANT_FLAG_AVAILABLE, VARIANT_FLAG_COMPACTED, VARIANT_FLAG_INDEX_R16,
+        VARIANT_FLAG_PACKED_ATTR,
     };
 
     let ms_map = index_shader_sidecars(shader_dirs, &[".ms.dxil", ".ms.cso"]);
@@ -966,6 +967,17 @@ pub fn write_meta_index_for_warm(
         if fb_avail {
             flags |= mi_flags::FALLBACK_AVAILABLE;
         }
+        if (a.meta.fallback.flags & VARIANT_FLAG_PACKED_ATTR) != 0 {
+            flags |= mi_flags::FALLBACK_PACKED_ATTR;
+        }
+
+        let tier0_avail = tier0_vs_meta(&a.meta).is_some() && !a.tier0_vs.is_empty();
+        let (tier0_vs_blob_idx, tier0_vs_crc32) = if tier0_avail {
+            flags |= mi_flags::TIER0_AVAILABLE;
+            builder.intern_blob(&a.tier0_vs).map_err(|e| e.0)?
+        } else {
+            (NO_BLOB, 0)
+        };
 
         builder
             .push_entry(MetaIndexEntry {
@@ -1002,7 +1014,11 @@ pub fn write_meta_index_for_warm(
                 fast_cs_crc32,
                 fast_vs_crc32,
                 as_cs_crc32,
-                reserved: [0; 5],
+                tier0_vs_blob_idx,
+                tier0_vs_crc32,
+                fb_max_verts: a.meta.fallback.max_verts,
+                fb_vertex_bytes: a.meta.fallback.vertex_bytes,
+                reserved_tail: 0,
             })
             .map_err(|e| e.0)?;
     }
@@ -1080,6 +1096,7 @@ fn pso_stage_for_job(s: JobStage) -> PsoStage {
         JobStage::VsFast => PsoStage::GfxFast,
         JobStage::VsFallback => PsoStage::GfxFallback,
         JobStage::AsCs => PsoStage::AsCs,
+        JobStage::VsTier0 => PsoStage::GfxTier0,
     }
 }
 
@@ -1215,7 +1232,7 @@ pub fn run_d3d12_warm(
         None
     };
 
-    // Minimal root signature (4 emu params in space 999).
+    // Minimal root signature (4 emu params in space 999, root constants b0[6]).
     let minimal_blob = match serialize_minimal_rs(&d3d) {
         Ok(b) => b,
         Err(e) => {
@@ -1354,6 +1371,7 @@ pub fn run_d3d12_warm(
             JobStage::VsFast => &a.fast_vs,
             JobStage::VsFallback => &a.fallback_vs,
             JobStage::AsCs => &a.as_cs,
+            JobStage::VsTier0 => &a.tier0_vs,
         };
         if bytecode.is_empty() {
             o.hresult = E_INVALIDARG;

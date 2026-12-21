@@ -21,7 +21,7 @@ use mh_abi::hash::{
     compute_layout_hash, compute_stream_fast_hash, fast_hash64, fnv1a64, sha256_u64, LayoutKey,
     LAYOUT_POLICY_NEEDS_LOWER16,
 };
-use mh_abi::meta_index::{entry_flags as mi_flags, MetaIndexQuery, MetaIndexTable};
+use mh_abi::meta_index::{entry_flags as mi_flags, MetaIndexQuery, MetaIndexTable, NO_BLOB};
 use mh_abi::pipeline_lib::make_pipeline_key;
 use mh_abi::pso_cache::{compute_gfx_aux_hash, is_safe_pod_gfx_subobject, PsoStage};
 use mh_abi::registry::{
@@ -87,19 +87,21 @@ use crate::cache::{
     auto_fast_enabled, cached_bundle_exists, capture_enabled, capture_log, capture_pso,
     convert_or_load_bundle,
     get_paths, get_pipeline_library_ptr, get_pso_cache_state, global_registry,
-    init_pso_cache_locked, lookup_cached_pso, lower_ps_if_needed, queue_shader_sidecar,
-    write_failure_json, write_gfx_state_sidecar_if_missing, ConvertBundleRequest,
+    init_pso_cache_locked, lookup_cached_pso, lower_ps_if_needed, packed_attr_enabled,
+    queue_shader_sidecar, write_failure_json, write_gfx_state_sidecar_if_missing,
+    ConvertBundleRequest,
 };
 use crate::logic::{
     analyze_command_signature, assign_upload_slot_execution, barrier_fusion_enabled_from_env,
     choose_variant_for_pso, compute_chunk_dims, compute_indirect_batch_range,
     count_prep_chunk_groups, indirect_norm_range, make_dispatch_key, next_upload_reservation_id,
     plan_cs_emission_order, release_reserved_upload_slot, reserve_upload_slot,
-    try_alloc_scratch_slot, upload_slot_free_for_reserve, valid_bytecode_length,
-    validate_auto_fast_variant, validate_fallback_variant, validate_fast_variant,
-    validate_prefix_args_against_root_params, CommandSignatureLayout, DispatchArgPattern,
-    DispatchPattern, DispatchVbPattern, FallbackCheckInput, FastCheckInput, FastReject,
-    IndirectArgDescInput, IndirectArgType, RootParamSigInfo, UploadSlotRef, VariantChoice,
+    tier0_mode_from_env, try_alloc_scratch_slot, upload_slot_free_for_reserve,
+    valid_bytecode_length, validate_auto_fast_variant, validate_fallback_variant,
+    validate_fast_variant, validate_prefix_args_against_root_params, CommandSignatureLayout,
+    DispatchArgPattern, DispatchPattern, DispatchVbPattern, FallbackCheckInput, FastCheckInput,
+    FastReject, IndirectArgDescInput, IndirectArgType, RootParamSigInfo, Tier0Mode, UploadSlotRef,
+    VariantChoice,
 };
 use crate::root_sig::{ensure_rs_variants, get_rs_info, RsParamLayout};
 use crate::standin::{is_supported_pso_riid, EmuStandInPso};
@@ -113,7 +115,8 @@ use crate::track::{
 // Constants
 // ---------------------------------------------------------------------------
 const UPLOAD_SLOTS: u32 = 4096;
-const EMU_OFF_DWORDS: u32 = 3;
+const EMU_OFF_DWORDS: u32 = 6;
+const TIER0_MAX_GROUPS: u32 = 65535;
 const MAX_INDIRECT_COMMANDS: u32 = 4096;
 const MAX_INDIRECT_RECORD_STRIDE: u32 = 512;
 const INDIRECT_NORM_BYTES: u64 = (MAX_INDIRECT_COMMANDS as u64) * (MAX_INDIRECT_RECORD_STRIDE as u64);
@@ -129,6 +132,26 @@ fn barrier_fusion_enabled() -> bool {
         let val = std::env::var("MESH_HYBRID_BARRIER_FUSION").ok();
         barrier_fusion_enabled_from_env(val.as_deref())
     })
+}
+
+fn tier0_mode() -> Tier0Mode {
+    static MODE: OnceLock<Tier0Mode> = OnceLock::new();
+    *MODE.get_or_init(|| {
+        let val = std::env::var("MESH_HYBRID_TIER0").ok();
+        tier0_mode_from_env(val.as_deref())
+    })
+}
+
+/// Policy gate for Tier-0 direct pull-VS emission.
+/// `Off` -> never; `Force` -> always (when artifacts are ready);
+/// `Auto` -> FAST preferred: Tier-0 stays opt-in until its per-vertex
+/// pull cost beats the indexed FAST path on real workloads.
+fn tier0_enabled() -> bool {
+    match tier0_mode() {
+        Tier0Mode::Off => false,
+        Tier0Mode::Force => true,
+        Tier0Mode::Auto => false,
+    }
 }
 
 const K_SCRATCH_READ: D3D12ResourceStates = D3D12_RESOURCE_STATE_INDEX_BUFFER
@@ -225,6 +248,8 @@ pub struct EmuClOps {
         Option<unsafe extern "system" fn(*mut ID3D12GraphicsCommandList, u32, u32, u32)>,
     pub draw_indexed_instanced:
         Option<unsafe extern "system" fn(*mut ID3D12GraphicsCommandList, u32, u32, u32, i32, u32)>,
+    pub draw_instanced:
+        Option<unsafe extern "system" fn(*mut ID3D12GraphicsCommandList, u32, u32, u32, u32)>,
     pub execute_indirect: Option<
         unsafe extern "system" fn(
             *mut ID3D12GraphicsCommandList,
@@ -281,6 +306,7 @@ pub fn get_device_native16(dev: *mut ID3D12Device) -> bool {
 ///
 /// # Safety
 /// `dev` must be a valid live `ID3D12Device*`.
+// SAFETY: Caller guarantees `dev` is a valid live `ID3D12Device*`.
 pub unsafe fn on_device_created(dev: *mut ID3D12Device) {
     if dev.is_null() {
         return;
@@ -302,10 +328,19 @@ struct VariantInfo {
     cs: Option<ComPtr<ID3D12PipelineState>>,
     gfx: Option<ComPtr<ID3D12PipelineState>>,
     max_prims: u32,
+    max_verts: u32,
+    vertex_bytes: u32,
     max_groups: u32,
     idx_region: u32,
     compacted: bool,
     index_r16: bool,
+}
+
+#[derive(Default)]
+struct Tier0Info {
+    available: bool,
+    gfx: Option<ComPtr<ID3D12PipelineState>>,
+    max_prims: u32,
 }
 
 struct DeferredFallback {
@@ -320,6 +355,8 @@ struct DeferredFallback {
     layout_hash: u64,
     bundle_crc: u32,
     max_prims: u32,
+    max_verts: u32,
+    vertex_bytes: u32,
     max_groups: u32,
     idx_region: u32,
     gfx_aux_hash: u64,
@@ -352,6 +389,7 @@ struct EmuPso {
     fast: VariantInfo,
     fallback: VariantInfo,
     deferred_fallback: Option<DeferredFallback>,
+    tier0: Tier0Info,
 }
 
 // SAFETY: Always accessed behind `Mutex<EmuPso>` inside process-lifetime leaked memory.
@@ -460,6 +498,7 @@ fn sig_map() -> &'static RwLock<HashMap<usize, Arc<MeshSigInfo>>> {
 ///
 /// # Safety
 /// If `desc` is non-null, `desc.p_argument_descs` must have at least `min(num_argument_descs, 64)` entries.
+// SAFETY: Caller guarantees `desc` (when non-null) points to a readable descriptor array of the stated bound.
 pub unsafe fn register_command_signature(
     sig: *mut c_void,
     desc: *const D3D12CommandSignatureDesc,
@@ -642,6 +681,7 @@ fn find_emu_device(key: usize) -> Option<&'static EmuDeviceSlot> {
     dev_map().lock().ok()?.get(&key).copied()
 }
 
+// SAFETY: Caller guarantees `obj` is null or a live COM object exposing `ID3D12Object::SetName`.
 unsafe fn set_obj_name(obj: *mut c_void, name: &str) {
     if obj.is_null() {
         return;
@@ -654,6 +694,7 @@ unsafe fn set_obj_name(obj: *mut c_void, name: &str) {
     }
 }
 
+// SAFETY: Caller guarantees `dev` is null or a live `ID3D12Device*` and `ops` holds unhooked originals.
 unsafe fn get_or_create_emu_device(
     dev: *mut ID3D12Device,
     ops: &EmuDeviceOps,
@@ -992,6 +1033,7 @@ fn make_uav_barrier(res: *mut c_void) -> D3D12ResourceBarrier {
     }
 }
 
+// SAFETY: Caller guarantees `cl` is live and every `ops` function pointer is an unhooked original.
 unsafe fn bind_root_args(
     cl: *mut ID3D12GraphicsCommandList,
     ops: &EmuClOps,
@@ -1064,6 +1106,7 @@ fn utf16_nul(s: &str) -> Vec<u16> {
 }
 
 #[allow(clippy::too_many_arguments)]
+// SAFETY: Caller guarantees `dev` is a live `ID3D12Device*`, `rs` is live or null, and `ops` are unhooked originals.
 unsafe fn create_cs_pso(
     dev: *mut ID3D12Device,
     rs: *mut ID3D12RootSignature,
@@ -1180,6 +1223,7 @@ unsafe fn create_cs_pso(
 }
 
 #[allow(clippy::too_many_arguments)]
+// SAFETY: Caller guarantees `dev2` is a live `ID3D12Device2*`, stream/bytecode buffers are valid, and `ops` are unhooked originals.
 unsafe fn create_gfx_pso(
     dev2: *mut ID3D12Device2,
     base_stream: &AlignedStreamBuf,
@@ -1314,6 +1358,7 @@ unsafe fn create_gfx_pso(
     unsafe { ComPtr::from_raw(out as *mut ID3D12PipelineState) }.ok_or(E_FAIL)
 }
 
+// SAFETY: `e` owns retained live COM refs for deferred fallback and `ops` holds unhooked originals.
 unsafe fn ensure_fallback_variant(e: &mut EmuPso, ops: &EmuDeviceOps) -> bool {
     if e.fallback.available {
         return true;
@@ -1341,6 +1386,7 @@ unsafe fn ensure_fallback_variant(e: &mut EmuPso, ops: &EmuDeviceOps) -> bool {
         e.deferred_fallback = None;
         return false;
     }
+    // SAFETY: Deferred fallback retains live device/root-signature COM refs; bytecode slices are valid.
     let Ok(cs) = (unsafe {
         create_cs_pso(
             df.dev as *mut ID3D12Device,
@@ -1356,6 +1402,7 @@ unsafe fn ensure_fallback_variant(e: &mut EmuPso, ops: &EmuDeviceOps) -> bool {
         e.deferred_fallback = None;
         return false;
     };
+    // SAFETY: Deferred fallback retains a live `ID3D12Device2` ref; stream and bytecode buffers are valid.
     let Ok(gfx) = (unsafe {
         create_gfx_pso(
             df.dev,
@@ -1379,6 +1426,8 @@ unsafe fn ensure_fallback_variant(e: &mut EmuPso, ops: &EmuDeviceOps) -> bool {
         cs: Some(cs),
         gfx: Some(gfx),
         max_prims: df.max_prims,
+        max_verts: df.max_verts,
+        vertex_bytes: df.vertex_bytes,
         max_groups: df.max_groups,
         idx_region: df.idx_region,
         compacted: false,
@@ -1485,6 +1534,7 @@ impl PsoProfile {
 ///
 /// # Safety
 /// `dev2`, `desc`, `riid`, and `out` must be valid per the D3D12 `CreatePipelineState` contract.
+// SAFETY: Caller upholds the D3D12 `CreatePipelineState` pointer contract stated above.
 pub unsafe fn handle_create_mesh_pipeline_state(
     dev2: *mut ID3D12Device2,
     sv: &StreamView,
@@ -1504,7 +1554,9 @@ pub unsafe fn handle_create_mesh_pipeline_state(
 
     // SAFETY: Caller keeps stream alive for the duration of this call.
     let ms = unsafe { sv.shader(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_MS) };
+    // SAFETY: Caller keeps stream alive for the duration of this call.
     let ps = unsafe { sv.shader(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PS) };
+    // SAFETY: Caller keeps stream alive for the duration of this call.
     let as_bc = unsafe { sv.shader(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_AS) };
     let Some(ms) = ms else {
         return E_INVALIDARG;
@@ -1528,12 +1580,14 @@ pub unsafe fn handle_create_mesh_pipeline_state(
         core::slice::from_raw_parts(ms.p_shader_bytecode as *const u8, ms.bytecode_length)
     };
     let ps_bytes = match ps {
+        // SAFETY: PS bytecode pointer/length validated non-null and bounded above.
         Some(p) => unsafe {
             core::slice::from_raw_parts(p.p_shader_bytecode as *const u8, p.bytecode_length)
         },
         None => &[],
     };
     let as_bytes = match as_bc {
+        // SAFETY: AS bytecode pointer/length validated non-null and bounded above.
         Some(a) => unsafe {
             core::slice::from_raw_parts(a.p_shader_bytecode as *const u8, a.bytecode_length)
         },
@@ -1670,7 +1724,17 @@ pub unsafe fn handle_create_mesh_pipeline_state(
                         let cs_key = (compute_rs as usize, entry.fast_cs_crc32, fast_cs.len() as u32);
                         let mut cs_pso: Option<ComPtr<ID3D12PipelineState>> = None;
                         let mut gfx_pso: Option<ComPtr<ID3D12PipelineState>> = None;
+                        let mut tier0_pso: Option<ComPtr<ID3D12PipelineState>> = None;
                         let mut cs_from_ram_dedup = false;
+                        let tier0_blob: Option<&[u8]> = if !has_as
+                            && entry.has_flag(mi_flags::TIER0_AVAILABLE)
+                            && entry.tier0_vs_crc32 != 0
+                            && entry.tier0_vs_blob_idx != NO_BLOB
+                        {
+                            meta_tbl.blob(entry.tier0_vs_blob_idx).filter(|b| !b.is_empty())
+                        } else {
+                            None
+                        };
 
                         if let Some(pst_cell) = get_pso_cache_state(dev as usize) {
                             let (cached_cs, lib_ptr) = if let Ok(pst) = pst_cell.lock() {
@@ -1817,6 +1881,61 @@ pub unsafe fn handle_create_mesh_pipeline_state(
                                         };
                                     }
                                 }
+
+                                // 3. Tier-0 GfxTier0 (non-fatal; fast remains available on miss).
+                                if let Some(t0_vs) = tier0_blob {
+                                    if !has_as && !entry.has_flag(mi_flags::IS_LINE) {
+                                        let mut t0_buf = emu_base_stream.clone();
+                                        if !ps_bytes.is_empty() {
+                                            t0_buf.append_subobj(
+                                                D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PS,
+                                                D3D12ShaderBytecode {
+                                                    p_shader_bytecode: ps_bytes.as_ptr()
+                                                        as *const c_void,
+                                                    bytecode_length: ps_bytes.len(),
+                                                },
+                                            );
+                                        }
+                                        t0_buf.append_subobj(
+                                            D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_VS,
+                                            D3D12ShaderBytecode {
+                                                p_shader_bytecode: t0_vs.as_ptr() as *const c_void,
+                                                bytecode_length: t0_vs.len(),
+                                            },
+                                        );
+                                        t0_buf.append_subobj(
+                                            D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PRIMITIVE_TOPOLOGY,
+                                            D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE,
+                                        );
+                                        let kptr = format_pipeline_key_w(
+                                            entry.layout_hash,
+                                            PsoStage::GfxTier0 as u32,
+                                            entry.bundle_crc32,
+                                            entry.gfx_aux_hash,
+                                            &mut key_buf,
+                                        );
+                                        let ld = t0_buf.as_mut_stream_desc();
+                                        let mut raw_t0: *mut c_void = ptr::null_mut();
+                                        // SAFETY: `lib`, `kptr`, and `ld` are valid.
+                                        let hr = unsafe {
+                                            ((*(*lib.as_ptr()).vtbl).load_pipeline)(
+                                                lib.as_ptr(),
+                                                kptr,
+                                                &ld,
+                                                &IID_ID3D12_PIPELINE_STATE,
+                                                &mut raw_t0,
+                                            )
+                                        };
+                                        if hr >= 0 && !raw_t0.is_null() {
+                                            // SAFETY: `LoadPipeline` succeeded.
+                                            tier0_pso = unsafe {
+                                                ComPtr::from_raw(
+                                                    raw_t0 as *mut ID3D12PipelineState,
+                                                )
+                                            };
+                                        }
+                                    }
+                                }
                             }
                         }
                         prof.pipe_lib_us += elapsed_us(t_pl, prof.mark());
@@ -1851,6 +1970,8 @@ pub unsafe fn handle_create_mesh_pipeline_state(
                                     layout_hash: entry.layout_hash,
                                     bundle_crc: entry.bundle_crc32,
                                     max_prims: entry.fb_max_prims,
+                                    max_verts: entry.fb_max_verts,
+                                    vertex_bytes: entry.fb_vertex_bytes,
                                     max_groups: entry.fb_max_groups,
                                     idx_region: entry.fb_idx_region,
                                     gfx_aux_hash: entry.gfx_aux_hash,
@@ -1888,6 +2009,8 @@ pub unsafe fn handle_create_mesh_pipeline_state(
                                     cs: Some(cs),
                                     gfx: Some(gfx),
                                     max_prims: entry.fast_max_prims,
+                                    max_verts: 0,
+                                    vertex_bytes: 0,
                                     max_groups: entry.fast_max_groups,
                                     idx_region: entry.fast_idx_region,
                                     compacted: entry.has_flag(mi_flags::FAST_COMPACTED),
@@ -1895,6 +2018,14 @@ pub unsafe fn handle_create_mesh_pipeline_state(
                                 },
                                 fallback: VariantInfo::default(),
                                 deferred_fallback,
+                                tier0: match tier0_pso {
+                                    Some(p) => Tier0Info {
+                                        available: true,
+                                        gfx: Some(p),
+                                        max_prims: entry.fast_max_prims,
+                                    },
+                                    None => Tier0Info::default(),
+                                },
                             })));
                             if let Ok(mut g) = pso_map().write() {
                                 g.insert(standin_ptr as usize, emu);
@@ -2199,6 +2330,7 @@ pub unsafe fn handle_create_mesh_pipeline_state(
         allow_fast: allow_fast_conv,
         force_fallback: !allow_fast_conv,
         trust_asset_finite,
+        packed_attr: packed_attr_enabled(),
     });
     prof.bundle_io_us += elapsed_us(t_bio1, prof.mark());
 
@@ -2385,6 +2517,7 @@ pub unsafe fn handle_create_mesh_pipeline_state(
     // 6. Create emulated PSOs
     let mut fast_var = VariantInfo::default();
     let mut fb_var = VariantInfo::default();
+    let mut tier0_info = Tier0Info::default();
     let mut as_cs_pso = None;
     let mut deferred_fallback = None;
     let mut auto_fast = false;
@@ -2393,6 +2526,7 @@ pub unsafe fn handle_create_mesh_pipeline_state(
         let t_pl = prof.mark();
         // SAFETY: `dev`, `compute_rs`, and `ops` are valid.
         let fast_pair = (
+            // SAFETY: `dev`, `compute_rs`, and `ops` are valid.
             unsafe {
                 create_cs_pso(
                     dev,
@@ -2405,6 +2539,7 @@ pub unsafe fn handle_create_mesh_pipeline_state(
                     0,
                 )
             },
+            // SAFETY: `dev2`, `emu_base_stream`, bytecode slices, and `ops` are valid.
             unsafe {
                 create_gfx_pso(
                     dev2,
@@ -2428,6 +2563,8 @@ pub unsafe fn handle_create_mesh_pipeline_state(
                 cs: Some(cs),
                 gfx: Some(gfx),
                 max_prims: conv.meta.fast.max_prims,
+                max_verts: 0,
+                vertex_bytes: 0,
                 max_groups: conv.meta.fast.max_groups,
                 idx_region: conv.meta.fast.idx_region,
                 compacted: (conv.meta.fast.flags & VARIANT_FLAG_COMPACTED) != 0,
@@ -2435,6 +2572,34 @@ pub unsafe fn handle_create_mesh_pipeline_state(
             };
             auto_fast = auto_fast_eligible;
         }
+    }
+
+    // Tier-0 direct pull-VS graphics PSO (non-fatal: FAST/FALLBACK remain).
+    if !has_as && !is_line && fast_var.available && !conv.tier0_vs.is_empty() {
+        let t_t0 = prof.mark();
+        // SAFETY: `dev2`, `emu_base_stream`, bytecode slices, and `ops` are valid.
+        if let Ok(p) = unsafe {
+            create_gfx_pso(
+                dev2,
+                &emu_base_stream,
+                ps_used,
+                &conv.tier0_vs,
+                ops,
+                layout_hash,
+                pso_crc,
+                PsoStage::GfxTier0,
+                gfx_aux_hash,
+                pod_safe,
+                false,
+            )
+        } {
+            tier0_info = Tier0Info {
+                available: true,
+                gfx: Some(p),
+                max_prims: fast_var.max_prims,
+            };
+        }
+        prof.pipe_lib_us += elapsed_us(t_t0, prof.mark());
     }
 
     if fallback_valid && rs_ready && !res.rejected && has_as && !conv.as_cs.is_empty() {
@@ -2487,6 +2652,8 @@ pub unsafe fn handle_create_mesh_pipeline_state(
                 layout_hash,
                 bundle_crc: pso_crc,
                 max_prims: conv.meta.fallback.max_prims,
+                max_verts: conv.meta.fallback.max_verts,
+                vertex_bytes: conv.meta.fallback.vertex_bytes,
                 max_groups: conv.meta.fallback.max_groups,
                 idx_region: conv.meta.fallback.idx_region,
                 gfx_aux_hash,
@@ -2494,6 +2661,7 @@ pub unsafe fn handle_create_mesh_pipeline_state(
                 is_line,
             });
         } else if let (Ok(cs), Ok(gfx)) = (
+            // SAFETY: `dev`, `compute_rs`, and `ops` are valid.
             unsafe {
                 create_cs_pso(
                     dev,
@@ -2506,6 +2674,7 @@ pub unsafe fn handle_create_mesh_pipeline_state(
                     0,
                 )
             },
+            // SAFETY: `dev2`, `emu_base_stream`, bytecode slices, and `ops` are valid.
             unsafe {
                 create_gfx_pso(
                     dev2,
@@ -2527,6 +2696,8 @@ pub unsafe fn handle_create_mesh_pipeline_state(
                 cs: Some(cs),
                 gfx: Some(gfx),
                 max_prims: conv.meta.fallback.max_prims,
+                max_verts: conv.meta.fallback.max_verts,
+                vertex_bytes: conv.meta.fallback.vertex_bytes,
                 max_groups: conv.meta.fallback.max_groups,
                 idx_region: conv.meta.fallback.idx_region,
                 compacted: false,
@@ -2565,6 +2736,7 @@ pub unsafe fn handle_create_mesh_pipeline_state(
         fast: fast_var,
         fallback: fb_var,
         deferred_fallback,
+        tier0: tier0_info,
     })));
 
     if let Ok(mut g) = pso_map().write() {
@@ -2730,6 +2902,7 @@ fn evaluate_variant_selection(s: &ClState, e: &EmuPso) -> VariantSelection {
 // ---------------------------------------------------------------------------
 // Barrier Fusion batch flusher (CS_1..CS_N -> 1 barrier -> VS_1..VS_N)
 // ---------------------------------------------------------------------------
+// SAFETY: `cl` is live, the owning device locks (`record_mu`/`inner`) are held, and `ops` are unhooked originals.
 unsafe fn flush_pending_dispatches_locked(
     cl: *mut ID3D12GraphicsCommandList,
     s: &mut ClState,
@@ -2860,7 +3033,7 @@ unsafe fn flush_pending_dispatches_locked(
             0
         };
         let mut bound_cmp_off_valid = false;
-        let mut bound_cmp_off = [0u32; 3];
+        let mut bound_cmp_off = [0u32; 6];
         for i in 0..batch.len() {
             let idx = cs_order.get(i).copied().unwrap_or(i);
             let it = &batch[idx];
@@ -2883,7 +3056,7 @@ unsafe fn flush_pending_dispatches_locked(
             }
             set_cmp_uav(cl, it.emu_uav, it.scratch_slot_va);
             set_cmp_srv(cl, it.emu_args, it.dims_va);
-            let off = [it.ox, it.oy, it.oz];
+            let off = [it.ox, it.oy, it.oz, it.nx, it.ny, it.nz];
             if !bound_cmp_off_valid || bound_cmp_off != off {
                 set_cmp_consts(cl, it.emu_off, EMU_OFF_DWORDS, off.as_ptr() as *const c_void, 0);
                 bound_cmp_off_valid = true;
@@ -2918,7 +3091,7 @@ unsafe fn flush_pending_dispatches_locked(
         let mut bound_topo_tri = emu_was_flushed && s.emu_bound_topo_tri;
         let mut bound_topo_valid = emu_was_flushed;
         let mut bound_gfx_off_valid = false;
-        let mut bound_gfx_off = [0u32; 3];
+        let mut bound_gfx_off = [0u32; 6];
         let mut bound_gfx_srv_va = 0u64;
         let mut bound_ib_va = 0u64;
         let mut bound_ib_size = 0u32;
@@ -2974,7 +3147,7 @@ unsafe fn flush_pending_dispatches_locked(
                 bound_ib_fmt = it.ib_fmt;
             }
             set_gfx_srv(cl, it.emu_args, it.dims_va);
-            let off = [it.ox, it.oy, it.oz];
+            let off = [it.ox, it.oy, it.oz, it.nx, it.ny, it.nz];
             if !bound_gfx_off_valid || bound_gfx_off != off {
                 set_gfx_consts(cl, it.emu_off, EMU_OFF_DWORDS, off.as_ptr() as *const c_void, 0);
                 bound_gfx_off_valid = true;
@@ -2999,6 +3172,7 @@ unsafe fn flush_pending_dispatches_locked(
         }
 
         s.emu_bound_gfx_rs = bound_gfx_rs;
+        s.emu_bound_gfx_pso = bound_gfx_pso;
         s.emu_bound_args_ver = bound_gfx_args_ver;
         s.emu_bound_topo_tri = bound_topo_tri;
         s.emu_bound_off_valid = bound_gfx_off_valid;
@@ -3024,6 +3198,7 @@ unsafe fn flush_pending_dispatches_locked(
 ///
 /// # Safety
 /// `cl` must be a live `ID3D12GraphicsCommandList*` and `ops` must be unhooked originals.
+// SAFETY: Caller guarantees `cl` is live and `ops` are unhooked originals.
 pub unsafe fn flush_pending_dispatches(cl: *mut ID3D12GraphicsCommandList, ops: &EmuClOps) {
     if cl.is_null() || !any_pending_dispatches() {
         return;
@@ -3065,6 +3240,7 @@ pub unsafe fn flush_pending_dispatches(cl: *mut ID3D12GraphicsCommandList, ops: 
 ///
 /// # Safety
 /// `cl` must be a valid live `ID3D12GraphicsCommandList*` and `ops` must be unhooked originals.
+// SAFETY: Caller guarantees `cl` is live and `ops` are unhooked originals.
 pub unsafe fn flush_emu_state_if_active(cl: *mut ID3D12GraphicsCommandList, ops: &EmuClOps) {
     if cl.is_null() || (!any_emu_active() && !any_pending_dispatches()) {
         return;
@@ -3179,6 +3355,7 @@ pub fn on_cl_reset(cl: *mut c_void) {
 ///
 /// # Safety
 /// Arguments match `ID3D12CommandQueue::ExecuteCommandLists`.
+// SAFETY: Caller guarantees `queue`/`lists` satisfy the `ExecuteCommandLists` contract above.
 pub unsafe fn handle_execute_command_lists(
     queue: *mut ID3D12CommandQueue,
     num_lists: u32,
@@ -3308,6 +3485,7 @@ pub unsafe fn handle_execute_command_lists(
 // ---------------------------------------------------------------------------
 // DispatchMesh emulation
 // ---------------------------------------------------------------------------
+// SAFETY: Caller guarantees `cl6` is a live `ID3D12GraphicsCommandList6*`.
 unsafe fn get_device_from_cl(cl6: *mut ID3D12GraphicsCommandList6) -> *mut ID3D12Device {
     let mut raw: *mut c_void = ptr::null_mut();
     // SAFETY: `cl6` inherits `ID3D12DeviceChild` (slot 7 = `GetDevice`).
@@ -3329,6 +3507,7 @@ unsafe fn get_device_from_cl(cl6: *mut ID3D12GraphicsCommandList6) -> *mut ID3D1
 ///
 /// # Safety
 /// `self_` must be a live `ID3D12GraphicsCommandList6*` and `ops` must be unhooked originals.
+// SAFETY: Caller guarantees `self_` is live and `ops` are unhooked originals.
 pub unsafe fn handle_dispatch_mesh(
     self_: *mut ID3D12GraphicsCommandList6,
     x: u32,
@@ -3447,6 +3626,127 @@ pub unsafe fn handle_dispatch_mesh(
             sel = evaluate_variant_selection(&s, &e);
         }
     }
+
+    // -----------------------------------------------------------------------
+    // Tier-0 direct pull-VS path: single DrawInstanced, no compute/scratch.
+    // Emitted before reserving upload slots or scratch ring space.
+    // -----------------------------------------------------------------------
+    if e.tier0.available
+        && e.tier0.gfx.is_some()
+        && !e.has_as
+        && !e.is_line
+        && tier0_enabled()
+    {
+        if let (Some(draw_instanced), Some(tier0_gfx)) = (ops.draw_instanced, e.tier0.gfx.as_ref())
+        {
+            let Some(draw_verts) = e.tier0.max_prims.checked_mul(3) else {
+                return false;
+            };
+            if draw_verts == 0 {
+                return false;
+            }
+            let (cx, cy, cz) = compute_chunk_dims(x, y, z, TIER0_MAX_GROUPS);
+            if cx == 0 || cy == 0 || cz == 0 {
+                return false;
+            }
+            let chunk_groups = u64::from(cx)
+                .checked_mul(u64::from(cy))
+                .and_then(|xy| xy.checked_mul(u64::from(cz)));
+            if chunk_groups.is_none_or(|g| g == 0 || g > u64::from(u32::MAX)) {
+                return false;
+            }
+            let cl = self_ as *mut ID3D12GraphicsCommandList;
+            let tier0_ptr = tier0_gfx.as_ptr() as usize;
+            let mut emit_ok = true;
+            let mut oz = 0u32;
+            'tier0_outer: while oz < z {
+                let mut oy = 0u32;
+                while oy < y {
+                    let mut ox = 0u32;
+                    while ox < x {
+                        let nx = cx.min(x - ox);
+                        let ny = cy.min(y - oy);
+                        let nz = cz.min(z - oz);
+                        let Some(groups64) = u64::from(nx)
+                            .checked_mul(u64::from(ny))
+                            .and_then(|xy| xy.checked_mul(u64::from(nz)))
+                        else {
+                            emit_ok = false;
+                            break 'tier0_outer;
+                        };
+                        if groups64 == 0 || groups64 > u64::from(u32::MAX) {
+                            emit_ok = false;
+                            break 'tier0_outer;
+                        }
+                        let groups = groups64 as u32;
+
+                        if !s.pending_dispatches.is_empty() {
+                            // SAFETY: `cl` is live and device locks are held.
+                            unsafe { flush_pending_dispatches_locked(cl, &mut s, &mut d, ops) };
+                        }
+
+                        let need_rs_args = !s.emu_active
+                            || s.emu_bound_compute_rs != e.compute_rs as usize
+                            || s.emu_bound_gfx_rs != e.gfx_rs as usize
+                            || s.emu_bound_args_ver != s.state_ver;
+                        set_emu_active(&mut s, true);
+                        // SAFETY: `cl` is live and all `ops` are unhooked originals.
+                        unsafe {
+                            if need_rs_args {
+                                set_cmp_rs(cl, e.compute_rs as *mut c_void);
+                                bind_root_args(cl, ops, &s.gfx, false);
+                                set_gfx_rs(cl, e.gfx_rs as *mut c_void);
+                                bind_root_args(cl, ops, &s.gfx, true);
+                                s.emu_bound_compute_rs = e.compute_rs as usize;
+                                s.emu_bound_gfx_rs = e.gfx_rs as usize;
+                                s.emu_bound_args_ver = s.state_ver;
+                                s.emu_bound_off_valid = false;
+                            }
+                            if !s.emu_bound_topo_tri {
+                                set_topo(cl, D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+                                s.emu_bound_topo_tri = true;
+                            }
+                            if s.emu_bound_gfx_pso != tier0_ptr {
+                                set_pso(cl, tier0_gfx.as_ptr() as *mut c_void);
+                                s.emu_bound_gfx_pso = tier0_ptr;
+                            }
+                            let new_off = [ox, oy, oz, nx, ny, nz];
+                            if !s.emu_bound_off_valid || s.emu_bound_off != new_off {
+                                set_gfx_consts(
+                                    cl,
+                                    e.emu_off as u32,
+                                    EMU_OFF_DWORDS,
+                                    new_off.as_ptr() as *const c_void,
+                                    0,
+                                );
+                                s.emu_bound_off_valid = true;
+                                s.emu_bound_off = new_off;
+                            }
+                            // Tier-0 does not touch scratch/SRV/IB state.
+                            s.emu_bound_scratch_va = 0;
+                            s.emu_bound_ib_size = 0;
+                            s.emu_bound_ib_fmt = 0;
+                            draw_instanced(cl, draw_verts, groups, 0, 0);
+                        }
+                        ox += cx;
+                    }
+                    oy += cy;
+                }
+                oz += cz;
+            }
+            if !emit_ok {
+                return false;
+            }
+            if capture_enabled() {
+                capture_log(
+                    "info",
+                    "DispatchMesh emulado variant=TIER0 has_as=false is_line=false fused=0 tier0=1",
+                );
+            }
+            return true;
+        }
+    }
+
     if sel.choice == VariantChoice::None {
         return false;
     }
@@ -3584,15 +3884,32 @@ pub unsafe fn handle_dispatch_mesh(
                             .max(draw_args_bytes)
                             + 255)
                             & !255;
+                    let has_fb_vert_layout = !is_fast && v.max_verts > 0 && v.vertex_bytes > 0;
                     let used_vtx_bytes = if is_fast {
                         0
+                    } else if has_fb_vert_layout {
+                        groups
+                            .checked_mul(u64::from(v.max_verts))
+                            .and_then(|x| x.checked_mul(u64::from(v.vertex_bytes)))
+                            .unwrap_or(u64::MAX)
                     } else {
+                        // Conservative fallback when variant lacks per-vertex layout metadata.
                         u64::from(v.idx_region).min(d.scratch_slot_stride)
+                    };
+                    // Dynamic per-chunk slot stride keeps FALLBACK slots compact.
+                    // Disjointness is enforced by `try_alloc_scratch_slot`'s range
+                    // overlap check; if the small stride makes any slot overlap it
+                    // returns None and the caller flushes/falls back to immediate.
+                    let eff_stride = if has_fb_vert_layout {
+                        let align256 = |x: u64| x.saturating_add(255) & !255;
+                        align256(used_idx_bytes.max(used_vtx_bytes)).max(256)
+                    } else {
+                        d.scratch_slot_stride
                     };
                     let mut alloc = try_alloc_scratch_slot(
                         &s.pending_allocs,
                         d.scratch_ring_slots,
-                        d.scratch_slot_stride,
+                        eff_stride,
                         d.scratch_total_bytes,
                         u64::from(K_SCRATCH_TOTAL),
                         used_idx_bytes,
@@ -3606,7 +3923,7 @@ pub unsafe fn handle_dispatch_mesh(
                         alloc = try_alloc_scratch_slot(
                             &s.pending_allocs,
                             d.scratch_ring_slots,
-                            d.scratch_slot_stride,
+                            eff_stride,
                             d.scratch_total_bytes,
                             u64::from(K_SCRATCH_TOTAL),
                             used_idx_bytes,
@@ -3824,9 +4141,10 @@ pub unsafe fn handle_dispatch_mesh(
                         scratch_state = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
                         s.emu_scratch_state_after = scratch_state;
 
-                        let zero_off = [0u32; 3];
+                        let zero_off = [0u32; 6];
                         let need_zero = !s.emu_bound_off_valid || s.emu_bound_off != zero_off;
                         set_pso(cl, as_pso.as_ptr() as *mut c_void);
+                        s.emu_bound_gfx_pso = as_pso.as_ptr() as usize;
                         set_cmp_srv(cl, e.emu_args as u32, dims_va);
                         if need_zero {
                             set_cmp_consts(
@@ -3836,6 +4154,8 @@ pub unsafe fn handle_dispatch_mesh(
                                 zero_off.as_ptr() as *const c_void,
                                 0,
                             );
+                            s.emu_bound_off_valid = true;
+                            s.emu_bound_off = zero_off;
                         }
                         dispatch(cl, nx, ny, nz);
 
@@ -3885,6 +4205,7 @@ pub unsafe fn handle_dispatch_mesh(
                         d.as_dispatch_arg_state = D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT;
 
                         set_pso(cl, v_cs.as_ptr() as *mut c_void);
+                        s.emu_bound_gfx_pso = v_cs.as_ptr() as usize;
                         set_cmp_srv(cl, e.emu_args as u32, dims_va);
                         exec_indirect(
                             cl,
@@ -3906,6 +4227,7 @@ pub unsafe fn handle_dispatch_mesh(
                         s.emu_scratch_state_after = scratch_state;
 
                         set_pso(cl, v_gfx.as_ptr() as *mut c_void);
+                        s.emu_bound_gfx_pso = v_gfx.as_ptr() as usize;
                         set_gfx_srv(cl, e.emu_args as u32, dims_va);
                         if need_zero {
                             set_gfx_consts(
@@ -3949,9 +4271,10 @@ pub unsafe fn handle_dispatch_mesh(
                         resource_barrier(cl, 1, &ub);
                     }
 
-                    let off = [ox, oy, oz];
+                    let off = [ox, oy, oz, nx, ny, nz];
                     let need_off = !s.emu_bound_off_valid || s.emu_bound_off != off;
                     set_pso(cl, v_cs.as_ptr() as *mut c_void);
+                    s.emu_bound_gfx_pso = v_cs.as_ptr() as usize;
                     set_cmp_srv(cl, e.emu_args as u32, dims_va);
                     if need_off {
                         set_cmp_consts(
@@ -3974,6 +4297,7 @@ pub unsafe fn handle_dispatch_mesh(
                     s.emu_scratch_state_after = scratch_state;
 
                     set_pso(cl, v_gfx.as_ptr() as *mut c_void);
+                    s.emu_bound_gfx_pso = v_gfx.as_ptr() as usize;
                     set_gfx_srv(cl, e.emu_args as u32, dims_va);
                     if need_off {
                         set_gfx_consts(
@@ -4051,6 +4375,7 @@ void main(uint3 tid : SV_DispatchThreadID) {
 }
 "#;
 
+// SAFETY: Caller guarantees `res` is null or a live `ID3D12Resource*`.
 unsafe fn query_heap_type(res: *mut ID3D12Resource) -> Option<D3D12HeapType> {
     if res.is_null() {
         return None;
@@ -4066,6 +4391,7 @@ unsafe fn query_heap_type(res: *mut ID3D12Resource) -> Option<D3D12HeapType> {
     }
 }
 
+// SAFETY: `d` is locked and `ops.create_buffer` is an unhooked original.
 unsafe fn ensure_norm_buffer(d: &mut EmuDevice, ops: &EmuClOps) -> bool {
     if d.norm_buf.is_some() {
         return true;
@@ -4101,6 +4427,7 @@ unsafe fn ensure_norm_buffer(d: &mut EmuDevice, ops: &EmuClOps) -> bool {
     false
 }
 
+// SAFETY: `d` is locked and `ops.create_buffer` is an unhooked original.
 unsafe fn ensure_draw_rec_buffer(d: &mut EmuDevice, ops: &EmuClOps) -> bool {
     if d.draw_rec_buf.is_some() {
         return true;
@@ -4135,6 +4462,7 @@ unsafe fn ensure_draw_rec_buffer(d: &mut EmuDevice, ops: &EmuClOps) -> bool {
     false
 }
 
+// SAFETY: `d` is locked and `ops` holds unhooked original device callbacks.
 unsafe fn ensure_count_prepass(d: &mut EmuDevice, ops: &EmuClOps) -> bool {
     if d.count_prep_pso.is_some() && d.count_prep_rs.is_some() {
         return true;
@@ -4219,6 +4547,7 @@ unsafe fn ensure_count_prepass(d: &mut EmuDevice, ops: &EmuClOps) -> bool {
     let hr = unsafe { serialize(&vd as *const _ as *const c_void, &mut blob_raw, &mut err_raw) };
     // SAFETY: Owning blob pointers.
     let blob = unsafe { ComPtr::from_raw(blob_raw) };
+    // SAFETY: Owning blob pointer returned by `serialize`; null is handled by `ComPtr::from_raw`.
     let _err = unsafe { ComPtr::from_raw(err_raw) };
     if hr < 0 || blob.is_none() {
         return false;
@@ -4274,6 +4603,7 @@ unsafe fn ensure_count_prepass(d: &mut EmuDevice, ops: &EmuClOps) -> bool {
     true
 }
 
+// SAFETY: `d` is locked, `ops` holds unhooked originals, and `target_rs` is live or null per caller contract.
 unsafe fn get_or_create_internal_sig(
     d: &mut EmuDevice,
     ops: &EmuClOps,
@@ -4369,6 +4699,7 @@ unsafe fn get_or_create_internal_sig(
 /// # Safety
 /// All COM pointers must be valid per the D3D12 `ExecuteIndirect` contract.
 #[allow(clippy::too_many_arguments)]
+// SAFETY: Caller guarantees all COM pointers are valid per the `ExecuteIndirect` contract.
 pub unsafe fn try_handle_execute_indirect_mesh(
     self_: *mut ID3D12GraphicsCommandList,
     sig: *mut c_void,
@@ -4401,6 +4732,7 @@ pub unsafe fn try_handle_execute_indirect_mesh(
 /// # Safety
 /// All COM pointers must be valid per the D3D12 `ExecuteIndirect` contract.
 #[allow(clippy::too_many_arguments)]
+// SAFETY: Caller guarantees all COM pointers are valid per the `ExecuteIndirect` contract.
 pub unsafe fn handle_execute_indirect_mesh(
     self_: *mut ID3D12GraphicsCommandList,
     sig: *mut c_void,
@@ -4423,6 +4755,7 @@ pub unsafe fn handle_execute_indirect_mesh(
 }
 
 #[allow(clippy::too_many_arguments)]
+// SAFETY: Caller guarantees all COM pointers are valid per the `ExecuteIndirect` contract and `ops` are unhooked originals.
 unsafe fn handle_execute_indirect_mesh_inner(
     self_: *mut ID3D12GraphicsCommandList,
     sig_info: &MeshSigInfo,
@@ -4789,6 +5122,7 @@ unsafe fn handle_execute_indirect_mesh_inner(
             }
             set_cmp_rs(cl, d.count_prep_rs.as_ref().unwrap().as_ptr() as *mut c_void);
             set_pso(cl, d.count_prep_pso.as_ref().unwrap().as_ptr() as *mut c_void);
+            s.emu_bound_gfx_pso = d.count_prep_pso.as_ref().unwrap().as_ptr() as usize;
             set_cmp_srv(cl, 1, args_va0 + args_off);
             set_cmp_srv(cl, 2, count_va0 + count_off);
             set_cmp_uav(cl, 3, d.norm_va);
@@ -4934,7 +5268,7 @@ unsafe fn handle_execute_indirect_mesh_inner(
 
     s.emu_scratch_recorded = true;
     s.emu_scratch_state_after = scratch_state;
-    let zero_off = [0u32; 3];
+    let zero_off = [0u32; 6];
     let v_cs = v.cs.as_ref().unwrap().as_ptr() as *mut c_void;
     let v_gfx = v.gfx.as_ref().unwrap().as_ptr() as *mut c_void;
 
@@ -4972,6 +5306,7 @@ unsafe fn handle_execute_indirect_mesh_inner(
                 let as_pso = e.as_cs_pso.as_ref().unwrap().as_ptr() as *mut c_void;
                 let as_arg = d.as_dispatch_arg_buf.as_ref().unwrap().as_ptr() as *mut c_void;
                 set_pso(cl, as_pso);
+                s.emu_bound_gfx_pso = as_pso as usize;
                 set_cmp_srv(cl, e.emu_args as u32, mesh_vak);
                 if need_zero {
                     set_cmp_consts(
@@ -5023,10 +5358,12 @@ unsafe fn handle_execute_indirect_mesh_inner(
                 d.as_dispatch_arg_state = D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT;
 
                 set_pso(cl, v_cs);
+                s.emu_bound_gfx_pso = v_cs as usize;
                 set_cmp_srv(cl, e.emu_args as u32, mesh_vak);
                 exec_indirect(cl, disp_sig, 1, as_arg, 0, ptr::null_mut(), 0);
             } else {
                 set_pso(cl, v_cs);
+                s.emu_bound_gfx_pso = v_cs as usize;
                 set_cmp_srv(cl, e.emu_args as u32, mesh_vak);
                 if need_zero {
                     set_cmp_consts(
@@ -5050,6 +5387,7 @@ unsafe fn handle_execute_indirect_mesh_inner(
             s.emu_scratch_state_after = scratch_state;
 
             set_pso(cl, v_gfx);
+            s.emu_bound_gfx_pso = v_gfx as usize;
             set_gfx_srv(cl, e.emu_args as u32, mesh_vak);
             if need_zero {
                 set_gfx_consts(

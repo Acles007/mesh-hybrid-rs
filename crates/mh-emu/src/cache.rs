@@ -32,15 +32,17 @@ use mh_dxil::convert_as::convert_as_from_dxbc;
 use mh_dxil::convert_ms::{
     convert_ms_from_dxbc, convert_ms_to_vs_from_dxbc, gen_vs, ConvertMsOptions,
 };
+use mh_dxil::convert_ms_to_pull_vs_from_dxbc;
 use mh_dxil::dxbc::shader_needs_native16;
 use mh_dxil::ir::{disassemble_dxbc_to_ll, lower_native16, parse_ps_inputs};
 use mh_dxil::meta::{
-    cache_meta_matches_request, compute_bundle_crc, should_prefer_direct_r16_with_mode,
-    CacheMatchRequest, MetaFile, MsMeta, VariantMeta, K_DRAW_ARGS_OFFSET, K_MAX_FAST_GROUPS,
-    K_META_HEADER_SIZE, K_META_MAGIC, K_META_VERSION, K_SCRATCH_CAP, K_TRASH_OFFSET,
-    VARIANT_FLAG_AMPLIFICATION, VARIANT_FLAG_AVAILABLE, VARIANT_FLAG_COMPACTED,
-    VARIANT_FLAG_INDEX_ONLY, VARIANT_FLAG_INDEX_R16, VARIANT_FLAG_NAN_FREE_FAST,
-    VARIANT_FLAG_NAN_SANITIZED,
+    cache_meta_matches_request, compute_bundle_crc_ex, set_tier0_vs_meta,
+    should_prefer_direct_r16_with_mode, tier0_vs_meta, CacheMatchRequest, MetaFile, MsMeta,
+    VariantMeta, K_DRAW_ARGS_OFFSET, K_MAX_FAST_GROUPS, K_META_HEADER_SIZE, K_META_MAGIC,
+    K_META_VERSION, K_SCRATCH_CAP, K_TRASH_OFFSET, VARIANT_FLAG_AMPLIFICATION,
+    VARIANT_FLAG_AVAILABLE, VARIANT_FLAG_COMPACTED, VARIANT_FLAG_INDEX_ONLY,
+    VARIANT_FLAG_INDEX_R16, VARIANT_FLAG_NAN_FREE_FAST, VARIANT_FLAG_NAN_SANITIZED,
+    VARIANT_FLAG_PACKED_ATTR,
 };
 use windows_sys::Win32::System::LibraryLoader::{GetModuleFileNameW, GetModuleHandleW};
 
@@ -93,6 +95,14 @@ pub fn fast_r16_mode_override() -> Option<String> {
         .ok()
         .map(|s| s.trim().to_ascii_lowercase())
         .filter(|s| !s.is_empty())
+}
+
+pub fn packed_attr_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        let val = std::env::var("MESH_HYBRID_PACKED_ATTR").ok();
+        crate::logic::packed_attr_enabled_from_env(val.as_deref())
+    })
 }
 
 fn resolve_registry_path(log_dir: &Path, proxy_dir: &Path, exe_dir: &Path) -> Option<PathBuf> {
@@ -691,6 +701,7 @@ pub struct TranslatedBundle {
     pub fallback_cs: Vec<u8>,
     pub fallback_vs: Vec<u8>,
     pub as_cs: Vec<u8>,
+    pub tier0_vs: Vec<u8>,
     pub reason: String,
 }
 
@@ -709,6 +720,7 @@ pub struct ConvertBundleRequest<'a> {
     pub allow_fast: bool,
     pub force_fallback: bool,
     pub trust_asset_finite: bool,
+    pub packed_attr: bool,
 }
 
 pub fn cached_bundle_exists(cache_root: &Path, layout_hash: u64) -> bool {
@@ -808,6 +820,9 @@ fn load_bundle_from_disk(bundle_dir: &Path, req: &ConvertBundleRequest<'_>) -> O
     if !cache_meta_matches_request(&meta, &match_req) {
         return None;
     }
+    if !req.packed_attr && (meta.fallback.flags & VARIANT_FLAG_PACKED_ATTR) != 0 {
+        return None;
+    }
 
     let fast_cs = read_opt(&bundle_dir.join("fast_cs.dxil"));
     let fast_vs = read_opt(&bundle_dir.join("fast_vs.dxil"));
@@ -815,6 +830,23 @@ fn load_bundle_from_disk(bundle_dir: &Path, req: &ConvertBundleRequest<'_>) -> O
     let fallback_vs = read_opt(&bundle_dir.join("fallback_vs.dxil"));
     let as_cs = if req.as_hash64 != 0 {
         read_opt(&bundle_dir.join("as_cs.dxil"))
+    } else {
+        Vec::new()
+    };
+    let tier0_vs = if req.as_hash64 == 0 && meta.dxil_as_hash == 0 {
+        match tier0_vs_meta(&meta) {
+            Some((size, crc)) => {
+                let bytes = read_opt(&bundle_dir.join("tier0_vs.dxil"));
+                if bytes.is_empty()
+                    || bytes.len() != size as usize
+                    || crc32_ieee(&bytes) != crc
+                {
+                    return None;
+                }
+                bytes
+            }
+            None => Vec::new(),
+        }
     } else {
         Vec::new()
     };
@@ -830,13 +862,18 @@ fn load_bundle_from_disk(bundle_dir: &Path, req: &ConvertBundleRequest<'_>) -> O
         return None;
     }
 
-    let crc = compute_bundle_crc(
+    let crc = compute_bundle_crc_ex(
         &meta,
         &fast_cs,
         &fast_vs,
         &fallback_cs,
         &fallback_vs,
         if as_cs.is_empty() { None } else { Some(&as_cs) },
+        if tier0_vs.is_empty() {
+            None
+        } else {
+            Some(&tier0_vs)
+        },
     );
     if crc != meta.bundle_crc32 {
         return None;
@@ -853,6 +890,7 @@ fn load_bundle_from_disk(bundle_dir: &Path, req: &ConvertBundleRequest<'_>) -> O
         fallback_cs,
         fallback_vs,
         as_cs,
+        tier0_vs,
         reason: "ok".to_string(),
     })
 }
@@ -928,7 +966,8 @@ pub fn convert_or_load_bundle(req: &ConvertBundleRequest<'_>) -> TranslatedBundl
     }
 
     // 1. FALLBACK (always required for safety and AS+MS/LINE).
-    let fb_opts = ConvertMsOptions::fallback(has_as, as_payload_bytes);
+    let mut fb_opts = ConvertMsOptions::fallback(has_as, as_payload_bytes);
+    fb_opts.packed_attr = req.packed_attr;
     let fb_res = match convert_ms_from_dxbc(req.ms_bytes, ps_opt, &fb_opts) {
         Ok(r) => r,
         Err(e) => return fail(format!("fb_convert_ms_failed: {e}")),
@@ -949,6 +988,9 @@ pub fn convert_or_load_bundle(req: &ConvertBundleRequest<'_>) -> TranslatedBundl
     let mut fb_flags = VARIANT_FLAG_AVAILABLE | VARIANT_FLAG_NAN_SANITIZED;
     if has_as {
         fb_flags |= VARIANT_FLAG_AMPLIFICATION;
+    }
+    if fb_res.meta.packed_attr {
+        fb_flags |= VARIANT_FLAG_PACKED_ATTR;
     }
     meta.fallback = VariantMeta {
         max_verts: fb_res.meta.max_verts as u32,
@@ -988,6 +1030,7 @@ pub fn convert_or_load_bundle(req: &ConvertBundleRequest<'_>) -> TranslatedBundl
     // 2. FAST (triangle, no AS, when allowed).
     let mut fast_cs = Vec::new();
     let mut fast_vs = Vec::new();
+    let mut tier0_vs = Vec::new();
     let can_try_fast = req.allow_fast
         && !req.force_fallback
         && !has_as
@@ -1059,13 +1102,39 @@ pub fn convert_or_load_bundle(req: &ConvertBundleRequest<'_>) -> TranslatedBundl
         }
     }
 
-    let crc = compute_bundle_crc(
+    // 2b. TIER-0 direct pull-VS (non-fatal: keeps fast on failure).
+    if can_try_fast
+        && !has_as
+        && req.ms_meta.output_topology == 3
+        && !fast_cs.is_empty()
+        && !fast_vs.is_empty()
+    {
+        let sanitize_nan = !req.trust_asset_finite;
+        if let Ok(t0_res) = convert_ms_to_pull_vs_from_dxbc(req.ms_bytes, sanitize_nan) {
+            if let Ok(t0_bin) = dxc.assemble_and_validate(&t0_res.ll) {
+                if !t0_bin.is_empty() {
+                    let t0_crc = crc32_ieee(&t0_bin);
+                    if t0_crc != 0 {
+                        set_tier0_vs_meta(&mut meta, t0_bin.len() as u32, t0_crc);
+                        tier0_vs = t0_bin;
+                    }
+                }
+            }
+        }
+    }
+
+    let crc = compute_bundle_crc_ex(
         &meta,
         &fast_cs,
         &fast_vs,
         &fallback_cs,
         &fallback_vs,
         if as_cs.is_empty() { None } else { Some(&as_cs) },
+        if tier0_vs.is_empty() {
+            None
+        } else {
+            Some(&tier0_vs)
+        },
     );
     meta.bundle_crc32 = crc;
 
@@ -1082,7 +1151,14 @@ pub fn convert_or_load_bundle(req: &ConvertBundleRequest<'_>) -> TranslatedBundl
     if !as_cs.is_empty() {
         let _ = write_atomic(&bundle_dir.join("as_cs.dxil"), &as_cs);
     }
+    if !tier0_vs.is_empty() {
+        let _ = write_atomic(&bundle_dir.join("tier0_vs.dxil"), &tier0_vs);
+    }
     let _ = write_atomic(&bundle_dir.join("meta.bin"), &meta.to_le_bytes());
+    let _ = write_atomic(
+        &bundle_dir.join("bundle.crc32"),
+        format!("{:08x}\n", meta.bundle_crc32).as_bytes(),
+    );
 
     TranslatedBundle {
         ok: true,
@@ -1095,6 +1171,7 @@ pub fn convert_or_load_bundle(req: &ConvertBundleRequest<'_>) -> TranslatedBundl
         fallback_cs,
         fallback_vs,
         as_cs,
+        tier0_vs,
         reason: "ok".to_string(),
     }
 }

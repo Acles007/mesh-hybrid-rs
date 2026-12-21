@@ -121,7 +121,8 @@ pub struct ClState {
     pub emu_bound_off_valid: bool,
     pub emu_bound_ib_size: u32,
     pub emu_bound_ib_fmt: u32,
-    pub emu_bound_off: [u32; 3],
+    pub emu_bound_off: [u32; 6],
+    pub emu_bound_gfx_pso: usize,
     pub emu_bound_compute_rs: usize,
     pub emu_bound_gfx_rs: usize,
     pub emu_bound_args_ver: u64,
@@ -170,7 +171,8 @@ impl ClState {
             emu_bound_off_valid: false,
             emu_bound_ib_size: 0,
             emu_bound_ib_fmt: 0,
-            emu_bound_off: [0, 0, 0],
+            emu_bound_off: [0; 6],
+            emu_bound_gfx_pso: 0,
             emu_bound_compute_rs: 0,
             emu_bound_gfx_rs: 0,
             emu_bound_args_ver: 0,
@@ -193,7 +195,8 @@ impl ClState {
         self.emu_bound_off_valid = false;
         self.emu_bound_ib_size = 0;
         self.emu_bound_ib_fmt = 0;
-        self.emu_bound_off = [0, 0, 0];
+        self.emu_bound_off = [0; 6];
+        self.emu_bound_gfx_pso = 0;
         self.emu_bound_compute_rs = 0;
         self.emu_bound_gfx_rs = 0;
         self.emu_bound_args_ver = 0;
@@ -481,10 +484,12 @@ mod tests {
 
         s.emu_bound_compute_rs = 0x100;
         s.emu_bound_off_valid = true;
-        s.emu_bound_off = [1, 2, 3];
+        s.emu_bound_off = [1, 2, 3, 4, 5, 6];
+        s.emu_bound_gfx_pso = 0x200;
         s.emu_dirty_reset();
         assert!(!s.emu_active);
         assert_eq!(s.emu_bound_compute_rs, 0);
+        assert_eq!(s.emu_bound_gfx_pso, 0);
         assert!(!s.emu_bound_off_valid);
         assert_eq!(ANY_EMU_ACTIVE.load(Ordering::Acquire), before);
 

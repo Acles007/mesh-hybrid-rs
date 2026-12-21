@@ -17,7 +17,7 @@ use mh_dxil::meta::{
     K_META_MAGIC, K_META_VERSION, K_SCRATCH_CAP, K_TRASH_OFFSET, VARIANT_FLAG_AMPLIFICATION,
     VARIANT_FLAG_AVAILABLE, VARIANT_FLAG_COMPACTED, VARIANT_FLAG_INDEX_ONLY,
     VARIANT_FLAG_INDEX_R16, VARIANT_FLAG_NAN_FREE_FAST, VARIANT_FLAG_NAN_SANITIZED,
-    VARIANT_FLAG_REJECTED,
+    VARIANT_FLAG_PACKED_ATTR, VARIANT_FLAG_REJECTED,
 };
 
 #[inline]
@@ -338,6 +338,51 @@ pub fn auto_fast_policy_from_env(value: Option<&str>) -> bool {
     }
 }
 
+/// Tier-0 direct pull-VS execution policy (`MESH_HYBRID_TIER0`).
+/// `Auto` is the default and prefers FAST; Tier-0 only runs with `Force`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Tier0Mode {
+    Auto,
+    Off,
+    Force,
+}
+
+/// Parses `MESH_HYBRID_TIER0`: absent/empty/`auto` -> `Auto`,
+/// `off|0|false` -> `Off`, `force|on|1` -> `Force`.
+pub fn tier0_mode_from_env(value: Option<&str>) -> Tier0Mode {
+    let Some(raw) = value else {
+        return Tier0Mode::Auto;
+    };
+    let t = raw.trim();
+    if t.is_empty() || t.eq_ignore_ascii_case("auto") {
+        Tier0Mode::Auto
+    } else if t.eq_ignore_ascii_case("off") || t == "0" || t.eq_ignore_ascii_case("false") {
+        Tier0Mode::Off
+    } else if t.eq_ignore_ascii_case("force") || t.eq_ignore_ascii_case("on") || t == "1" {
+        Tier0Mode::Force
+    } else {
+        Tier0Mode::Auto
+    }
+}
+
+/// Parses `MESH_HYBRID_PACKED_ATTR` (Tier-1 fallback packed-attribute contract).
+/// Absent/empty/`auto`/`on`/`1` -> enabled; `off`/`0`/`false` -> disabled.
+pub fn packed_attr_enabled_from_env(value: Option<&str>) -> bool {
+    match value {
+        None => true,
+        Some(raw) => {
+            let t = raw.trim();
+            if t.is_empty() {
+                true
+            } else {
+                !(t.eq_ignore_ascii_case("off")
+                    || t == "0"
+                    || t.eq_ignore_ascii_case("false"))
+            }
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn check_fast_layout(
     fast_max_verts: u32,
@@ -425,6 +470,9 @@ pub fn validate_fast_variant(i: &FastCheckInput) -> FastReject {
     }
     if (i.fast_nan_free_fast || (i.fast_flags & VARIANT_FLAG_NAN_FREE_FAST) != 0) && !i.trust_asset_finite {
         return FastReject::NanFreeFastNotTrusted;
+    }
+    if (i.fast_flags & VARIANT_FLAG_PACKED_ATTR) != 0 {
+        return FastReject::FlagsFallbackRequired;
     }
     if i.stream_has_as || i.entry_as_hash != 0 || i.computed_as_hash != 0 {
         return FastReject::AsPresent;
@@ -594,7 +642,9 @@ pub fn validate_auto_fast_variant(i: &FastCheckInput) -> FastReject {
         return FastReject::NanFreeFastNotTrusted;
     }
     if (i.fast_flags & !KNOWN_VARIANT_FLAGS_MASK) != 0
-        || (i.fast_flags & (VARIANT_FLAG_REJECTED | VARIANT_FLAG_AMPLIFICATION)) != 0
+        || (i.fast_flags
+            & (VARIANT_FLAG_REJECTED | VARIANT_FLAG_AMPLIFICATION | VARIANT_FLAG_PACKED_ATTR))
+            != 0
     {
         return FastReject::FlagsFallbackRequired;
     }
@@ -777,7 +827,7 @@ pub fn validate_fallback_variant(i: &FallbackCheckInput) -> FastReject {
     if !i.fallback_available {
         return FastReject::FastNotAvailable;
     }
-    if (i.fallback_flags & 0x5) != 0x5 || (i.fallback_flags & !0x1D) != 0 {
+    if (i.fallback_flags & 0x5) != 0x5 || (i.fallback_flags & !0x21D) != 0 {
         return FastReject::FallbackFlagsInvalid;
     }
     if i.actual_cs_size == 0
@@ -1768,6 +1818,134 @@ mod tests {
         assert_eq!(grouped, vec![0, 2, 1, 4, 3]);
         let strict = plan_cs_emission_order(&keys, true);
         assert_eq!(strict, vec![0, 1, 2, 3, 4]);
+    }
+
+    #[test]
+    fn tier0_mode_env_policy() {
+        assert_eq!(tier0_mode_from_env(None), Tier0Mode::Auto);
+        assert_eq!(tier0_mode_from_env(Some("")), Tier0Mode::Auto);
+        assert_eq!(tier0_mode_from_env(Some("auto")), Tier0Mode::Auto);
+        assert_eq!(tier0_mode_from_env(Some("  Auto ")), Tier0Mode::Auto);
+        assert_eq!(tier0_mode_from_env(Some("off")), Tier0Mode::Off);
+        assert_eq!(tier0_mode_from_env(Some("0")), Tier0Mode::Off);
+        assert_eq!(tier0_mode_from_env(Some("false")), Tier0Mode::Off);
+        assert_eq!(tier0_mode_from_env(Some("force")), Tier0Mode::Force);
+        assert_eq!(tier0_mode_from_env(Some("on")), Tier0Mode::Force);
+        assert_eq!(tier0_mode_from_env(Some("1")), Tier0Mode::Force);
+    }
+
+    #[test]
+    fn packed_attr_env_and_fallback_flags() {
+        assert!(packed_attr_enabled_from_env(None));
+        assert!(packed_attr_enabled_from_env(Some("")));
+        assert!(packed_attr_enabled_from_env(Some("auto")));
+        assert!(packed_attr_enabled_from_env(Some("on")));
+        assert!(packed_attr_enabled_from_env(Some("1")));
+        assert!(!packed_attr_enabled_from_env(Some("off")));
+        assert!(!packed_attr_enabled_from_env(Some("0")));
+        assert!(!packed_attr_enabled_from_env(Some("false")));
+
+        let mut fb = FallbackCheckInput {
+            convert_ok: true,
+            meta_layout_hash: 0x42,
+            computed_layout_hash: 0x42,
+            fallback_available: true,
+            fallback_max_verts: 64,
+            fallback_max_prims: 64,
+            fallback_vertex_bytes: 32,
+            fallback_max_groups: 16,
+            fallback_idx_region: 16 * 64 * 8,
+            fallback_num_threads_x: 64,
+            fallback_num_threads_y: 1,
+            fallback_num_threads_z: 1,
+            fallback_cs_size: 2048,
+            fallback_vs_size: 1024,
+            actual_cs_size: 2048,
+            actual_vs_size: 1024,
+            meta_parsed: true,
+            parsed_max_verts: 64,
+            parsed_max_prims: 64,
+            parsed_num_threads_x: 64,
+            parsed_num_threads_y: 1,
+            parsed_num_threads_z: 1,
+            parsed_output_topology: 2,
+            fallback_flags: VARIANT_FLAG_AVAILABLE
+                | VARIANT_FLAG_NAN_SANITIZED
+                | VARIANT_FLAG_PACKED_ATTR,
+            ..Default::default()
+        };
+        assert_eq!(validate_fallback_variant(&fb), FastReject::None);
+        fb.fallback_flags |= 1 << 12;
+        assert_eq!(
+            validate_fallback_variant(&fb),
+            FastReject::FallbackFlagsInvalid
+        );
+    }
+
+    #[test]
+    fn dynamic_small_fallback_stride_packs_32_disjoint_slots() {
+        // Realistic FALLBACK meta: idx_region is huge (~128 MiB for ms_game),
+        // while a 9x9 chunk only uses ~96 KiB of vertices and ~48 KiB of
+        // indices. The dynamic stride is ~96 KiB, so 32 slots stay compact and
+        // disjoint (idx ranges span ~3 MiB < 128 MiB vertex offset).
+        let stride = 96u64 << 10;
+        let legacy_stride = 2u64 << 20;
+        let layout_total = 0x1051_0100u64 + (16u64 << 20);
+        let total = layout_total + 31 * legacy_stride;
+        let idx_region = 128u64 << 20;
+        let used_idx_bytes = 48u64 << 10;
+        let used_vtx_bytes = 96u64 << 10;
+        let mut allocs = Vec::new();
+        for i in 0..32u32 {
+            let a = try_alloc_scratch_slot(
+                &allocs,
+                32,
+                stride,
+                total,
+                layout_total,
+                used_idx_bytes,
+                idx_region,
+                used_vtx_bytes,
+                false,
+            )
+            .expect("fallback slot should fit");
+            assert_eq!(a.slot, i);
+            assert_eq!(a.base_offset, u64::from(i) * stride);
+            assert_eq!(a.idx_lo, a.base_offset);
+            assert_eq!(a.idx_hi, a.base_offset + used_idx_bytes);
+            assert_eq!(a.vtx_lo, a.base_offset + idx_region);
+            assert_eq!(a.vtx_hi, a.base_offset + idx_region + used_vtx_bytes);
+            allocs.push(a);
+        }
+        for (i, a) in allocs.iter().enumerate() {
+            assert!(a.idx_hi < a.vtx_lo);
+            for b in allocs.iter().skip(i + 1) {
+                assert!(
+                    !ranges_overlap(a.idx_lo, a.idx_hi, b.idx_lo, b.idx_hi)
+                        && !ranges_overlap(a.idx_lo, a.idx_hi, b.vtx_lo, b.vtx_hi)
+                        && !ranges_overlap(a.vtx_lo, a.vtx_hi, b.idx_lo, b.idx_hi)
+                        && !ranges_overlap(a.vtx_lo, a.vtx_hi, b.vtx_lo, b.vtx_hi),
+                    "dynamic fallback slots overlap: {a:?} vs {b:?}"
+                );
+            }
+        }
+        let span = allocs.last().unwrap().base_offset + stride;
+        assert_eq!(span, 32 * stride);
+        assert!(span < idx_region);
+        assert!(span * 16 <= 32 * legacy_stride);
+        // 33rd exceeds max_slots -> flush required.
+        assert!(try_alloc_scratch_slot(
+            &allocs,
+            32,
+            stride,
+            total,
+            layout_total,
+            used_idx_bytes,
+            idx_region,
+            used_vtx_bytes,
+            false,
+        )
+        .is_none());
     }
 }
 

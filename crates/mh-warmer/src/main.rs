@@ -9,7 +9,7 @@ use mh_abi::pipeline_lib::default_pipeline_lib_path;
 use mh_abi::pso_cache::default_pso_cache_path;
 use mh_abi::registry::{MregFlags, RegistryTable, CONVERT_ABI_CURRENT};
 use mh_abi::sha256_u64;
-use mh_dxil::meta::VARIANT_FLAG_AVAILABLE;
+use mh_dxil::meta::{tier0_vs_meta, VARIANT_FLAG_AVAILABLE};
 use mh_warmer::bundle::{load_bundle, read_meta_raw, LoadedBundle};
 use mh_warmer::d3d12::{emit_sample_root_signatures, run_d3d12_warm};
 use mh_warmer::logic::{
@@ -135,7 +135,7 @@ fn base_flags_for_job(table: &RegistryTable, job: &mh_warmer::logic::PlannedJob,
         }
     }
     match job.stage {
-        JobStage::CsFast | JobStage::VsFast => a.meta.fast.flags,
+        JobStage::CsFast | JobStage::VsFast | JobStage::VsTier0 => a.meta.fast.flags,
         _ => a.meta.fallback.flags,
     }
 }
@@ -513,6 +513,7 @@ fn run_warm(raw_args: &[String], opts: &WarmerOptions) -> i32 {
                 s.fallback_cs_size = m.fallback.cs_size;
                 s.fallback_vs_size = m.fallback.vs_size;
                 s.as_cs_size = bundle.as_cs.len() as u32;
+                s.tier0_vs_size = tier0_vs_meta(m).map(|(sz, _)| sz).unwrap_or(0);
                 (s, bundle)
             }
             Err(_) => {
@@ -714,6 +715,7 @@ fn run_warm(raw_args: &[String], opts: &WarmerOptions) -> i32 {
                 JobStage::VsFast => &a.fast_vs,
                 JobStage::VsFallback => &a.fallback_vs,
                 JobStage::AsCs => &a.as_cs,
+                JobStage::VsTier0 => &a.tier0_vs,
             };
             write_failure_record(
                 &failed_dir,
