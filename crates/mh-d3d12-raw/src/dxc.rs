@@ -15,6 +15,7 @@ use windows_sys::Win32::System::LibraryLoader::{
     LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR,
 };
 
+use crate::com::{ComInterface, ComPtr};
 use crate::guids::{
     CLSID_DXC_ASSEMBLER, CLSID_DXC_COMPILER, CLSID_DXC_LIBRARY, CLSID_DXC_VALIDATOR,
     IID_IDXC_ASSEMBLER, IID_IDXC_COMPILER3, IID_IDXC_LIBRARY, IID_IDXC_RESULT, IID_IDXC_VALIDATOR,
@@ -45,6 +46,8 @@ struct IDxcBlobVtbl {
 struct IDxcBlob {
     vtbl: *const IDxcBlobVtbl,
 }
+// SAFETY: `IDxcBlob` is `#[repr(C)]` with leading vtable starting with `IUnknown` slots.
+unsafe impl ComInterface for IDxcBlob {}
 
 #[repr(C)]
 struct IDxcLibraryVtbl {
@@ -67,6 +70,8 @@ struct IDxcLibraryVtbl {
 struct IDxcLibrary {
     vtbl: *const IDxcLibraryVtbl,
 }
+// SAFETY: `IDxcLibrary` is `#[repr(C)]` with leading vtable starting with `IUnknown` slots.
+unsafe impl ComInterface for IDxcLibrary {}
 
 #[repr(C)]
 struct IDxcOperationResultVtbl {
@@ -83,6 +88,8 @@ struct IDxcOperationResultVtbl {
 struct IDxcOperationResult {
     vtbl: *const IDxcOperationResultVtbl,
 }
+// SAFETY: `IDxcOperationResult` is `#[repr(C)]` with leading vtable starting with `IUnknown` slots.
+unsafe impl ComInterface for IDxcOperationResult {}
 
 #[repr(C)]
 struct IDxcCompiler3Vtbl {
@@ -111,6 +118,8 @@ struct IDxcCompiler3Vtbl {
 struct IDxcCompiler3 {
     vtbl: *const IDxcCompiler3Vtbl,
 }
+// SAFETY: `IDxcCompiler3` is `#[repr(C)]` with leading vtable starting with `IUnknown` slots.
+unsafe impl ComInterface for IDxcCompiler3 {}
 
 #[repr(C)]
 struct IDxcAssemblerVtbl {
@@ -129,6 +138,8 @@ struct IDxcAssemblerVtbl {
 struct IDxcAssembler {
     vtbl: *const IDxcAssemblerVtbl,
 }
+// SAFETY: `IDxcAssembler` is `#[repr(C)]` with leading vtable starting with `IUnknown` slots.
+unsafe impl ComInterface for IDxcAssembler {}
 
 #[repr(C)]
 struct IDxcValidatorVtbl {
@@ -148,31 +159,8 @@ struct IDxcValidatorVtbl {
 struct IDxcValidator {
     vtbl: *const IDxcValidatorVtbl,
 }
-
-/// Minimal RAII wrapper around a COM interface pointer whose first 3 vtable slots are `IUnknown`.
-struct ComPtr<T>(*mut T);
-
-impl<T> ComPtr<T> {
-    fn as_ptr(&self) -> *mut T {
-        self.0
-    }
-    fn is_null(&self) -> bool {
-        self.0.is_null()
-    }
-}
-
-impl<T> Drop for ComPtr<T> {
-    fn drop(&mut self) {
-        if !self.0.is_null() {
-            // SAFETY: Every interface wrapped in `ComPtr` inherits `IUnknown`, so slot 2 is `Release`.
-            unsafe {
-                let vtbl = *(self.0 as *const *const IDxcBlobVtbl);
-                ((*vtbl).release)(self.0 as *mut c_void);
-            }
-            self.0 = ptr::null_mut();
-        }
-    }
-}
+// SAFETY: `IDxcValidator` is `#[repr(C)]` with leading vtable starting with `IUnknown` slots.
+unsafe impl ComInterface for IDxcValidator {}
 
 fn wide_nul(path: &Path) -> Vec<u16> {
     use std::os::windows::ffi::OsStrExt;
@@ -242,7 +230,8 @@ fn check_op_status(op: *mut IDxcOperationResult, what: &str) -> Result<(), Strin
     let mut err_blob: *mut IDxcBlob = ptr::null_mut();
     // SAFETY: `op` is valid and `err_blob` is an out-pointer.
     let ehr = unsafe { ((*(*op).vtbl).get_error_buffer)(op as *mut c_void, &mut err_blob) };
-    let _guard = ComPtr(err_blob);
+    // SAFETY: `err_blob` is an owning pointer returned by `GetErrorBuffer` (or null).
+    let _guard = unsafe { ComPtr::from_raw(err_blob) };
     let msg = if ehr >= 0 && !err_blob.is_null() {
         blob_text(err_blob)
     } else {
@@ -263,7 +252,9 @@ fn get_op_result_blob(op: *mut IDxcOperationResult, what: &str) -> Result<ComPtr
     if hr < 0 || out.is_null() {
         return Err(format!("{what}: GetResult failed (0x{:08x})", hr as u32));
     }
-    Ok(ComPtr(out))
+    // SAFETY: `out` is non-null owning `IDxcBlob` returned by `GetResult`.
+    unsafe { ComPtr::from_raw(out) }
+        .ok_or_else(|| format!("{what}: GetResult returned null"))
 }
 
 /// Dynamically loaded DXC compiler/assembler/validator session.
@@ -346,7 +337,7 @@ impl DxcSession {
         Err(last_err)
     }
 
-    fn create_instance<T>(
+    fn create_instance<T: ComInterface>(
         &self,
         factory: PfnDxcCreateInstance,
         clsid: &GUID,
@@ -356,13 +347,15 @@ impl DxcSession {
         let mut p: *mut c_void = ptr::null_mut();
         // SAFETY: `factory` is a resolved `DxcCreateInstance`; `clsid`/`iid` are valid GUIDs.
         let hr = unsafe { factory(clsid, iid, &mut p) };
-        if hr < 0 || p.is_null() {
+        if hr < 0 {
             return Err(format!(
                 "DxcCreateInstance({what}) failed: 0x{:08x}",
                 hr as u32
             ));
         }
-        Ok(ComPtr(p as *mut T))
+        // SAFETY: `factory` succeeded with `iid` matching `T` and returned an owning COM pointer.
+        unsafe { ComPtr::from_raw(p as *mut T) }
+            .ok_or_else(|| format!("DxcCreateInstance({what}) returned null"))
     }
 
     /// Disassembles a DXIL container to LLVM 3.7 IR text.
@@ -388,10 +381,12 @@ impl DxcSession {
                 &mut res_raw,
             )
         };
-        let res = ComPtr(res_raw as *mut IDxcOperationResult);
-        if hr < 0 || res.is_null() {
-            return Err(format!("Disassemble failed: 0x{:08x}", hr as u32));
-        }
+        // SAFETY: `res_raw` is an owning pointer returned by `Disassemble` (or null).
+        let res = unsafe { ComPtr::from_raw(res_raw as *mut IDxcOperationResult) };
+        let res = match res {
+            Some(r) if hr >= 0 => r,
+            _ => return Err(format!("Disassemble failed: 0x{:08x}", hr as u32)),
+        };
         let blob = get_op_result_blob(res.as_ptr(), "disassemble")?;
         Ok(blob_text(blob.as_ptr()))
     }
@@ -428,10 +423,17 @@ impl DxcSession {
                 &mut src_raw,
             )
         };
-        let src = ComPtr(src_raw as *mut IDxcBlob);
-        if hr < 0 || src.is_null() {
-            return Err(format!("CreateBlobWithEncodingFromPinned failed: 0x{:08x}", hr as u32));
-        }
+        // SAFETY: `src_raw` is an owning pointer returned by `CreateBlobWithEncodingFromPinned`.
+        let src = unsafe { ComPtr::from_raw(src_raw as *mut IDxcBlob) };
+        let src = match src {
+            Some(s) if hr >= 0 => s,
+            _ => {
+                return Err(format!(
+                    "CreateBlobWithEncodingFromPinned failed: 0x{:08x}",
+                    hr as u32
+                ));
+            }
+        };
 
         let mut asm_op_raw: *mut IDxcOperationResult = ptr::null_mut();
         // SAFETY: `assembler` and `src` are valid live COM objects.
@@ -442,11 +444,16 @@ impl DxcSession {
                 &mut asm_op_raw,
             )
         };
-        let asm_op = ComPtr(asm_op_raw);
-        if ah < 0 {
-            let _ = check_op_status(asm_op.as_ptr(), "assembly");
-            return Err(format!("AssembleToContainer failed: 0x{:08x}", ah as u32));
-        }
+        // SAFETY: `asm_op_raw` is an owning pointer returned by `AssembleToContainer` (or null).
+        let asm_op = unsafe { ComPtr::from_raw(asm_op_raw) };
+        let asm_op = match asm_op {
+            Some(op) if ah >= 0 => op,
+            Some(op) => {
+                let _ = check_op_status(op.as_ptr(), "assembly");
+                return Err(format!("AssembleToContainer failed: 0x{:08x}", ah as u32));
+            }
+            None => return Err(format!("AssembleToContainer failed: 0x{:08x}", ah as u32)),
+        };
         let container = get_op_result_blob(asm_op.as_ptr(), "assembly")?;
 
         let mut val_op_raw: *mut IDxcOperationResult = ptr::null_mut();
@@ -459,11 +466,16 @@ impl DxcSession {
                 &mut val_op_raw,
             )
         };
-        let val_op = ComPtr(val_op_raw);
-        if vh < 0 {
-            let _ = check_op_status(val_op.as_ptr(), "validation");
-            return Err(format!("Validate failed: 0x{:08x}", vh as u32));
-        }
+        // SAFETY: `val_op_raw` is an owning pointer returned by `Validate` (or null).
+        let val_op = unsafe { ComPtr::from_raw(val_op_raw) };
+        let val_op = match val_op {
+            Some(op) if vh >= 0 => op,
+            Some(op) => {
+                let _ = check_op_status(op.as_ptr(), "validation");
+                return Err(format!("Validate failed: 0x{:08x}", vh as u32));
+            }
+            None => return Err(format!("Validate failed: 0x{:08x}", vh as u32)),
+        };
         check_op_status(val_op.as_ptr(), "validation")?;
         Ok(blob_bytes(container.as_ptr()))
     }
@@ -493,10 +505,12 @@ impl DxcSession {
                 &mut src_raw,
             )
         };
-        let src = ComPtr(src_raw as *mut IDxcBlob);
-        if hr < 0 || src.is_null() {
-            return Err(format!("CreateBlob failed: 0x{:08x}", hr as u32));
-        }
+        // SAFETY: `src_raw` is an owning pointer returned by `CreateBlobWithEncodingOnHeapCopy`.
+        let src = unsafe { ComPtr::from_raw(src_raw as *mut IDxcBlob) };
+        let src = match src {
+            Some(s) if hr >= 0 => s,
+            _ => return Err(format!("CreateBlob failed: 0x{:08x}", hr as u32)),
+        };
         let mut val_op_raw: *mut IDxcOperationResult = ptr::null_mut();
         // SAFETY: `validator` and `src` are valid live COM objects.
         let vh = unsafe {
@@ -507,11 +521,16 @@ impl DxcSession {
                 &mut val_op_raw,
             )
         };
-        let val_op = ComPtr(val_op_raw);
-        if vh < 0 {
-            let _ = check_op_status(val_op.as_ptr(), "validation");
-            return Err(format!("Validate failed: 0x{:08x}", vh as u32));
-        }
+        // SAFETY: `val_op_raw` is an owning pointer returned by `Validate` (or null).
+        let val_op = unsafe { ComPtr::from_raw(val_op_raw) };
+        let val_op = match val_op {
+            Some(op) if vh >= 0 => op,
+            Some(op) => {
+                let _ = check_op_status(op.as_ptr(), "validation");
+                return Err(format!("Validate failed: 0x{:08x}", vh as u32));
+            }
+            None => return Err(format!("Validate failed: 0x{:08x}", vh as u32)),
+        };
         check_op_status(val_op.as_ptr(), "validation")?;
         Ok(blob_bytes(src.as_ptr()))
     }
@@ -554,10 +573,12 @@ impl DxcSession {
                 &mut res_raw,
             )
         };
-        let res = ComPtr(res_raw as *mut IDxcOperationResult);
-        if hr < 0 || res.is_null() {
-            return Err(format!("Compile failed: 0x{:08x}", hr as u32));
-        }
+        // SAFETY: `res_raw` is an owning pointer returned by `Compile` (or null).
+        let res = unsafe { ComPtr::from_raw(res_raw as *mut IDxcOperationResult) };
+        let res = match res {
+            Some(r) if hr >= 0 => r,
+            _ => return Err(format!("Compile failed: 0x{:08x}", hr as u32)),
+        };
         let blob = get_op_result_blob(res.as_ptr(), "compile")?;
         Ok(blob_bytes(blob.as_ptr()))
     }

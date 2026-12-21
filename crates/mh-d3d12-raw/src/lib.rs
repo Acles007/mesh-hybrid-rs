@@ -6,12 +6,14 @@
 //! D3D12/DXC entrypoints are resolved at runtime via `LoadLibraryExW` and
 //! `GetProcAddress`.
 
+pub mod com;
 pub mod dxc;
 pub mod guids;
 pub mod loader;
 pub mod types;
 pub mod vtables;
 
+pub use com::{ComInterface, ComPtr};
 pub use dxc::DxcSession;
-pub use loader::{DxcLoader, RealD3D12};
+pub use loader::{DxcLoader, RealD3D12, RealDxgi};
 pub use windows_sys::core::{GUID, HRESULT};

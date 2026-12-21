@@ -5,10 +5,17 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[lib]
+name = "mh_warmer"
+path = "src/lib.rs"
+
 [[bin]]
 name = "mesh_warmer"
 path = "src/main.rs"
 
 [dependencies]
 mh-abi.workspace = true
+mh-dxil.workspace = true
 mh-d3d12-raw.workspace = true
+rayon.workspace = true
+windows-sys.workspace = true

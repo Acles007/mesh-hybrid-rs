@@ -61,6 +61,15 @@ pub type PfnDxcCreateInstance = unsafe extern "system" fn(
     ppv: *mut *mut c_void,
 ) -> HRESULT;
 
+pub type PfnCreateDXGIFactory1 =
+    unsafe extern "system" fn(riid: *const GUID, pp_factory: *mut *mut c_void) -> HRESULT;
+
+pub type PfnCreateDXGIFactory2 = unsafe extern "system" fn(
+    flags: u32,
+    riid: *const GUID,
+    pp_factory: *mut *mut c_void,
+) -> HRESULT;
+
 /// Checks via `VirtualQuery` whether `ptr` points to committed executable memory.
 ///
 /// Used to guard against data-only exports such as `D3D12DeviceRemovedExtendedData`
@@ -87,8 +96,8 @@ pub fn is_executable_address(ptr: *const c_void) -> bool {
         || prot == PAGE_EXECUTE_WRITECOPY
 }
 
-/// Builds the UTF-16 NUL-terminated path `<System32>\d3d12.dll`.
-fn system32_d3d12_path() -> Option<Vec<u16>> {
+/// Builds the UTF-16 NUL-terminated path `<System32>\<dll_name>`.
+fn system32_dll_path(dll_name: &str) -> Option<Vec<u16>> {
     let mut buf = vec![0u16; MAX_PATH as usize];
     // SAFETY: `buf` has capacity `MAX_PATH` UTF-16 code units.
     let n = unsafe { GetSystemDirectoryW(buf.as_mut_ptr(), MAX_PATH) } as usize;
@@ -99,7 +108,7 @@ fn system32_d3d12_path() -> Option<Vec<u16>> {
     if !buf.ends_with(&[b'\\' as u16]) {
         buf.push(b'\\' as u16);
     }
-    for ch in "d3d12.dll".encode_utf16() {
+    for ch in dll_name.encode_utf16() {
         buf.push(ch);
     }
     buf.push(0);
@@ -126,7 +135,7 @@ impl RealD3D12 {
     /// fallback to `LoadLibraryW`). If `self_module` is non-null, guards against
     /// recursive self-loading when running as a proxy `d3d12.dll`.
     pub fn load(self_module: HMODULE) -> Result<Self, &'static str> {
-        let path = system32_d3d12_path().ok_or("GetSystemDirectoryW failed")?;
+        let path = system32_dll_path("d3d12.dll").ok_or("GetSystemDirectoryW failed")?;
         // SAFETY: `path` is NUL-terminated UTF-16 and points to System32\d3d12.dll.
         let mut h = unsafe {
             LoadLibraryExW(path.as_ptr(), ptr::null_mut(), LOAD_LIBRARY_SEARCH_SYSTEM32)
@@ -206,6 +215,52 @@ impl RealD3D12 {
     }
 }
 
+/// Dynamically loaded handle to the real `System32\dxgi.dll`.
+pub struct RealDxgi {
+    module: HMODULE,
+    pub create_factory1: Option<PfnCreateDXGIFactory1>,
+    pub create_factory2: Option<PfnCreateDXGIFactory2>,
+}
+
+// SAFETY: Module handle and resolved immutable function pointers are safe to share across threads.
+unsafe impl Send for RealDxgi {}
+// SAFETY: Module handle and resolved immutable function pointers are safe to share across threads.
+unsafe impl Sync for RealDxgi {}
+
+impl RealDxgi {
+    /// Loads `System32\dxgi.dll` using `LOAD_LIBRARY_SEARCH_SYSTEM32` (with fallback).
+    pub fn load() -> Result<Self, &'static str> {
+        let path = system32_dll_path("dxgi.dll").ok_or("GetSystemDirectoryW failed")?;
+        // SAFETY: `path` is NUL-terminated UTF-16 and points to System32\dxgi.dll.
+        let mut h = unsafe {
+            LoadLibraryExW(path.as_ptr(), ptr::null_mut(), LOAD_LIBRARY_SEARCH_SYSTEM32)
+        };
+        if h.is_null() {
+            // SAFETY: fallback load with the same NUL-terminated UTF-16 System32 path.
+            h = unsafe { LoadLibraryW(path.as_ptr()) };
+        }
+        if h.is_null() {
+            return Err("LoadLibraryExW(System32\\dxgi.dll) failed");
+        }
+        // SAFETY: `h` is a valid loaded module handle; symbol names are static NUL-terminated C strings.
+        let create_factory1 =
+            unsafe { resolve_fn::<PfnCreateDXGIFactory1>(h, c"CreateDXGIFactory1") };
+        // SAFETY: same valid module handle and static NUL-terminated C string.
+        let create_factory2 =
+            unsafe { resolve_fn::<PfnCreateDXGIFactory2>(h, c"CreateDXGIFactory2") };
+        Ok(Self {
+            module: h,
+            create_factory1,
+            create_factory2,
+        })
+    }
+
+    #[inline]
+    pub fn module(&self) -> HMODULE {
+        self.module
+    }
+}
+
 /// Dynamically loaded handle to `dxcompiler.dll`.
 pub struct DxcLoader {
     module: HMODULE,
@@ -280,5 +335,15 @@ mod tests {
             .get_proc_address(c"D3D12CreateDevice")
             .expect("get_proc_address must find D3D12CreateDevice");
         assert_eq!(by_name, create_dev as *const c_void);
+    }
+
+    #[test]
+    fn loads_real_system32_dxgi_dynamically() {
+        let dxgi = RealDxgi::load().expect("System32\\dxgi.dll should load");
+        assert!(!dxgi.module().is_null());
+        let f1 = dxgi
+            .create_factory1
+            .expect("CreateDXGIFactory1 export must exist");
+        assert!(is_executable_address(f1 as *const c_void));
     }
 }

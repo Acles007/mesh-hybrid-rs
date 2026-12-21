@@ -8,10 +8,10 @@ Port idiomático en Rust de `mesh-hybrid` C++ v0.8.0 (referencia de solo lectura
 |---|---|---|---|---|
 | `crates/mh-abi` | `lib` | `#![forbid(unsafe_code)]` | `mesh_registry.bin` v1 (ABI 11), `pso_cache.bin` v2, `pipeline_lib.bin` MHPL v1, CRC-32 IEEE, SHA-256, SplitMix64, FNV-1a, `layout_hash` | **Hito 0 (100 %)** |
 | `crates/mh-dxil` | `lib` | `#![forbid(unsafe_code)]` | Parser/rewriter DXIL bitcode LLVM 3.7 (`AS -> CS`, `MS -> CS`, `FAST_R16_DIRECT`, `line` & `triangle`) | Hito 1 |
-| `crates/mh-d3d12-raw` | `lib` | Restringido (`// SAFETY:`) | Mapa GUIDs/CLSIDs SDK 10.0.26100.0, tipos `#[repr(C)]`, vtables COM exactas con tests `offset_of!`, cargador dinámico `System32\d3d12.dll` y `dxcompiler.dll` | **Hito 0 (base)** |
+| `crates/mh-d3d12-raw` | `lib` | Restringido (`// SAFETY:`) | Mapa GUIDs/CLSIDs SDK 10.0.26100.0, `ComPtr<T>`, tipos `#[repr(C)]`, vtables COM exactas con tests `offset_of!` (D3D12 + DXGI), cargador dinámico `System32\d3d12.dll`, `System32\dxgi.dll` y `dxcompiler.dll` | **Hito 2 (ampliado)** |
 | `crates/mh-emu` | `lib` | Restringido (`// SAFETY:`) | Motor de emulación (`ClState`, `FlushEmuStateIfActive`, `AS+MS` scratch `space 999`, `ExecuteIndirect` 64 args, `ID3D12PipelineLibrary1`) | Hito 3 |
 | `crates/mh-proxy` | `cdylib` (`d3d12.dll`) | Restringido (`// SAFETY:`) | Exports `.def` vía `build.rs`, thunks `core::arch::global_asm!`, hooks de vtable COM (`SlotTab`), logger asíncrono, crash handler | Hito 3 |
-| `crates/mh-warmer` | `bin` (`mesh_warmer.exe`) | Mínimo | Precompilación paralela (`rayon`), `--pipeline-lib`, `--target-exe`, identidad `D3D12Core.dll` | Hito 2 |
+| `crates/mh-warmer` | `bin` (`mesh_warmer.exe`) | Mínimo | Precompilación paralela (`rayon`), `--pipeline-lib`, `--target-exe`, identidad `D3D12Core.dll` | **Hito 2 (100 %)** |
 
 > **Regla de cero imports prohibidos:** `mh-d3d12-raw`, `mh-emu` y `mh-proxy` no enlazan estáticamente `d3d12.lib` ni `dxcompiler.lib`. Toda resolución de entrypoints ocurre en tiempo de ejecución vía `LoadLibraryExW` + `GetProcAddress` (`Win32_System_LibraryLoader`), verificable con `dumpbin /imports`.
 
@@ -35,12 +35,13 @@ Port idiomático en Rust de `mesh-hybrid` C++ v0.8.0 (referencia de solo lectura
 - Integración de `MetaFile` (208 B, `reserved[0..2]` = `(as_cs_size, as_cs_crc32, as_payload_bytes)`).
 - Verificación contra los `.cso` de `MeshletRender`, `MeshletInstancing`, `MeshletCull` y `DynamicLOD` (sin modificar `refs/`).
 
-### Hito 2 — `crates/mh-warmer` (`mesh_warmer.exe`)
-- Identidad runtime compatible con `pso_cache_identity.h` (`adapter_luid` + `MixIdentityWithCore(umd_version, fnv1a64_le16(size, mtime))`).
-- CLI compatible (`--registry`, `--cache-root`, `--pso-cache`, `--pipeline-lib`, `--target-exe` / `--exe-name`, `--threads`, `--priority`, `--dry-run`, `--report`, etc.).
-- Descubrimiento determinista de bundles y planificación de stages (`CsFast`, `CsFallback`, `VsFast`, `VsFallback`, `AsCs = 4`).
-- Scheduler paralelo con `rayon` (orden determinista de salida y manejo fail-safe por job).
-- Serialización atómica de `pso_cache.bin` v2 y `pipeline_lib.bin` MHPL v1 (`ID3D12PipelineLibrary1`).
+### Hito 2 — `crates/mh-warmer` (`mesh_warmer.exe`) ✅
+- `mh-d3d12-raw` ampliado con `ComPtr<T>` genérico, loader dinámico de `System32\dxgi.dll`, GUIDs/structs/vtables COM D3D12 (`RootSignature`, `PipelineState::GetCachedBlob`, `Device3..6`, `SDKConfiguration`) y DXGI (`IDXGIAdapter/1`, `IDXGIFactory/1..4`) con tests `offset_of!` y test real en GPU (`GetAdapterLuid` out-pointer MSVC x64, `EnumAdapterByLuid`, `CheckInterfaceSupport`, `CreatePipelineLibrary`, `SetBackgroundProcessingMode` slot 65).
+- Identidad runtime compatible con `pso_cache_identity.h` (`adapter_luid` + `mix_identity_with_core(umd_version, fnv1a64_le16(size, mtime))`).
+- CLI compatible con C++ v0.8.0 (incluyendo alias `--cache`, `--jobs`/`-j`, `--target-exe`; `--prepare` devuelve error claro porque depende de `capture.jsonl` del proxy de Hito 3).
+- Descubrimiento determinista de bundles (`LoadBundle` en `crates/mh-warmer/src/bundle.rs`) y planificación de 5 stages (`CsFast`, `CsFallback`, `VsFast`, `VsFallback`, `AsCs = 4`) + `NullVs`.
+- Scheduler paralelo con `rayon` (`ThreadPoolBuilder`, orden determinista y `catch_unwind`), staging seguro estilo SCSKiller (`--target-exe`/`--exe-name` con guarda `--staged` y limpieza).
+- Serialización atómica de `pso_cache.bin` v2 y `pipeline_lib.bin` MHPL v1 (`ID3D12PipelineLibrary1`), verificada en GPU real con **7/7 blobs recargados y 0 rechazados**.
 - Reporte JSON determinista compatible con `test_warmer_logic.cpp`.
 
 ### Hito 3 — `crates/mh-emu` + `crates/mh-proxy` (`d3d12.dll`)
