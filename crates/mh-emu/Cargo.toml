@@ -8,3 +8,5 @@ license.workspace = true
 [dependencies]
 mh-abi.workspace = true
 mh-d3d12-raw.workspace = true
+mh-dxil.workspace = true
+windows-sys.workspace = true

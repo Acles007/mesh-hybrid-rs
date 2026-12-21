@@ -95,6 +95,24 @@ pub const IID_ID3D12_PIPELINE_LIBRARY1: GUID =
 /// `{696442be-a72e-4059-bc79-5b5c98040fad}`
 pub const IID_ID3D12_RESOURCE: GUID = GUID::from_u128(0x696442be_a72e_4059_bc79_5b5c98040fad);
 
+/// `{6b3b2502-6e51-45b3-90ee-9884265e8df3}`
+pub const IID_ID3D12_HEAP: GUID = GUID::from_u128(0x6b3b2502_6e51_45b3_90ee_9884265e8df3);
+
+/// `{8efb471d-616c-4f49-90f7-127bb763fa51}`
+pub const IID_ID3D12_DESCRIPTOR_HEAP: GUID =
+    GUID::from_u128(0x8efb471d_616c_4f49_90f7_127bb763fa51);
+
+/// `{c36a797c-ec80-4f0a-8985-a7b2475082d1}`
+pub const IID_ID3D12_COMMAND_SIGNATURE: GUID =
+    GUID::from_u128(0xc36a797c_ec80_4f0a_8985_a7b2475082d1);
+
+/// `{5c014b53-68a1-4b9b-8bd1-dd6046b9358b}`
+pub const IID_ID3D12_DEVICE7: GUID = GUID::from_u128(0x5c014b53_68a1_4b9b_8bd1_dd6046b9358b);
+
+/// `{7f91ce67-090c-4bb7-b78e-ed8ff2e31da0}`
+pub const IID_ID3D12_VERSIONED_ROOT_SIGNATURE_DESERIALIZER: GUID =
+    GUID::from_u128(0x7f91ce67_090c_4bb7_b78e_ed8ff2e31da0);
+
 /// `{0a753dcf-c4d8-4b91-adf6-be5a60d95a76}`
 pub const IID_ID3D12_FENCE: GUID = GUID::from_u128(0x0a753dcf_c4d8_4b91_adf6_be5a60d95a76);
 
@@ -224,6 +242,16 @@ mod tests {
         assert_eq!(IID_ID3D12_DEVICE3.data1, 0x81da_dc15);
         assert_eq!(IID_ID3D12_DEVICE5.data1, 0x8b4f_173b);
         assert_eq!(IID_ID3D12_DEVICE6.data1, 0xc70b_221b);
+        assert_eq!(IID_ID3D12_DEVICE7.data1, 0x5c01_4b53);
+        assert_eq!(IID_ID3D12_DEVICE8.data1, 0x9218_e6bb);
+        assert_eq!(IID_ID3D12_DEVICE9.data1, 0x4c80_e962);
+        assert_eq!(IID_ID3D12_HEAP.data1, 0x6b3b_2502);
+        assert_eq!(IID_ID3D12_DESCRIPTOR_HEAP.data1, 0x8efb_471d);
+        assert_eq!(IID_ID3D12_COMMAND_SIGNATURE.data1, 0xc36a_797c);
+        assert_eq!(
+            IID_ID3D12_VERSIONED_ROOT_SIGNATURE_DESERIALIZER.data1,
+            0x7f91_ce67
+        );
         assert_eq!(IID_ID3D12_ROOT_SIGNATURE.data1, 0xc54a_6b66);
         assert_eq!(IID_ID3D12_PIPELINE_STATE.data1, 0x765a_30f3);
         assert_eq!(IID_ID3D12_SDK_CONFIGURATION.data1, 0xe9eb_5314);

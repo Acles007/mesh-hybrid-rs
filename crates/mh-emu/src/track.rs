@@ -1,0 +1,419 @@
+//! Per-command-list state tracking with dirty-tracking for lazy restore.
+//!
+//! Mirrors `refs/mesh-hybrid-cpp/src/proxy/track.{h,cpp}`. All maps are
+//! process-lifetime leaked singletons (zero COM `Release()` during process
+//! detach/CRT teardown).
+
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
+
+use mh_d3d12_raw::types::{
+    D3D12IndexBufferView, D3D12PrimitiveTopology, D3D12ResourceStates, D3D12VertexBufferView,
+    D3D12_RESOURCE_STATE_COMMON,
+};
+
+use crate::logic::UploadSlotRef;
+
+pub const MAX_ROOT_PARAMS: usize = 64;
+pub const MAX_CONST_DWORDS: usize = 1024;
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum RootArg {
+    #[default]
+    None,
+    Table(u64),
+    Consts(Vec<u32>),
+    Cbv(u64),
+    Srv(u64),
+    Uav(u64),
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct BindState {
+    pub rs: usize,
+    pub args: Vec<RootArg>,
+}
+
+impl BindState {
+    pub fn reset(&mut self, rs: usize) {
+        self.rs = rs;
+        self.args.clear();
+    }
+
+    pub fn at_mut(&mut self, idx: u32) -> Option<&mut RootArg> {
+        let i = idx as usize;
+        if i >= MAX_ROOT_PARAMS {
+            return None;
+        }
+        if self.args.len() <= i {
+            self.args.resize(i + 1, RootArg::None);
+        }
+        Some(&mut self.args[i])
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct ClState {
+    pub id: u64,
+    pub pso: usize,
+    pub topo: D3D12PrimitiveTopology,
+    pub has_ib: bool,
+    pub ib: D3D12IndexBufferView,
+    pub vbs: Vec<(u32, D3D12VertexBufferView)>,
+    pub gfx: BindState,
+    pub cmp: BindState,
+
+    // Device & upload ring slot reservation state
+    pub emu_device: usize,
+    pub emu_upload_slots: Vec<UploadSlotRef>,
+    pub emu_scratch_state_after: D3D12ResourceStates,
+    pub emu_scratch_recorded: bool,
+    pub emu_norm_state_after: D3D12ResourceStates,
+    pub emu_draw_rec_state_after: D3D12ResourceStates,
+    pub emu_touched_norm: bool,
+    pub emu_touched_draw_rec: bool,
+
+    // Monotonic version bumped on every game state mutation
+    pub state_ver: u64,
+
+    // Dirty-tracking for lazy restore (`flush_emu_state_if_active`)
+    pub emu_active: bool,
+    pub emu_bound_topo_tri: bool,
+    pub emu_bound_off_valid: bool,
+    pub emu_bound_ib_size: u32,
+    pub emu_bound_ib_fmt: u32,
+    pub emu_bound_off: [u32; 3],
+    pub emu_bound_compute_rs: usize,
+    pub emu_bound_gfx_rs: usize,
+    pub emu_bound_args_ver: u64,
+    pub emu_bound_scratch_va: u64,
+}
+
+static NEXT_CL_ID: AtomicU64 = AtomicU64::new(1);
+static ANY_EMU_ACTIVE: AtomicUsize = AtomicUsize::new(0);
+
+impl Default for ClState {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ClState {
+    pub fn new() -> Self {
+        Self {
+            id: NEXT_CL_ID.fetch_add(1, Ordering::Relaxed),
+            pso: 0,
+            topo: 0,
+            has_ib: false,
+            ib: D3D12IndexBufferView::default(),
+            vbs: Vec::new(),
+            gfx: BindState::default(),
+            cmp: BindState::default(),
+            emu_device: 0,
+            emu_upload_slots: Vec::new(),
+            emu_scratch_state_after: D3D12_RESOURCE_STATE_COMMON,
+            emu_scratch_recorded: false,
+            emu_norm_state_after: D3D12_RESOURCE_STATE_COMMON,
+            emu_draw_rec_state_after: D3D12_RESOURCE_STATE_COMMON,
+            emu_touched_norm: false,
+            emu_touched_draw_rec: false,
+            state_ver: 0,
+            emu_active: false,
+            emu_bound_topo_tri: false,
+            emu_bound_off_valid: false,
+            emu_bound_ib_size: 0,
+            emu_bound_ib_fmt: 0,
+            emu_bound_off: [0, 0, 0],
+            emu_bound_compute_rs: 0,
+            emu_bound_gfx_rs: 0,
+            emu_bound_args_ver: 0,
+            emu_bound_scratch_va: 0,
+        }
+    }
+
+    #[inline]
+    pub fn bump(&mut self) {
+        self.state_ver = self.state_ver.wrapping_add(1);
+    }
+
+    pub fn emu_dirty_reset(&mut self) {
+        set_emu_active(self, false);
+        self.emu_bound_topo_tri = false;
+        self.emu_bound_off_valid = false;
+        self.emu_bound_ib_size = 0;
+        self.emu_bound_ib_fmt = 0;
+        self.emu_bound_off = [0, 0, 0];
+        self.emu_bound_compute_rs = 0;
+        self.emu_bound_gfx_rs = 0;
+        self.emu_bound_args_ver = 0;
+        self.emu_bound_scratch_va = 0;
+    }
+
+    pub fn full_reset(&mut self, initial_pso: usize) {
+        self.pso = initial_pso;
+        self.topo = 0;
+        self.has_ib = false;
+        self.ib = D3D12IndexBufferView::default();
+        self.vbs.clear();
+        self.gfx.reset(0);
+        self.cmp.reset(0);
+        self.emu_dirty_reset();
+        self.bump();
+    }
+
+    pub fn emu_upload_reset(&mut self) {
+        self.emu_device = 0;
+        self.emu_upload_slots.clear();
+        self.emu_scratch_recorded = false;
+        self.emu_scratch_state_after = D3D12_RESOURCE_STATE_COMMON;
+        self.emu_norm_state_after = D3D12_RESOURCE_STATE_COMMON;
+        self.emu_draw_rec_state_after = D3D12_RESOURCE_STATE_COMMON;
+        self.emu_touched_norm = false;
+        self.emu_touched_draw_rec = false;
+        self.emu_dirty_reset();
+    }
+}
+
+#[inline]
+pub fn any_emu_active() -> bool {
+    ANY_EMU_ACTIVE.load(Ordering::Acquire) != 0
+}
+
+pub fn set_emu_active(s: &mut ClState, active: bool) {
+    if s.emu_active == active {
+        return;
+    }
+    s.emu_active = active;
+    if active {
+        ANY_EMU_ACTIVE.fetch_add(1, Ordering::Release);
+    } else {
+        let _ = ANY_EMU_ACTIVE.try_update(Ordering::Release, Ordering::Relaxed, |v| {
+            Some(v.saturating_sub(1))
+        });
+    }
+}
+
+type ClMap = RwLock<HashMap<usize, Arc<Mutex<ClState>>>>;
+
+fn cl_map() -> &'static ClMap {
+    static MAP: OnceLock<&'static ClMap> = OnceLock::new();
+    MAP.get_or_init(|| Box::leak(Box::new(RwLock::new(HashMap::new()))))
+}
+
+pub fn get_cl_state(cl: usize) -> Option<Arc<Mutex<ClState>>> {
+    if cl == 0 {
+        return None;
+    }
+    if let Ok(g) = cl_map().read() {
+        if let Some(st) = g.get(&cl) {
+            return Some(Arc::clone(st));
+        }
+    }
+    let mut g = cl_map().write().ok()?;
+    Some(Arc::clone(
+        g.entry(cl)
+            .or_insert_with(|| Arc::new(Mutex::new(ClState::new()))),
+    ))
+}
+
+pub fn find_cl_state(cl: usize) -> Option<Arc<Mutex<ClState>>> {
+    if cl == 0 {
+        return None;
+    }
+    let g = cl_map().read().ok()?;
+    g.get(&cl).cloned()
+}
+
+fn with_cl<F: FnOnce(&mut ClState)>(cl: usize, f: F) {
+    let Some(arc) = get_cl_state(cl) else {
+        return;
+    };
+    let mut guard = match arc.lock() {
+        Ok(g) => g,
+        Err(p) => p.into_inner(),
+    };
+    f(&mut guard);
+}
+
+pub fn on_cmd_reset(cl: usize, pso: usize) {
+    with_cl(cl, |s| s.full_reset(pso));
+}
+
+pub fn on_cmd_clear_state(cl: usize, pso: usize) {
+    with_cl(cl, |s| s.full_reset(pso));
+}
+
+pub fn on_cmd_set_pso(cl: usize, pso: usize) {
+    with_cl(cl, |s| {
+        s.pso = pso;
+        s.bump();
+    });
+}
+
+pub fn on_cmd_set_root_signature(cl: usize, graphics: bool, rs: usize) {
+    with_cl(cl, |s| {
+        if graphics {
+            s.gfx.reset(rs);
+        } else {
+            s.cmp.reset(rs);
+        }
+        s.bump();
+    });
+}
+
+pub fn on_cmd_root_table(cl: usize, graphics: bool, root_param: u32, gpu_handle: u64) {
+    with_cl(cl, |s| {
+        let bs = if graphics { &mut s.gfx } else { &mut s.cmp };
+        if let Some(arg) = bs.at_mut(root_param) {
+            *arg = RootArg::Table(gpu_handle);
+        }
+        s.bump();
+    });
+}
+
+pub fn on_cmd_root_const1(cl: usize, graphics: bool, root_param: u32, value: u32, offset: u32) {
+    let off = offset as usize;
+    if off >= MAX_CONST_DWORDS {
+        return;
+    }
+    with_cl(cl, |s| {
+        let bs = if graphics { &mut s.gfx } else { &mut s.cmp };
+        if let Some(arg) = bs.at_mut(root_param) {
+            let v = match arg {
+                RootArg::Consts(vec) => vec,
+                _ => {
+                    *arg = RootArg::Consts(Vec::new());
+                    match arg {
+                        RootArg::Consts(vec) => vec,
+                        _ => unreachable!(),
+                    }
+                }
+            };
+            if v.len() <= off {
+                v.resize(off + 1, 0);
+            }
+            v[off] = value;
+        }
+        s.bump();
+    });
+}
+
+pub fn on_cmd_root_const_n(
+    cl: usize,
+    graphics: bool,
+    root_param: u32,
+    values: &[u32],
+    offset: u32,
+) {
+    let off = offset as usize;
+    if values.is_empty() || off >= MAX_CONST_DWORDS {
+        return;
+    }
+    let copy_len = values.len().min(MAX_CONST_DWORDS - off);
+    with_cl(cl, |s| {
+        let bs = if graphics { &mut s.gfx } else { &mut s.cmp };
+        if let Some(arg) = bs.at_mut(root_param) {
+            let v = match arg {
+                RootArg::Consts(vec) => vec,
+                _ => {
+                    *arg = RootArg::Consts(Vec::new());
+                    match arg {
+                        RootArg::Consts(vec) => vec,
+                        _ => unreachable!(),
+                    }
+                }
+            };
+            let end = off + copy_len;
+            if v.len() < end {
+                v.resize(end, 0);
+            }
+            v[off..end].copy_from_slice(&values[..copy_len]);
+        }
+        s.bump();
+    });
+}
+
+pub fn on_cmd_root_va(cl: usize, graphics: bool, va_kind: u32, root_param: u32, va: u64) {
+    with_cl(cl, |s| {
+        let bs = if graphics { &mut s.gfx } else { &mut s.cmp };
+        if let Some(arg) = bs.at_mut(root_param) {
+            *arg = match va_kind {
+                0 => RootArg::Cbv(va),
+                1 => RootArg::Srv(va),
+                _ => RootArg::Uav(va),
+            };
+        }
+        s.bump();
+    });
+}
+
+pub fn on_cmd_topology(cl: usize, topo: D3D12PrimitiveTopology) {
+    with_cl(cl, |s| {
+        s.topo = topo;
+        s.bump();
+    });
+}
+
+pub fn on_cmd_index_buffer(cl: usize, view: Option<D3D12IndexBufferView>) {
+    with_cl(cl, |s| {
+        if let Some(v) = view {
+            s.has_ib = true;
+            s.ib = v;
+        } else {
+            s.has_ib = false;
+            s.ib = D3D12IndexBufferView::default();
+        }
+        s.bump();
+    });
+}
+
+pub fn on_cmd_vertex_buffers(cl: usize, start_slot: u32, views: &[D3D12VertexBufferView]) {
+    with_cl(cl, |s| {
+        for (i, &v) in views.iter().enumerate() {
+            let slot = start_slot.wrapping_add(i as u32);
+            if let Some(pos) = s.vbs.iter().position(|(sl, _)| *sl == slot) {
+                if v.buffer_location == 0 && v.size_in_bytes == 0 {
+                    s.vbs.remove(pos);
+                } else {
+                    s.vbs[pos].1 = v;
+                }
+            } else if v.buffer_location != 0 || v.size_in_bytes != 0 {
+                s.vbs.push((slot, v));
+            }
+        }
+        s.bump();
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cl_state_dirty_tracking_and_reset() {
+        let mut s = ClState::new();
+        assert!(!s.emu_active);
+        let before = ANY_EMU_ACTIVE.load(Ordering::Acquire);
+        set_emu_active(&mut s, true);
+        set_emu_active(&mut s, true); // idempotent
+        assert!(s.emu_active);
+        assert!(any_emu_active());
+        assert_eq!(ANY_EMU_ACTIVE.load(Ordering::Acquire), before + 1);
+
+        s.emu_bound_compute_rs = 0x100;
+        s.emu_bound_off_valid = true;
+        s.emu_bound_off = [1, 2, 3];
+        s.emu_dirty_reset();
+        assert!(!s.emu_active);
+        assert_eq!(s.emu_bound_compute_rs, 0);
+        assert!(!s.emu_bound_off_valid);
+        assert_eq!(ANY_EMU_ACTIVE.load(Ordering::Acquire), before);
+
+        let v0 = s.state_ver;
+        s.pso = 0xABC;
+        s.full_reset(0xDEF);
+        assert_eq!(s.pso, 0xDEF);
+        assert!(s.state_ver > v0);
+    }
+}

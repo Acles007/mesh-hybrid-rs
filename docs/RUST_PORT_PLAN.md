@@ -7,10 +7,10 @@ Port idiomático en Rust de `mesh-hybrid` C++ v0.8.0 (referencia de solo lectura
 | Crate | Tipo | `unsafe` | Responsabilidad | Estado |
 |---|---|---|---|---|
 | `crates/mh-abi` | `lib` | `#![forbid(unsafe_code)]` | `mesh_registry.bin` v1 (ABI 11), `pso_cache.bin` v2, `pipeline_lib.bin` MHPL v1, CRC-32 IEEE, SHA-256, SplitMix64, FNV-1a, `layout_hash` | **Hito 0 (100 %)** |
-| `crates/mh-dxil` | `lib` | `#![forbid(unsafe_code)]` | Parser/rewriter DXIL bitcode LLVM 3.7 (`AS -> CS`, `MS -> CS`, `FAST_R16_DIRECT`, `line` & `triangle`) | Hito 1 |
-| `crates/mh-d3d12-raw` | `lib` | Restringido (`// SAFETY:`) | Mapa GUIDs/CLSIDs SDK 10.0.26100.0, `ComPtr<T>`, tipos `#[repr(C)]`, vtables COM exactas con tests `offset_of!` (D3D12 + DXGI), cargador dinámico `System32\d3d12.dll`, `System32\dxgi.dll` y `dxcompiler.dll` | **Hito 2 (ampliado)** |
-| `crates/mh-emu` | `lib` | Restringido (`// SAFETY:`) | Motor de emulación (`ClState`, `FlushEmuStateIfActive`, `AS+MS` scratch `space 999`, `ExecuteIndirect` 64 args, `ID3D12PipelineLibrary1`) | Hito 3 |
-| `crates/mh-proxy` | `cdylib` (`d3d12.dll`) | Restringido (`// SAFETY:`) | Exports `.def` vía `build.rs`, thunks `core::arch::global_asm!`, hooks de vtable COM (`SlotTab`), logger asíncrono, crash handler | Hito 3 |
+| `crates/mh-dxil` | `lib` | `#![forbid(unsafe_code)]` | Parser/rewriter DXIL bitcode LLVM 3.7 (`AS -> CS`, `MS -> CS`, `FAST_R16_DIRECT`, `line` & `triangle`) | **Hito 1 (100 %)** |
+| `crates/mh-d3d12-raw` | `lib` | Restringido (`// SAFETY:`) | Mapa GUIDs/CLSIDs SDK 10.0.26100.0, `ComPtr<T>`, tipos `#[repr(C)]`, vtables COM exactas con tests `offset_of!` (D3D12 + DXGI), cargador dinámico `System32\d3d12.dll`, `System32\dxgi.dll` y `dxcompiler.dll` | **Hito 3 (ampliado)** |
+| `crates/mh-emu` | `lib` | Restringido (`// SAFETY:`) | Motor de emulación (`ClState`, `FlushEmuStateIfActive`, `AS+MS` scratch `space 999`, `ExecuteIndirect` 64 args, `ID3D12PipelineLibrary1`) | **Hito 3 (100 %)** |
+| `crates/mh-proxy` | `cdylib` (`d3d12.dll`) | Restringido (`// SAFETY:`) | Exports `.def` vía `build.rs`, thunks `core::arch::global_asm!`, hooks de vtable COM (`SlotTab`), telemetría `capture.jsonl` | **Hito 3 (100 %)** |
 | `crates/mh-warmer` | `bin` (`mesh_warmer.exe`) | Mínimo | Precompilación paralela (`rayon`), `--pipeline-lib`, `--target-exe`, identidad `D3D12Core.dll` | **Hito 2 (100 %)** |
 
 > **Regla de cero imports prohibidos:** `mh-d3d12-raw`, `mh-emu` y `mh-proxy` no enlazan estáticamente `d3d12.lib` ni `dxcompiler.lib`. Toda resolución de entrypoints ocurre en tiempo de ejecución vía `LoadLibraryExW` + `GetProcAddress` (`Win32_System_LibraryLoader`), verificable con `dumpbin /imports`.
@@ -44,23 +44,21 @@ Port idiomático en Rust de `mesh-hybrid` C++ v0.8.0 (referencia de solo lectura
 - Serialización atómica de `pso_cache.bin` v2 y `pipeline_lib.bin` MHPL v1 (`ID3D12PipelineLibrary1`), verificada en GPU real con **7/7 blobs recargados y 0 rechazados**.
 - Reporte JSON determinista compatible con `test_warmer_logic.cpp`.
 
-### Hito 3 — `crates/mh-emu` + `crates/mh-proxy` (`d3d12.dll`)
-- `mh-d3d12-raw`: ampliar structs/vtables necesarias para root signatures, descriptor heaps, barriers, buffers, command signatures y DXGI (`IDXGIFactory4`, `IDXGIAdapter1`).
-- `mh-emu`:
-  - `ClState` con dirty-tracking y restore perezoso (`FlushEmuStateIfActive`).
-  - `HandleCreateMeshPipelineState` con reutilización `pipeline_lib.bin` -> `pso_cache.bin` v2 -> compilación fría.
-  - Deduplicación de root signatures auxiliares por `(device, original_hash64)`.
-  - `HandleDispatchMesh` y `HandleExecuteIndirectMesh` (hasta 64 args indirectos) + flujo GPU `AS + MS` (`zero header -> AS_CS -> copy 12 B dispatchArgs -> MS_CS indirect -> kScratchRead -> DrawIndexed indirect`).
-  - Ring buffer de upload con fence en `ExecuteCommandLists`.
-- `mh-proxy`:
-  - `build.rs` generando exports `.def` con los 70+ ordinales/nombres exactos de `refs/mesh-hybrid-cpp/src/proxy/d3d12.def`.
-  - Thunks forwarding con `core::arch::global_asm!` (cero MASM externo).
-  - `SlotTab` thread-safe con `VirtualProtect` y `pin_self()`.
-  - `DllMain` mínimo seguro bajo loader lock + carga diferida para Agility SDK (`D3D12SDKPath`).
-  - Hooks de `ID3D12Device1::CreatePipelineLibrary` y `ID3D12PipelineLibrary1::{StorePipeline, LoadGraphicsPipeline, LoadComputePipeline, LoadPipeline}`.
-  - Auditoría obligatoria con `dumpbin /imports target/release/d3d12.dll`.
+### Hito 3 — `crates/mh-emu` + `crates/mh-proxy` (`d3d12.dll`) ✅
+- `mh-d3d12-raw`: ampliado con `ID3D12Resource`, `ID3D12Heap`, `ID3D12DescriptorHeap`, `ID3D12CommandSignature`, `ID3D12Fence`, `ID3D12VersionedRootSignatureDeserializer`, `ID3D12Device7..9`, corregido `D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH_MESH = 10` y test real GPU `gpu_abi` **2/2 PASS**.
+- `mh-dxil`: corregido `decode_signed_vbr_exact` (`wrapping_neg()` según LLVM 3.7 `DecodeSignRotatedValue`).
+- `mh-emu` (**13 tests PASS**): `stream.rs` (tamaños Win64 SDK exactos incl. stream de 688 B), `logic.rs` (`FAST_R16_DIRECT`/`COMPACTED`/`FALLBACK`, `nan_free`, firmas hasta 64 args), `track.rs` (`ClState` dirty-tracking), `cache.rs` (`pipeline_lib.bin` MHPL v1 -> `pso_cache.bin` v2, `compile_hlsl` para `gen_vs`, `capture.jsonl`), `root_sig.rs` (`space 999` + `rs_cache`), `engine.rs` (`MS`, `AS+MS`, `LINE`, `ExecuteIndirect` 64 args + `COUNT_PREP_HLSL`).
+- `mh-proxy` (`target\release\d3d12.dll`, **943 616 B**, **0** imports prohibidos): `d3d12.def` (70 exports), 66 thunks `global_asm!`, `SlotTab` thread-safe (3 tests PASS), hooks COM completos y `DllMain` loader-lock-safe.
+- **Validación GPU real 4/4 samples (`skipped=0`, `convFail=0`, `failed_files=0`, `exit=0`):**
+  - `MeshletRender`: 348/348 `FAST` (`skip=0`)
+  - `MeshletInstancing`: 346/346 `FAST` (`skip=0`)
+  - `MeshletCull`: 1020/1020 (`asMs=680`, `line=340`, `skip=0`)
+  - `DynamicLOD`: 343/343 `AS+MS` (`skip=0`)
+- **Paridad de píxeles exacta vs C++ v0.8.0 (`bench_harness.exe`):** `direct` y `indirect` **100 % bit-a-bit** (`pixel_hash=0xc8ac65937b9d7649`, SHA-256 `B3496243F669A837`, 51 044/65 536 píxeles cubiertos).
 
-### Hito 4 — Validación End-to-End y Benchmark
-- Validar 4/4 samples oficiales (`MeshletRender`, `MeshletInstancing`, `MeshletCull`, `DynamicLOD`): `skipped_dispatches = 0`, `convert_fail = 0`, `logs/failed/` vacío.
-- Benchmark intercalado Rust vs C++ v0.8.0 vs `MeshEmu` (`ColdStartHeavy` + frame times).
-- Comparar tiempos de arranque frío, overhead CPU de `ClState`/`FlushEmuStateIfActive`, tamaño de binarios y consumo de RAM.
+- **Benchmark Hito 3 (`v0.8.0-alpha.2`, 7 modos):** ver [`docs/BENCHMARK_HITO3.md`](BENCHMARK_HITO3.md) y [`docs/benchmark_hito3_results.json`](benchmark_hito3_results.json).
+
+### Hito 4 — Afinamiento y optimizaciones
+- Reducir overhead CPU en `Indirect`/`IndirectLarge` (~2.2 µs Rust vs ~1.85 µs C++).
+- Ocultar símbolos internos `#[no_mangle]` (`real_*`, etc.) para dejar exactamente 70 exports en `d3d12.dll`.
+- Conectar `mh-warmer --prepare` con `capture.jsonl` del proxy y añadir contadores de hits de `pipeline_lib.bin` en `mh-emu`.

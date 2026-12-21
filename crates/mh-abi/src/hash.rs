@@ -2,9 +2,8 @@
 //!
 //! Pure Rust, `#![forbid(unsafe_code)]`, zero external dependencies.
 
-use crate::registry::{
-    MregOutputTopology, LAYOUT_MAGIC, LAYOUT_POLICY_NEEDS_LOWER16, LAYOUT_VERSION,
-};
+pub use crate::registry::LAYOUT_POLICY_NEEDS_LOWER16;
+use crate::registry::{MregOutputTopology, LAYOUT_MAGIC, LAYOUT_VERSION};
 
 pub const GOLDEN64: u64 = 0x9E37_79B9_7F4A_7C15;
 const MIX_C1: u64 = 0xBF58_476D_1CE4_E5B9;

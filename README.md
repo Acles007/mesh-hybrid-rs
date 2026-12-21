@@ -6,9 +6,9 @@ El proyecto unifica en un único workspace Cargo las mismas tres capas del origi
 
 1. **Traducción DXIL híbrida (`mh-dxil`):** parser/rewriter puro de bitcode LLVM 3.7 y contenedores `DXBC` que traduce `ms_6_x`/`as_6_x` a `cs_6_x`/`vs_6_x` (`FALLBACK`, `FAST_R16_DIRECT`, `FAST_R16_COMPACTED`, `FAST_R32_LEGACY`, `AS + MS`, `TRIANGLE`/`LINE`), con política `nan_free` y `lower16`.
 2. **Precalentador offline de PSOs (`mh-warmer`, tipo SCSKiller):** implementado en el Hito 2 (`mesh_warmer.exe`, paralelismo con `rayon`, 5 etapas `CsFast..AsCs`, `NullVs`, `--target-exe`, `pso_cache.bin` v2 y `pipeline_lib.bin` MHPL v1).
-3. **Emulación en runtime + registro de IDs (`mh-emu` / `mh-proxy`):** planificado para el Hito 3 (`d3d12.dll` proxy con hooks COM, `DispatchMesh`/`ExecuteIndirect(DISPATCH_MESH)`, auto-FAST, FALLBACK perezoso y resolución O(1) por `MeshGroupID`/`layout_hash` sobre `mesh_registry.bin` ABI 11).
+3. **Emulación en runtime + registro de IDs (`mh-emu` / `mh-proxy`):** completado en el Hito 3 (`d3d12.dll` proxy 100 % Rust con hooks COM, `DispatchMesh`/`ExecuteIndirect(DISPATCH_MESH)` hasta 64 args, `FAST_R16`, `AS + MS`, `LINE`, `PipelineLibrary1` y resolución O(1) sobre `mesh_registry.bin` ABI 11).
 
-Estado actual: **Hito 0 + Hito 1 + Hito 2 completados** (`v0.8.0-alpha.1`). `mh-abi` y `mh-dxil` están implementados al 100 % en Rust seguro (`#![forbid(unsafe_code)]`); `mh-d3d12-raw` incluye `ComPtr<T>`, vtables D3D12/DXGI y loaders dinámicos (`d3d12.dll`, `dxgi.dll`, `dxcompiler.dll`); `mh-warmer` (`mesh_warmer.exe`) está implementado, benchmarked frente a `MeshEmu` y C++ v0.8.0 ([`docs/BENCHMARK_HITO2.md`](docs/BENCHMARK_HITO2.md)) y verificado en GPU real con 0 blobs rechazados; `mh-emu` y `mh-proxy` son scaffolds para el Hito 3.
+Estado actual: **Hito 0 + Hito 1 + Hito 2 + Hito 3 completados** (`v0.8.0-alpha.2`). `mh-abi` y `mh-dxil` están implementados al 100 % en Rust seguro (`#![forbid(unsafe_code)]`); `mh-d3d12-raw` incluye `ComPtr<T>`, vtables D3D12/DXGI y loaders dinámicos (`d3d12.dll`, `dxgi.dll`, `dxcompiler.dll`); `mh-warmer` (`mesh_warmer.exe`, **580 608 B**) está verificado y benchmarked ([`docs/BENCHMARK_HITO2.md`](docs/BENCHMARK_HITO2.md)); `mh-emu` y `mh-proxy` (`d3d12.dll`, **943 616 B**, **0** imports prohibidos) pasan **4/4 samples oficiales `D3D12MeshShaders`** (`skipped=0`, `failed_files=0`) y el benchmark completo de 7 modos frente a C++ v0.8.0 y `MeshEmu` ([`docs/BENCHMARK_HITO3.md`](docs/BENCHMARK_HITO3.md)).
 
 ## Estructura del repositorio
 
@@ -17,11 +17,11 @@ Estado actual: **Hito 0 + Hito 1 + Hito 2 completados** (`v0.8.0-alpha.1`). `mh-
 | `crates/mh-abi/` | Contratos binarios 100 % seguros y sin dependencias externas: `mesh_registry.bin` v1 (ABI 11), `pso_cache.bin` v2, `pipeline_lib.bin` MHPL v1, CRC-32 IEEE, SHA-256, SplitMix64, FNV-1a y `layout_hash`. |
 | `crates/mh-dxil/` | Parser/rewriter DXIL LLVM 3.7 puro (`#![forbid(unsafe_code)]`): `dxbc`, `bitcode`, `ir`, `meta`, `convert_ms`, `convert_as`; reescritura `MS -> CS/VS` y `AS -> CS`. |
 | `crates/mh-d3d12-raw/` | `ComPtr<T>`, GUIDs/CLSIDs del SDK `10.0.26100.0`, tipos `#[repr(C)]`, vtables COM D3D12/DXGI exactas con tests `offset_of!`, cargadores dinámicos (`d3d12.dll`, `dxgi.dll`, `dxcompiler.dll`) y helper COM de DXC (`dxc.rs`). |
-| `crates/mh-emu/` | Scaffold del motor de emulación (Hito 3): `ClState`, `AS + MS` scratch `space 999`, `ExecuteIndirect` hasta 64 argumentos. |
-| `crates/mh-proxy/` | Scaffold del proxy `cdylib` → `d3d12.dll` (Hito 3): exports `.def`, thunks `global_asm!`, hooks COM. |
+| `crates/mh-emu/` | Motor de emulación (Hito 3): `ClState`, `stream`, `logic`, `cache`, `root_sig`, `engine` (`MS`, `FAST_R16`, `AS + MS`, `LINE`, `ExecuteIndirect` hasta 64 argumentos). |
+| `crates/mh-proxy/` | Proxy `cdylib` → `d3d12.dll` (Hito 3): exports `.def` (70 symbols), 66 thunks `global_asm!`, `SlotTab` thread-safe, hooks COM y carga diferida Agility SDK. |
 | `crates/mh-warmer/` | Precompilador offline `mesh_warmer.exe` (Hito 2): CLI compatible con C++ v0.8.0, 5 etapas (`CsFast`, `CsFallback`, `GfxFast`, `GfxFallback`, `AsCs`), `NullVs`, `rayon`, `--target-exe`, `pso_cache.bin` v2 y `pipeline_lib.bin` MHPL v1. |
-| `scripts/` | Suite reproducible de benchmark Hito 2 (`run_hito2_benchmark.ps1`) comparando Rust vs `MeshEmu` y C++ v0.8.0. |
-| `docs/` | Plan maestro (`RUST_PORT_PLAN.md`), mapa DXIL (`HITO1_DXIL_MAP.md`), análisis y benchmark Hito 2 (`BENCHMARK_HITO2.md`, `benchmark_hito2_results.json`). |
+| `scripts/` | Suites reproducibles de benchmark Hito 2 (`run_hito2_benchmark.ps1`) y Hito 3 (`run_hito3_benchmark.ps1`, 7 modos Rust vs C++ v0.8.0 vs `MeshEmu`). |
+| `docs/` | Plan maestro (`RUST_PORT_PLAN.md`), mapa DXIL (`HITO1_DXIL_MAP.md`), análisis y benchmarks (`BENCHMARK_HITO2.md`, `BENCHMARK_HITO3.md`, JSONs saneados). |
 | `refs/` | **No versionado** (solo lectura local). Checkout de referencia `mesh-hybrid` C++ usado para validación cruzada. |
 
 ## Estado por hitos
@@ -31,8 +31,26 @@ Estado actual: **Hito 0 + Hito 1 + Hito 2 completados** (`v0.8.0-alpha.1`). `mh-
 | Hito 0 — Andamiaje + `mh-abi` + base `mh-d3d12-raw` | workspace, `mh-abi`, `mh-d3d12-raw` | ✅ Completado |
 | Hito 1 — Parser/Rewriter DXIL LLVM 3.7 puro | `mh-dxil` | ✅ Completado |
 | Hito 2 — Warmer offline paralelo (`mesh_warmer.exe`) | `mh-d3d12-raw`, `mh-warmer` | ✅ Completado |
-| Hito 3 — Motor de emulación + proxy `d3d12.dll` | `mh-emu`, `mh-proxy` | ⏳ Planificado |
-| Hito 4 — Validación end-to-end y benchmark | — | ⏳ Planificado |
+| Hito 3 — Motor de emulación + proxy `d3d12.dll` | `mh-emu`, `mh-proxy`, `mh-d3d12-raw`, `mh-dxil` | ✅ Completado |
+| Hito 4 — Benchmark Rust vs C++ v0.8.0 vs `MeshEmu` | — | ⏳ Planificado |
+
+### Hito 3 verificado + Benchmark (`v0.8.0-alpha.2`)
+
+- `target\release\d3d12.dll`: **943 616 B** vs **1 131 520 B** C++ v0.8.0 (**−16.6 %**), **0** imports estáticos de `d3d12.dll`/`dxgi.dll`/`dxcompiler.dll`/`MSVCP140.dll`.
+- **75/75 tests** (`cargo test --workspace`) y `cargo clippy --workspace --all-targets -- -D warnings` (**0 warnings**).
+- **4/4 samples oficiales `D3D12MeshShaders`** (`exit=0`, `convOk=7/7`, `convFail=0`, `skipped=0`, `failed_files=0`):
+  - `MeshletRender`: 348/348 `FAST` (`skip=0`)
+  - `MeshletInstancing`: 346/346 `FAST` (`skip=0`)
+  - `MeshletCull`: 1020/1020 (`asMs=680`, `line=340`, `skip=0`)
+  - `DynamicLOD`: 343/343 `AS+MS` (`skip=0`)
+- **Benchmark end-to-end 7 modos (Rust vs C++ v0.8.0 vs `MeshEmu` 0.3.1-beta, 100 % PASS de píxeles):**
+  - `Standard` (9×9): `rs_fast` **13.86 µs** (CPU **1.44 µs**) vs `cpp_fast` 14.40 µs (**−3.78 %**) vs `meshemu_vs` 14.50 µs (**−4.46 %**).
+  - `Large` (27×30): `rs_fast` **55.30 µs** vs `meshemu_vs` 71.49 µs (**−22.64 %**) vs `rs_fallback` 134.98 µs (**−59.03 %**) vs `cpp_fast` 54.10 µs (+2.23 %).
+  - `Indirect` (9×9): `rs_fast` **13.74 µs** vs `cpp_fast` 14.92 µs (**−7.88 %**); `IndirectLarge` (27×30): **55.52 µs** vs `cpp_fast` 56.02 µs (**−0.89 %**).
+  - `AsMs` (9×9, 49.11 % cull): `rs_asms` **11.44 µs** (CPU **3.30 µs**) vs `cpp_asms` 15.62 µs (**−26.78 %**, hash `0x02441de45ad058c5`).
+  - `ColdStart` (1 PSO): `rs_prewarmed` **1.096 ms** (**−9.71 %** vs `cpp_prewarmed` 1.213 ms).
+  - `ColdStartHeavy` (16 PSOs): `rs_prewarmed` **13.238 ms** (**`rep1=51.210 ms`**, **2.65×** vs `rs_cold` `135.539 ms`, **−10.17 %** vs `cpp_prewarmed` 14.736 ms).
+- Reporte completo y datos saneados: [`docs/BENCHMARK_HITO3.md`](docs/BENCHMARK_HITO3.md) y [`docs/benchmark_hito3_results.json`](docs/benchmark_hito3_results.json).
 
 ### Hito 2 verificado + Benchmark (`v0.8.0-alpha.1`)
 

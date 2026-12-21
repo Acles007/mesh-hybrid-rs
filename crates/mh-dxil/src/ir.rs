@@ -388,13 +388,14 @@ fn decode_signed_vbr(v: u64) -> i64 {
 }
 
 fn decode_signed_vbr_exact(v: u64) -> i64 {
-    // LLVM 3.7 ConstantInt sign-rotation: 0->0, 1->-1, 2->1, 3->-2, ...
+    // LLVM 3.7 `BitcodeReader::DecodeSignRotatedValue`:
+    // 0->0, 1->i64::MIN, 2->1, 3->-1, 4->2, 5->-2, ...
     // (Note: PHI uses sign-magnitude: if v & 1 != 0 then -(v >> 1) else (v >> 1)!)
     if v == 1 {
         return i64::MIN;
     }
     if (v & 1) != 0 {
-        !((v >> 1) as i64)
+        ((v >> 1) as i64).wrapping_neg()
     } else {
         (v >> 1) as i64
     }
@@ -5348,5 +5349,17 @@ define void @main() {\n\
         assert_eq!(fields[3].dword_offset, 10);
         assert_eq!(fields[4].dword_offset, 14);
         assert_eq!(cur, 18);
+    }
+
+    #[test]
+    fn decode_sign_rotated_value_matches_llvm37() {
+        assert_eq!(decode_signed_vbr_exact(0), 0);
+        assert_eq!(decode_signed_vbr_exact(1), i64::MIN);
+        assert_eq!(decode_signed_vbr_exact(2), 1);
+        assert_eq!(decode_signed_vbr_exact(3), -1);
+        assert_eq!(decode_signed_vbr_exact(4), 2);
+        assert_eq!(decode_signed_vbr_exact(5), -2);
+        assert_eq!(decode_signed_vbr_exact(6), 3);
+        assert_eq!(decode_signed_vbr_exact(7), -3);
     }
 }

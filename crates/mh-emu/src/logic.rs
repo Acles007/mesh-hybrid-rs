@@ -1,0 +1,1635 @@
+//! Pure emulation logic (zero D3D12/DXC/Windows dependencies).
+//!
+//! Direct port of `refs/mesh-hybrid-cpp/src/proxy/emu_logic.{h,cpp}`:
+//! - O(1) dispatch pattern key (`hash_dispatch_pattern`, `make_dispatch_key`)
+//! - FAST / AUTO-FAST / FALLBACK validation (`validate_*`)
+//! - Variant selection (`choose_variant`, `choose_variant_for_pso`)
+//! - Chunking (`compute_chunk_dims`), upload ring slot reservation tokens
+//! - Command signature parsing & validation up to 64 arguments
+
+use mh_abi::mix64;
+use mh_abi::registry::{
+    is_fallback_required, MregClassification, MregOutputTopology, CONVERT_ABI_CURRENT,
+    KNOWN_FLAGS_MASK,
+};
+use mh_dxil::meta::{
+    KNOWN_VARIANT_FLAGS_MASK, K_DRAW_ARGS_OFFSET, K_MAX_FAST_GROUPS, K_META_HEADER_SIZE,
+    K_META_MAGIC, K_META_VERSION, K_SCRATCH_CAP, K_TRASH_OFFSET, VARIANT_FLAG_AMPLIFICATION,
+    VARIANT_FLAG_AVAILABLE, VARIANT_FLAG_COMPACTED, VARIANT_FLAG_INDEX_ONLY,
+    VARIANT_FLAG_INDEX_R16, VARIANT_FLAG_NAN_FREE_FAST, VARIANT_FLAG_NAN_SANITIZED,
+    VARIANT_FLAG_REJECTED,
+};
+
+#[inline]
+fn fold(h: u64, v: u64) -> u64 {
+    mix64(h ^ mix64(v.wrapping_add(0x9E37_79B9_7F4A_7C15)))
+}
+
+// ---------------------------------------------------------------------------
+// O(1) dispatch key
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DispatchArgPattern {
+    pub index: u32,
+    /// `1`=CBV, `2`=SRV, `3`=UAV, `4`=Table, `5`=Consts
+    pub kind: u32,
+    pub value: u64,
+    pub size: u32,
+    pub const_hash: u64,
+}
+
+impl DispatchArgPattern {
+    pub const KIND_CBV: u32 = 1;
+    pub const KIND_SRV: u32 = 2;
+    pub const KIND_UAV: u32 = 3;
+    pub const KIND_TABLE: u32 = 4;
+    pub const KIND_CONSTS: u32 = 5;
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DispatchVbPattern {
+    pub slot: u32,
+    pub location: u64,
+    pub size: u32,
+    pub stride: u32,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct DispatchPattern {
+    pub args: Vec<DispatchArgPattern>,
+    pub has_ib: bool,
+    pub ib_location: u64,
+    pub ib_size: u32,
+    pub ib_format: u32,
+    pub vbs: Vec<DispatchVbPattern>,
+}
+
+pub fn hash_dispatch_pattern(p: &DispatchPattern) -> u64 {
+    let mut h = 0x4D48_5031_5545_0000u64;
+    h = fold(h, p.args.len() as u64);
+    for a in &p.args {
+        h = fold(h, u64::from(a.index));
+        h = fold(h, u64::from(a.kind));
+        h = fold(h, a.value);
+        h = fold(h, u64::from(a.size));
+        h = fold(h, a.const_hash);
+    }
+    h = fold(h, u64::from(p.has_ib));
+    h = fold(h, p.ib_location);
+    h = fold(h, u64::from(p.ib_size));
+    h = fold(h, u64::from(p.ib_format));
+    h = fold(h, p.vbs.len() as u64);
+    for v in &p.vbs {
+        h = fold(h, u64::from(v.slot));
+        h = fold(h, v.location);
+        h = fold(h, u64::from(v.size));
+        h = fold(h, u64::from(v.stride));
+    }
+    h
+}
+
+pub fn make_dispatch_key(root_sig_hash: u64, pso_ms_hash: u64, p: &DispatchPattern) -> u64 {
+    mix64(root_sig_hash ^ pso_ms_hash ^ hash_dispatch_pattern(p))
+}
+
+// ---------------------------------------------------------------------------
+// FAST / AUTO-FAST / FALLBACK validation
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FastReject {
+    None,
+    ResolveNotFound,
+    ResolveNotFastPath,
+    ResolveRejected,
+    ClassificationNotFast,
+    AsPresent,
+    ConvertAbiMismatch,
+    EntryConvertAbiMismatch,
+    OutputTopologyNotTriangle,
+    ArtifactMissing,
+    ArtifactCrcMismatch,
+    ConvertNotOk,
+    MetaAbiMismatch,
+    MetaLayoutHashMismatch,
+    FastNotAvailable,
+    FastNotIndexOnly,
+    MetaVertsMismatch,
+    MetaVertexBytesMismatch,
+    MetaNumThreadsMismatch,
+    EntryVertsMismatch,
+    EntryPrimsMismatch,
+    EntryNumThreadsMismatch,
+    EntryOutputTopologyMismatch,
+    HashesMismatch,
+    ParsedMetaMismatch,
+    VariantSizeMismatch,
+    FlagsFallbackRequired,
+    FastIndexSizeInvalid,
+    FastIndexR16Mismatch,
+    FastCompactedInvalid,
+    FastLayoutMismatch,
+    MetaOffsetsMismatch,
+    FallbackIndexSizeInvalid,
+    FallbackFlagsInvalid,
+    NanFreeFastNotTrusted,
+    AutoFastNanSanitizedMissing,
+}
+
+impl FastReject {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::None => "ok",
+            Self::ResolveNotFound => "resolve_not_found",
+            Self::ResolveNotFastPath => "resolve_not_fast_path",
+            Self::ResolveRejected => "resolve_rejected",
+            Self::ClassificationNotFast => "classification_not_fast",
+            Self::AsPresent => "as_present",
+            Self::ConvertAbiMismatch => "convert_abi_mismatch",
+            Self::EntryConvertAbiMismatch => "entry_convert_abi_mismatch",
+            Self::OutputTopologyNotTriangle => "output_topology",
+            Self::ArtifactMissing => "artifact_missing",
+            Self::ArtifactCrcMismatch => "artifact_crc_mismatch",
+            Self::ConvertNotOk => "convert_not_ok",
+            Self::MetaAbiMismatch => "meta_abi_mismatch",
+            Self::MetaLayoutHashMismatch => "meta_layout_hash_mismatch",
+            Self::FastNotAvailable => "fast_not_available",
+            Self::FastNotIndexOnly => "fast_not_index_only",
+            Self::MetaVertsMismatch => "meta_verts_mismatch",
+            Self::MetaVertexBytesMismatch => "meta_vertex_bytes_mismatch",
+            Self::MetaNumThreadsMismatch => "meta_numthreads_mismatch",
+            Self::EntryVertsMismatch => "entry_verts_mismatch",
+            Self::EntryPrimsMismatch => "entry_prims_mismatch",
+            Self::EntryNumThreadsMismatch => "entry_numthreads_mismatch",
+            Self::EntryOutputTopologyMismatch => "entry_output_topology_mismatch",
+            Self::HashesMismatch => "hashes_mismatch",
+            Self::ParsedMetaMismatch => "parsed_meta_mismatch",
+            Self::VariantSizeMismatch => "variant_size_mismatch",
+            Self::FlagsFallbackRequired => "flags_fallback_required",
+            Self::FastIndexSizeInvalid => "fast_index_size_invalid",
+            Self::FastIndexR16Mismatch => "fast_index_r16_mismatch",
+            Self::FastCompactedInvalid => "fast_compacted_invalid",
+            Self::FastLayoutMismatch => "fast_layout_mismatch",
+            Self::MetaOffsetsMismatch => "meta_offsets_mismatch",
+            Self::FallbackIndexSizeInvalid => "fallback_index_size_invalid",
+            Self::FallbackFlagsInvalid => "fallback_flags_invalid",
+            Self::NanFreeFastNotTrusted => "nan_free_fast_not_trusted",
+            Self::AutoFastNanSanitizedMissing => "auto_fast_nan_sanitized_missing",
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct FastCheckInput {
+    pub resolve_found: bool,
+    pub resolve_use_fast_path: bool,
+    pub resolve_rejected: bool,
+    pub resolve_effective_classification: u32,
+    pub entry_present: bool,
+
+    pub entry_classification: u32,
+    pub entry_flags: u32,
+    pub entry_convert_abi: u32,
+    pub entry_mesh_group_id: u64,
+    pub entry_layout_hash: u64,
+    pub entry_ms_hash: u64,
+    pub entry_ps_hash: u64,
+    pub entry_as_hash: u64,
+    pub entry_root_sig_hash: u64,
+    pub entry_vertex_stride: u32,
+    pub entry_artifact_crc32: u32,
+    pub entry_max_verts: u16,
+    pub entry_max_prims: u16,
+    pub entry_num_threads_x: u16,
+    pub entry_num_threads_y: u16,
+    pub entry_num_threads_z: u16,
+    pub entry_output_topology: u16,
+
+    pub convert_ok: bool,
+    pub stream_has_as: bool,
+    pub convert_abi_current: u32,
+    pub convert_abi: u32,
+    pub computed_layout_hash: u64,
+    pub computed_ms_hash: u64,
+    pub computed_ps_hash: u64,
+    pub computed_as_hash: u64,
+    pub computed_root_sig_hash: u64,
+    pub meta_parsed: bool,
+    pub parsed_num_threads_x: u32,
+    pub parsed_num_threads_y: u32,
+    pub parsed_num_threads_z: u32,
+    pub parsed_max_verts: u32,
+    pub parsed_max_prims: u32,
+    pub parsed_output_topology: u32,
+
+    pub meta_magic: u32,
+    pub meta_version: u16,
+    pub meta_header_size: u16,
+    pub meta_convert_abi: u32,
+    pub meta_layout_hash: u64,
+    pub meta_bundle_crc32: u32,
+    pub artifact_crc32: u32,
+    pub fast_available: bool,
+    pub fast_index_only: bool,
+    pub fast_max_verts: u32,
+    pub fast_max_prims: u32,
+    pub fast_vertex_bytes: u32,
+    pub fast_max_groups: u32,
+    pub fast_idx_region: u32,
+    pub fast_num_threads_x: u16,
+    pub fast_num_threads_y: u16,
+    pub fast_num_threads_z: u16,
+    pub fast_cs_size: u32,
+    pub fast_vs_size: u32,
+    pub actual_cs_size: u32,
+    pub actual_vs_size: u32,
+    pub fast_index_size: u16,
+    pub fast_index_r16: bool,
+    pub fast_compacted: bool,
+    pub fast_draw_args_offset: u32,
+    pub fast_trash_offset: u32,
+    pub fast_flags: u32,
+    pub fast_nan_free_fast: bool,
+    pub fast_nan_sanitized: bool,
+    pub trust_asset_finite: bool,
+}
+
+impl Default for FastCheckInput {
+    fn default() -> Self {
+        Self {
+            resolve_found: false,
+            resolve_use_fast_path: false,
+            resolve_rejected: false,
+            resolve_effective_classification: 0,
+            entry_present: false,
+            entry_classification: 0,
+            entry_flags: 0,
+            entry_convert_abi: 0,
+            entry_mesh_group_id: 0,
+            entry_layout_hash: 0,
+            entry_ms_hash: 0,
+            entry_ps_hash: 0,
+            entry_as_hash: 0,
+            entry_root_sig_hash: 0,
+            entry_vertex_stride: 0,
+            entry_artifact_crc32: 0,
+            entry_max_verts: 0,
+            entry_max_prims: 0,
+            entry_num_threads_x: 0,
+            entry_num_threads_y: 0,
+            entry_num_threads_z: 0,
+            entry_output_topology: 0,
+            convert_ok: false,
+            stream_has_as: false,
+            convert_abi_current: CONVERT_ABI_CURRENT,
+            convert_abi: CONVERT_ABI_CURRENT,
+            computed_layout_hash: 0,
+            computed_ms_hash: 0,
+            computed_ps_hash: 0,
+            computed_as_hash: 0,
+            computed_root_sig_hash: 0,
+            meta_parsed: false,
+            parsed_num_threads_x: 0,
+            parsed_num_threads_y: 0,
+            parsed_num_threads_z: 0,
+            parsed_max_verts: 0,
+            parsed_max_prims: 0,
+            parsed_output_topology: 0,
+            meta_magic: K_META_MAGIC,
+            meta_version: K_META_VERSION,
+            meta_header_size: K_META_HEADER_SIZE as u16,
+            meta_convert_abi: CONVERT_ABI_CURRENT,
+            meta_layout_hash: 0,
+            meta_bundle_crc32: 0,
+            artifact_crc32: 0,
+            fast_available: false,
+            fast_index_only: false,
+            fast_max_verts: 0,
+            fast_max_prims: 0,
+            fast_vertex_bytes: 0,
+            fast_max_groups: 0,
+            fast_idx_region: 0,
+            fast_num_threads_x: 0,
+            fast_num_threads_y: 0,
+            fast_num_threads_z: 0,
+            fast_cs_size: 0,
+            fast_vs_size: 0,
+            actual_cs_size: 0,
+            actual_vs_size: 0,
+            fast_index_size: 4,
+            fast_index_r16: false,
+            fast_compacted: false,
+            fast_draw_args_offset: K_DRAW_ARGS_OFFSET,
+            fast_trash_offset: K_TRASH_OFFSET,
+            fast_flags: 0,
+            fast_nan_free_fast: false,
+            fast_nan_sanitized: false,
+            trust_asset_finite: false,
+        }
+    }
+}
+
+pub fn auto_fast_policy_from_env(value: Option<&str>) -> bool {
+    match value {
+        None | Some("") => true,
+        Some("0") => false,
+        Some(_) => true,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn check_fast_layout(
+    fast_max_verts: u32,
+    fast_max_prims: u32,
+    fast_index_size: u16,
+    fast_max_groups: u32,
+    fast_idx_region: u32,
+    fast_compacted: bool,
+    fast_index_r16: bool,
+    fast_available: bool,
+    fast_index_only: bool,
+) -> FastReject {
+    let cap = u64::from(K_SCRATCH_CAP);
+    let idx_bytes = if fast_compacted || fast_index_r16 {
+        u64::from(fast_max_prims) * 3 * u64::from(fast_index_size)
+    } else {
+        u64::from(fast_max_prims) * 12
+    };
+    if idx_bytes == 0 {
+        return FastReject::FastLayoutMismatch;
+    }
+    let groups = u64::from(fast_max_groups);
+    if groups > cap / idx_bytes {
+        return FastReject::FastLayoutMismatch;
+    }
+    if fast_compacted || fast_index_r16 {
+        if !fast_available || !fast_index_only {
+            return FastReject::FastCompactedInvalid;
+        }
+        let mut limit = u64::from(K_MAX_FAST_GROUPS);
+        if fast_index_size == 2 {
+            if fast_max_verts == 0 || fast_max_verts > 65_536 {
+                return FastReject::FastLayoutMismatch;
+            }
+            let r16_limit = 65_536u64 / u64::from(fast_max_verts);
+            if r16_limit < limit {
+                limit = r16_limit;
+            }
+        }
+        let mut expected_groups = cap / idx_bytes;
+        if expected_groups > limit {
+            expected_groups = limit;
+        }
+        if expected_groups == 0 || groups != expected_groups {
+            return FastReject::FastLayoutMismatch;
+        }
+        let expected_region = (expected_groups * idx_bytes + 255) & !255;
+        if expected_region > cap || u64::from(fast_idx_region) != expected_region {
+            return FastReject::FastLayoutMismatch;
+        }
+    } else {
+        let raw_bytes = groups * idx_bytes;
+        if raw_bytes > cap || u64::from(fast_idx_region) < raw_bytes || u64::from(fast_idx_region) > cap {
+            return FastReject::FastLayoutMismatch;
+        }
+    }
+    FastReject::None
+}
+
+pub fn validate_fast_variant(i: &FastCheckInput) -> FastReject {
+    let k_fast_class = MregClassification::StaticFastPath as u32;
+    let k_rejected_class = MregClassification::Rejected as u32;
+    let k_tri = MregOutputTopology::Triangle as u16;
+
+    if !i.resolve_found || !i.entry_present {
+        return FastReject::ResolveNotFound;
+    }
+    if i.resolve_rejected {
+        return FastReject::ResolveRejected;
+    }
+    if !i.resolve_use_fast_path || i.resolve_effective_classification != k_fast_class {
+        return FastReject::ResolveNotFastPath;
+    }
+    if i.entry_classification == k_rejected_class {
+        return FastReject::ResolveRejected;
+    }
+    if i.entry_classification != k_fast_class {
+        return FastReject::ClassificationNotFast;
+    }
+    if i.entry_mesh_group_id == 0 {
+        return FastReject::ResolveNotFastPath;
+    }
+    if (i.entry_flags & !KNOWN_FLAGS_MASK) != 0 || is_fallback_required(i.entry_flags) {
+        return FastReject::FlagsFallbackRequired;
+    }
+    if (i.fast_nan_free_fast || (i.fast_flags & VARIANT_FLAG_NAN_FREE_FAST) != 0) && !i.trust_asset_finite {
+        return FastReject::NanFreeFastNotTrusted;
+    }
+    if i.stream_has_as || i.entry_as_hash != 0 || i.computed_as_hash != 0 {
+        return FastReject::AsPresent;
+    }
+    if i.entry_convert_abi != i.convert_abi_current {
+        return FastReject::EntryConvertAbiMismatch;
+    }
+    if i.convert_abi != i.convert_abi_current || i.meta_convert_abi != i.convert_abi_current {
+        return FastReject::ConvertAbiMismatch;
+    }
+    if i.entry_output_topology != k_tri {
+        return FastReject::OutputTopologyNotTriangle;
+    }
+    if i.entry_artifact_crc32 == 0 {
+        return FastReject::ArtifactMissing;
+    }
+    if !i.convert_ok {
+        return FastReject::ConvertNotOk;
+    }
+    if i.artifact_crc32 == 0
+        || i.meta_bundle_crc32 == 0
+        || i.artifact_crc32 != i.entry_artifact_crc32
+        || i.meta_bundle_crc32 != i.entry_artifact_crc32
+    {
+        return FastReject::ArtifactCrcMismatch;
+    }
+    if i.meta_magic != K_META_MAGIC
+        || i.meta_version != K_META_VERSION
+        || i.meta_header_size != K_META_HEADER_SIZE as u16
+    {
+        return FastReject::MetaAbiMismatch;
+    }
+    if i.meta_layout_hash != i.computed_layout_hash || i.entry_layout_hash != i.computed_layout_hash {
+        return FastReject::MetaLayoutHashMismatch;
+    }
+    if !i.fast_available {
+        return FastReject::FastNotAvailable;
+    }
+    if !i.fast_index_only {
+        return FastReject::FastNotIndexOnly;
+    }
+    if i.fast_index_size != 2 && i.fast_index_size != 4 {
+        return FastReject::FastIndexSizeInvalid;
+    }
+    if i.fast_index_r16 {
+        if i.fast_index_size != 2 {
+            return FastReject::FastIndexR16Mismatch;
+        }
+    } else if i.fast_index_size != 4 {
+        return FastReject::FastIndexR16Mismatch;
+    }
+    if i.actual_cs_size == 0
+        || i.actual_vs_size == 0
+        || i.actual_cs_size != i.fast_cs_size
+        || i.actual_vs_size != i.fast_vs_size
+    {
+        return FastReject::VariantSizeMismatch;
+    }
+    if i.fast_max_verts != u32::from(i.entry_max_verts) {
+        return FastReject::EntryVertsMismatch;
+    }
+    if i.fast_max_prims != u32::from(i.entry_max_prims) {
+        return FastReject::EntryPrimsMismatch;
+    }
+    if i.fast_vertex_bytes != 0 || i.entry_vertex_stride != 0 {
+        return FastReject::MetaVertexBytesMismatch;
+    }
+    if i.entry_ms_hash != i.computed_ms_hash
+        || i.entry_ps_hash != i.computed_ps_hash
+        || i.entry_as_hash != i.computed_as_hash
+        || i.entry_root_sig_hash != i.computed_root_sig_hash
+    {
+        return FastReject::HashesMismatch;
+    }
+    if i.meta_parsed {
+        if i.parsed_max_verts != i.fast_max_verts || i.parsed_max_prims != i.fast_max_prims {
+            return FastReject::ParsedMetaMismatch;
+        }
+        if i.parsed_num_threads_x != u32::from(i.fast_num_threads_x)
+            || i.parsed_num_threads_y != u32::from(i.fast_num_threads_y)
+            || i.parsed_num_threads_z != u32::from(i.fast_num_threads_z)
+        {
+            return FastReject::ParsedMetaMismatch;
+        }
+        if i.parsed_output_topology != u32::from(k_tri) {
+            return FastReject::ParsedMetaMismatch;
+        }
+        if u32::from(i.entry_num_threads_x) != i.parsed_num_threads_x
+            || u32::from(i.entry_num_threads_y) != i.parsed_num_threads_y
+            || u32::from(i.entry_num_threads_z) != i.parsed_num_threads_z
+        {
+            return FastReject::EntryNumThreadsMismatch;
+        }
+        if u32::from(i.entry_max_verts) != i.parsed_max_verts
+            || u32::from(i.entry_max_prims) != i.parsed_max_prims
+        {
+            return FastReject::ParsedMetaMismatch;
+        }
+        if u32::from(i.entry_output_topology) != i.parsed_output_topology {
+            return FastReject::EntryOutputTopologyMismatch;
+        }
+    }
+    if i.fast_max_verts == 0
+        || i.fast_max_verts > 256
+        || i.fast_max_prims == 0
+        || i.fast_max_prims > 256
+        || i.fast_max_groups == 0
+        || i.fast_idx_region > K_SCRATCH_CAP
+    {
+        return FastReject::MetaVertsMismatch;
+    }
+    if i.fast_draw_args_offset != K_DRAW_ARGS_OFFSET || i.fast_trash_offset != K_TRASH_OFFSET {
+        return FastReject::MetaOffsetsMismatch;
+    }
+    check_fast_layout(
+        i.fast_max_verts,
+        i.fast_max_prims,
+        i.fast_index_size,
+        i.fast_max_groups,
+        i.fast_idx_region,
+        i.fast_compacted,
+        i.fast_index_r16,
+        i.fast_available,
+        i.fast_index_only,
+    )
+}
+
+pub fn validate_auto_fast_variant(i: &FastCheckInput) -> FastReject {
+    let k_tri = u32::from(MregOutputTopology::Triangle as u16);
+    if i.stream_has_as || i.computed_as_hash != 0 {
+        return FastReject::AsPresent;
+    }
+    if !i.convert_ok {
+        return FastReject::ConvertNotOk;
+    }
+    if i.convert_abi_current != CONVERT_ABI_CURRENT
+        || i.convert_abi != i.convert_abi_current
+        || i.meta_convert_abi != i.convert_abi_current
+    {
+        return FastReject::ConvertAbiMismatch;
+    }
+    if i.meta_magic != K_META_MAGIC
+        || i.meta_version != K_META_VERSION
+        || i.meta_header_size != K_META_HEADER_SIZE as u16
+    {
+        return FastReject::MetaAbiMismatch;
+    }
+    if i.computed_layout_hash == 0 || i.meta_layout_hash != i.computed_layout_hash {
+        return FastReject::MetaLayoutHashMismatch;
+    }
+    if i.computed_ms_hash == 0 || i.computed_root_sig_hash == 0 {
+        return FastReject::HashesMismatch;
+    }
+    if !i.meta_parsed {
+        return FastReject::ParsedMetaMismatch;
+    }
+    if i.parsed_output_topology != k_tri {
+        return FastReject::OutputTopologyNotTriangle;
+    }
+    if i.artifact_crc32 == 0 || i.meta_bundle_crc32 == 0 {
+        return FastReject::ArtifactMissing;
+    }
+    if i.artifact_crc32 != i.meta_bundle_crc32 {
+        return FastReject::ArtifactCrcMismatch;
+    }
+    if i.fast_nan_free_fast || (i.fast_flags & VARIANT_FLAG_NAN_FREE_FAST) != 0 {
+        return FastReject::NanFreeFastNotTrusted;
+    }
+    if (i.fast_flags & !KNOWN_VARIANT_FLAGS_MASK) != 0
+        || (i.fast_flags & (VARIANT_FLAG_REJECTED | VARIANT_FLAG_AMPLIFICATION)) != 0
+    {
+        return FastReject::FlagsFallbackRequired;
+    }
+    let nan_sanitized = i.fast_nan_sanitized || (i.fast_flags & VARIANT_FLAG_NAN_SANITIZED) != 0;
+    if !nan_sanitized {
+        return FastReject::AutoFastNanSanitizedMissing;
+    }
+    if !i.fast_available {
+        return FastReject::FastNotAvailable;
+    }
+    if !i.fast_index_only {
+        return FastReject::FastNotIndexOnly;
+    }
+    if i.fast_flags != 0 {
+        if ((i.fast_flags & VARIANT_FLAG_AVAILABLE) != 0) != i.fast_available
+            || ((i.fast_flags & VARIANT_FLAG_INDEX_ONLY) != 0) != i.fast_index_only
+        {
+            return FastReject::FlagsFallbackRequired;
+        }
+        if ((i.fast_flags & VARIANT_FLAG_COMPACTED) != 0) != i.fast_compacted {
+            return FastReject::FastCompactedInvalid;
+        }
+        if ((i.fast_flags & VARIANT_FLAG_INDEX_R16) != 0) != i.fast_index_r16 {
+            return FastReject::FastIndexR16Mismatch;
+        }
+    }
+    if i.fast_vertex_bytes != 0 {
+        return FastReject::MetaVertexBytesMismatch;
+    }
+    if i.parsed_max_verts != i.fast_max_verts || i.parsed_max_prims != i.fast_max_prims {
+        return FastReject::ParsedMetaMismatch;
+    }
+    if i.fast_num_threads_x == 0
+        || i.fast_num_threads_y == 0
+        || i.fast_num_threads_z == 0
+        || i.parsed_num_threads_x != u32::from(i.fast_num_threads_x)
+        || i.parsed_num_threads_y != u32::from(i.fast_num_threads_y)
+        || i.parsed_num_threads_z != u32::from(i.fast_num_threads_z)
+    {
+        return FastReject::MetaNumThreadsMismatch;
+    }
+    if i.fast_max_verts == 0 || i.fast_max_verts > 256 || i.fast_max_prims == 0 || i.fast_max_prims > 256
+    {
+        return FastReject::MetaVertsMismatch;
+    }
+    if i.actual_cs_size == 0
+        || i.actual_vs_size == 0
+        || i.actual_cs_size != i.fast_cs_size
+        || i.actual_vs_size != i.fast_vs_size
+    {
+        return FastReject::VariantSizeMismatch;
+    }
+    if i.fast_index_size != 2 && i.fast_index_size != 4 {
+        return FastReject::FastIndexSizeInvalid;
+    }
+    if i.fast_index_r16 {
+        if i.fast_index_size != 2 {
+            return FastReject::FastIndexR16Mismatch;
+        }
+    } else if i.fast_index_size != 4 {
+        return FastReject::FastIndexR16Mismatch;
+    }
+    if i.fast_draw_args_offset != K_DRAW_ARGS_OFFSET || i.fast_trash_offset != K_TRASH_OFFSET {
+        return FastReject::MetaOffsetsMismatch;
+    }
+    check_fast_layout(
+        i.fast_max_verts,
+        i.fast_max_prims,
+        i.fast_index_size,
+        i.fast_max_groups,
+        i.fast_idx_region,
+        i.fast_compacted,
+        i.fast_index_r16,
+        i.fast_available,
+        i.fast_index_only,
+    )
+}
+
+#[derive(Clone, Debug)]
+pub struct FallbackCheckInput {
+    pub convert_ok: bool,
+    pub meta_magic: u32,
+    pub meta_version: u16,
+    pub meta_header_size: u16,
+    pub meta_convert_abi: u32,
+    pub convert_abi_current: u32,
+    pub meta_layout_hash: u64,
+    pub computed_layout_hash: u64,
+    pub fallback_available: bool,
+    pub fallback_max_verts: u32,
+    pub fallback_max_prims: u32,
+    pub fallback_vertex_bytes: u32,
+    pub fallback_max_groups: u32,
+    pub fallback_idx_region: u32,
+    pub fallback_num_threads_x: u16,
+    pub fallback_num_threads_y: u16,
+    pub fallback_num_threads_z: u16,
+    pub fallback_cs_size: u32,
+    pub fallback_vs_size: u32,
+    pub actual_cs_size: u32,
+    pub actual_vs_size: u32,
+    pub meta_parsed: bool,
+    pub parsed_max_verts: u32,
+    pub parsed_max_prims: u32,
+    pub parsed_num_threads_x: u32,
+    pub parsed_num_threads_y: u32,
+    pub parsed_num_threads_z: u32,
+    pub parsed_output_topology: u32,
+    pub entry_vertex_stride: u32,
+    pub scratch_cap: u32,
+    pub fallback_index_size: u16,
+    pub fallback_index_r16: bool,
+    pub fallback_compacted: bool,
+    pub fallback_flags: u32,
+    pub fallback_draw_args_offset: u32,
+    pub fallback_trash_offset: u32,
+}
+
+impl Default for FallbackCheckInput {
+    fn default() -> Self {
+        Self {
+            convert_ok: false,
+            meta_magic: K_META_MAGIC,
+            meta_version: K_META_VERSION,
+            meta_header_size: K_META_HEADER_SIZE as u16,
+            meta_convert_abi: CONVERT_ABI_CURRENT,
+            convert_abi_current: CONVERT_ABI_CURRENT,
+            meta_layout_hash: 0,
+            computed_layout_hash: 0,
+            fallback_available: false,
+            fallback_max_verts: 0,
+            fallback_max_prims: 0,
+            fallback_vertex_bytes: 0,
+            fallback_max_groups: 0,
+            fallback_idx_region: 0,
+            fallback_num_threads_x: 0,
+            fallback_num_threads_y: 0,
+            fallback_num_threads_z: 0,
+            fallback_cs_size: 0,
+            fallback_vs_size: 0,
+            actual_cs_size: 0,
+            actual_vs_size: 0,
+            meta_parsed: false,
+            parsed_max_verts: 0,
+            parsed_max_prims: 0,
+            parsed_num_threads_x: 0,
+            parsed_num_threads_y: 0,
+            parsed_num_threads_z: 0,
+            parsed_output_topology: 0,
+            entry_vertex_stride: 0,
+            scratch_cap: K_SCRATCH_CAP,
+            fallback_index_size: 4,
+            fallback_index_r16: false,
+            fallback_compacted: false,
+            fallback_flags: 0x5,
+            fallback_draw_args_offset: K_DRAW_ARGS_OFFSET,
+            fallback_trash_offset: K_TRASH_OFFSET,
+        }
+    }
+}
+
+pub fn validate_fallback_variant(i: &FallbackCheckInput) -> FastReject {
+    const K_LINE_TOPO: u32 = 2;
+    const K_TRI_TOPO: u32 = 3;
+    if !i.convert_ok {
+        return FastReject::ConvertNotOk;
+    }
+    if i.meta_magic != K_META_MAGIC
+        || i.meta_version != K_META_VERSION
+        || i.meta_header_size != K_META_HEADER_SIZE as u16
+    {
+        return FastReject::MetaAbiMismatch;
+    }
+    if i.meta_convert_abi != i.convert_abi_current {
+        return FastReject::ConvertAbiMismatch;
+    }
+    if i.meta_layout_hash != i.computed_layout_hash {
+        return FastReject::MetaLayoutHashMismatch;
+    }
+    if !i.fallback_available {
+        return FastReject::FastNotAvailable;
+    }
+    if (i.fallback_flags & 0x5) != 0x5 || (i.fallback_flags & !0x1D) != 0 {
+        return FastReject::FallbackFlagsInvalid;
+    }
+    if i.actual_cs_size == 0
+        || i.actual_vs_size == 0
+        || i.actual_cs_size != i.fallback_cs_size
+        || i.actual_vs_size != i.fallback_vs_size
+    {
+        return FastReject::VariantSizeMismatch;
+    }
+    if i.fallback_max_verts == 0
+        || i.fallback_max_verts > 256
+        || i.fallback_max_prims == 0
+        || i.fallback_max_prims > 256
+        || i.fallback_max_groups == 0
+    {
+        return FastReject::MetaVertsMismatch;
+    }
+    if i.fallback_num_threads_x == 0 || i.fallback_num_threads_y == 0 || i.fallback_num_threads_z == 0 {
+        return FastReject::MetaNumThreadsMismatch;
+    }
+    if i.fallback_index_size != 4 {
+        return FastReject::FallbackIndexSizeInvalid;
+    }
+    if i.fallback_index_r16 || i.fallback_compacted {
+        return FastReject::FallbackFlagsInvalid;
+    }
+    if i.fallback_draw_args_offset != K_DRAW_ARGS_OFFSET
+        || i.fallback_trash_offset != K_TRASH_OFFSET
+    {
+        return FastReject::MetaOffsetsMismatch;
+    }
+    if i.fallback_vertex_bytes < 4
+        || i.fallback_vertex_bytes > 4096
+        || (i.fallback_vertex_bytes & 3) != 0
+    {
+        return FastReject::MetaVertsMismatch;
+    }
+    if i.entry_vertex_stride != 0 && i.entry_vertex_stride != i.fallback_vertex_bytes {
+        return FastReject::MetaVertexBytesMismatch;
+    }
+    let cap = u64::from(i.scratch_cap);
+    let idx_region = u64::from(i.fallback_idx_region);
+    if idx_region > cap {
+        return FastReject::MetaVertsMismatch;
+    }
+    let idx_per_prim = if i.meta_parsed && i.parsed_output_topology == K_LINE_TOPO {
+        8u64
+    } else {
+        12u64
+    };
+    let idx_per_group = u64::from(i.fallback_max_prims) * idx_per_prim;
+    if idx_per_group == 0 || u64::from(i.fallback_max_groups) > idx_region / idx_per_group {
+        return FastReject::MetaVertsMismatch;
+    }
+    let vtx_per_group = u64::from(i.fallback_max_verts) * u64::from(i.fallback_vertex_bytes);
+    if vtx_per_group == 0 || u64::from(i.fallback_max_groups) > (cap - idx_region) / vtx_per_group {
+        return FastReject::MetaVertsMismatch;
+    }
+    if i.meta_parsed {
+        if i.parsed_max_verts != i.fallback_max_verts || i.parsed_max_prims != i.fallback_max_prims {
+            return FastReject::ParsedMetaMismatch;
+        }
+        if i.parsed_num_threads_x != u32::from(i.fallback_num_threads_x)
+            || i.parsed_num_threads_y != u32::from(i.fallback_num_threads_y)
+            || i.parsed_num_threads_z != u32::from(i.fallback_num_threads_z)
+        {
+            return FastReject::MetaNumThreadsMismatch;
+        }
+        if i.parsed_output_topology != K_TRI_TOPO && i.parsed_output_topology != K_LINE_TOPO {
+            return FastReject::ParsedMetaMismatch;
+        }
+    }
+    FastReject::None
+}
+
+// ---------------------------------------------------------------------------
+// Variant choice & chunking
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VariantChoice {
+    None,
+    Fast,
+    Fallback,
+}
+
+pub const fn choose_variant(
+    valid_group_match: bool,
+    fast_validated_and_ready: bool,
+    fallback_ready: bool,
+) -> VariantChoice {
+    if valid_group_match && fast_validated_and_ready {
+        VariantChoice::Fast
+    } else if fallback_ready {
+        VariantChoice::Fallback
+    } else {
+        VariantChoice::None
+    }
+}
+
+pub const fn choose_variant_for_pso(
+    valid_group_match: bool,
+    index_evidence: bool,
+    index_mismatch: bool,
+    auto_fast: bool,
+    fast_validated_and_ready: bool,
+    fallback_ready: bool,
+) -> VariantChoice {
+    let evidence_ok = if auto_fast {
+        !index_mismatch
+    } else {
+        index_evidence && !index_mismatch
+    };
+    choose_variant(
+        valid_group_match && evidence_ok,
+        fast_validated_and_ready,
+        fallback_ready,
+    )
+}
+
+pub fn compute_chunk_dims(x: u32, y: u32, z: u32, max_groups: u32) -> (u32, u32, u32) {
+    if max_groups == 0 {
+        return (0, 0, 0);
+    }
+    let total = u64::from(x) * u64::from(y) * u64::from(z);
+    if total <= u64::from(max_groups) {
+        return (x, y, z);
+    }
+    let xy = u64::from(x) * u64::from(y);
+    if xy <= u64::from(max_groups) && xy > 0 {
+        let cz = (u64::from(max_groups) / xy).max(1) as u32;
+        (x, y, cz)
+    } else if u64::from(x) <= u64::from(max_groups) && x > 0 {
+        let cy = (u64::from(max_groups) / u64::from(x)).max(1) as u32;
+        (x, cy, 1)
+    } else {
+        (max_groups, 1, 1)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct UploadChunkBudget {
+    pub accepted: u32,
+    pub truncated: bool,
+}
+
+pub const fn limit_chunks_to_upload_slots(
+    requested_chunks: u64,
+    free_slots: u32,
+) -> UploadChunkBudget {
+    if requested_chunks > free_slots as u64 {
+        UploadChunkBudget {
+            accepted: free_slots,
+            truncated: true,
+        }
+    } else {
+        UploadChunkBudget {
+            accepted: requested_chunks as u32,
+            truncated: false,
+        }
+    }
+}
+
+pub const fn valid_bytecode_length(len: u64) -> bool {
+    len > 0 && len <= (64 << 20)
+}
+
+// ---------------------------------------------------------------------------
+// Upload ring slot tokens (ownerGen)
+// ---------------------------------------------------------------------------
+
+pub const UPLOAD_SLOT_RESERVED: u64 = u64::MAX;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct UploadSlotRef {
+    pub slot: u32,
+    pub reserva_id: u64,
+}
+
+pub fn next_upload_reservation_id(counter: &mut u64) -> u64 {
+    *counter = counter.wrapping_add(1);
+    if *counter == 0 || *counter == UPLOAD_SLOT_RESERVED {
+        *counter = 1;
+    }
+    *counter
+}
+
+pub const fn upload_slot_free_for_reserve(pending: u64, completed: u64) -> bool {
+    if pending == 0 {
+        true
+    } else if pending == UPLOAD_SLOT_RESERVED {
+        false
+    } else {
+        pending <= completed
+    }
+}
+
+pub fn reserve_upload_slot(
+    slot: u32,
+    reserva_id: u64,
+    pending: &mut [u64],
+    owner_reserva_id: &mut [u64],
+) {
+    let idx = slot as usize;
+    if idx >= pending.len() || reserva_id == 0 {
+        return;
+    }
+    pending[idx] = UPLOAD_SLOT_RESERVED;
+    if idx < owner_reserva_id.len() {
+        owner_reserva_id[idx] = reserva_id;
+    }
+}
+
+pub fn assign_upload_slot_execution(
+    slot: u32,
+    reserva_id: u64,
+    signal_value: u64,
+    pending: &mut [u64],
+    owner_reserva_id: &[u64],
+) -> bool {
+    let idx = slot as usize;
+    if idx >= pending.len()
+        || reserva_id == 0
+        || signal_value == 0
+        || signal_value == UPLOAD_SLOT_RESERVED
+    {
+        return false;
+    }
+    if pending[idx] != UPLOAD_SLOT_RESERVED {
+        return false;
+    }
+    if idx >= owner_reserva_id.len() || owner_reserva_id[idx] != reserva_id {
+        return false;
+    }
+    pending[idx] = signal_value;
+    true
+}
+
+pub fn release_reserved_upload_slot(
+    slot: u32,
+    reserva_id: u64,
+    pending: &mut [u64],
+    owner_reserva_id: &mut [u64],
+) -> bool {
+    let idx = slot as usize;
+    if idx >= pending.len() || reserva_id == 0 {
+        return false;
+    }
+    if pending[idx] != UPLOAD_SLOT_RESERVED {
+        return false;
+    }
+    if idx >= owner_reserva_id.len() || owner_reserva_id[idx] != reserva_id {
+        return false;
+    }
+    pending[idx] = 0;
+    owner_reserva_id[idx] = 0;
+    true
+}
+
+// ---------------------------------------------------------------------------
+// Command signature parsing & validation (up to 64 arguments)
+// ---------------------------------------------------------------------------
+
+#[repr(u32)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum IndirectArgType {
+    Draw = 0,
+    DrawIndexed = 1,
+    Dispatch = 2,
+    VertexBufferView = 3,
+    IndexBufferView = 4,
+    RootConstant = 5,
+    ConstantBufferView = 6,
+    ShaderResourceView = 7,
+    UnorderedAccessView = 8,
+    DispatchRays = 9,
+    DispatchMesh = 10,
+    IncrementingConstant = 11,
+}
+
+impl IndirectArgType {
+    pub const fn from_u32(v: u32) -> Option<Self> {
+        match v {
+            0 => Some(Self::Draw),
+            1 => Some(Self::DrawIndexed),
+            2 => Some(Self::Dispatch),
+            3 => Some(Self::VertexBufferView),
+            4 => Some(Self::IndexBufferView),
+            5 => Some(Self::RootConstant),
+            6 => Some(Self::ConstantBufferView),
+            7 => Some(Self::ShaderResourceView),
+            8 => Some(Self::UnorderedAccessView),
+            9 => Some(Self::DispatchRays),
+            10 => Some(Self::DispatchMesh),
+            11 => Some(Self::IncrementingConstant),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct IndirectArgDescInput {
+    pub typ: u32,
+    pub root_param_index: u32,
+    pub dest_offset_dwords: u32,
+    pub num_dwords: u32,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct IndirectPrefixArg {
+    pub typ: u32,
+    pub offset: u32,
+    pub size: u32,
+    pub root_param_index: u32,
+    pub dest_offset_dwords: u32,
+    pub num_dwords: u32,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct CommandSignatureLayout {
+    pub supported: bool,
+    pub reason: &'static str,
+    pub byte_stride: u32,
+    pub num_args: u32,
+    pub mesh_arg_index: u32,
+    pub mesh_offset: u32,
+    pub prefix_bytes: u32,
+    pub total_arg_bytes: u32,
+    pub simple: bool,
+    pub has_prefix_args: bool,
+    pub prefix_args: Vec<IndirectPrefixArg>,
+}
+
+fn reject_sig(byte_stride: u32, num_args: u32, reason: &'static str) -> CommandSignatureLayout {
+    CommandSignatureLayout {
+        supported: false,
+        reason,
+        byte_stride,
+        num_args,
+        ..CommandSignatureLayout::default()
+    }
+}
+
+pub fn analyze_command_signature(
+    args: &[IndirectArgDescInput],
+    byte_stride: u32,
+) -> CommandSignatureLayout {
+    let num_args = args.len() as u32;
+    if args.is_empty() {
+        return reject_sig(byte_stride, num_args, "no_arguments");
+    }
+    if byte_stride == 0 {
+        return reject_sig(byte_stride, num_args, "stride_zero");
+    }
+    if (byte_stride & 3) != 0 {
+        return reject_sig(byte_stride, num_args, "stride_not_multiple_of_4");
+    }
+    if args.len() > 64 {
+        return reject_sig(byte_stride, num_args, "too_many_arguments");
+    }
+
+    let mut mesh_count = 0u32;
+    let mut mesh_index = 0u32;
+    for (i, a) in args.iter().enumerate() {
+        if a.typ == IndirectArgType::DispatchMesh as u32 {
+            mesh_count += 1;
+            mesh_index = i as u32;
+        }
+    }
+    if mesh_count == 0 {
+        return reject_sig(byte_stride, num_args, "no_dispatch_mesh");
+    }
+    if mesh_count > 1 {
+        return reject_sig(byte_stride, num_args, "multiple_dispatch_mesh");
+    }
+    if mesh_index + 1 != num_args {
+        return reject_sig(byte_stride, num_args, "args_after_dispatch_mesh");
+    }
+
+    let mut prefix_args = Vec::with_capacity(mesh_index as usize);
+    let mut offset = 0u32;
+    for a in &args[..mesh_index as usize] {
+        let mut p = IndirectPrefixArg {
+            typ: a.typ,
+            offset,
+            size: 0,
+            root_param_index: a.root_param_index,
+            dest_offset_dwords: 0,
+            num_dwords: 0,
+        };
+        match IndirectArgType::from_u32(a.typ) {
+            Some(IndirectArgType::RootConstant) => {
+                if a.num_dwords == 0 || a.num_dwords > 64 {
+                    return reject_sig(byte_stride, num_args, "root_constant_invalid");
+                }
+                if a.dest_offset_dwords >= 64 || a.dest_offset_dwords > 64 - a.num_dwords {
+                    return reject_sig(byte_stride, num_args, "root_constant_range");
+                }
+                p.dest_offset_dwords = a.dest_offset_dwords;
+                p.num_dwords = a.num_dwords;
+                p.size = a.num_dwords * 4;
+            }
+            Some(
+                IndirectArgType::ConstantBufferView
+                | IndirectArgType::ShaderResourceView
+                | IndirectArgType::UnorderedAccessView,
+            ) => {
+                p.size = 8;
+            }
+            Some(IndirectArgType::VertexBufferView) => {
+                return reject_sig(byte_stride, num_args, "vertex_buffer_view_unsupported");
+            }
+            Some(IndirectArgType::IndexBufferView) => {
+                return reject_sig(byte_stride, num_args, "index_buffer_view_unsupported");
+            }
+            Some(IndirectArgType::Draw) => {
+                return reject_sig(byte_stride, num_args, "draw_prefix_unsupported");
+            }
+            Some(IndirectArgType::DrawIndexed) => {
+                return reject_sig(byte_stride, num_args, "draw_indexed_prefix_unsupported");
+            }
+            Some(IndirectArgType::Dispatch) => {
+                return reject_sig(byte_stride, num_args, "dispatch_prefix_unsupported");
+            }
+            Some(IndirectArgType::DispatchRays) => {
+                return reject_sig(byte_stride, num_args, "dispatch_rays_unsupported");
+            }
+            Some(IndirectArgType::IncrementingConstant) => {
+                return reject_sig(byte_stride, num_args, "incrementing_constant_unsupported");
+            }
+            Some(IndirectArgType::DispatchMesh) => {
+                return reject_sig(byte_stride, num_args, "multiple_dispatch_mesh");
+            }
+            None => {
+                return reject_sig(byte_stride, num_args, "unknown_arg_type_unsupported");
+            }
+        }
+        let Some(next) = offset.checked_add(p.size) else {
+            return reject_sig(byte_stride, num_args, "offsets_overflow");
+        };
+        if next > byte_stride {
+            return reject_sig(byte_stride, num_args, "stride_too_small");
+        }
+        offset = next;
+        prefix_args.push(p);
+    }
+
+    let Some(total_arg_bytes) = offset.checked_add(12) else {
+        return reject_sig(byte_stride, num_args, "offsets_overflow");
+    };
+    if total_arg_bytes > byte_stride {
+        return reject_sig(byte_stride, num_args, "stride_too_small");
+    }
+
+    let has_prefix_args = !prefix_args.is_empty();
+    let simple = mesh_index == 0 && offset == 0 && total_arg_bytes == 12 && byte_stride == 12;
+    CommandSignatureLayout {
+        supported: true,
+        reason: "ok",
+        byte_stride,
+        num_args,
+        mesh_arg_index: mesh_index,
+        mesh_offset: offset,
+        prefix_bytes: offset,
+        total_arg_bytes,
+        simple,
+        has_prefix_args,
+        prefix_args,
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct RootParamSigInfo {
+    pub typ: u32,
+    pub num_dwords: u32,
+}
+
+pub fn validate_prefix_args_against_root_params(
+    layout: &CommandSignatureLayout,
+    params: &[RootParamSigInfo],
+) -> &'static str {
+    for p in &layout.prefix_args {
+        let idx = p.root_param_index as usize;
+        if idx >= params.len() {
+            return "root_param_out_of_range";
+        }
+        let rp = params[idx];
+        match IndirectArgType::from_u32(p.typ) {
+            Some(IndirectArgType::RootConstant) => {
+                if rp.typ != 1 {
+                    return "root_constant_param_mismatch";
+                }
+                if p.dest_offset_dwords > rp.num_dwords
+                    || p.num_dwords > rp.num_dwords - p.dest_offset_dwords
+                {
+                    return "root_constant_range";
+                }
+            }
+            Some(IndirectArgType::ConstantBufferView) => {
+                if rp.typ != 2 {
+                    return "cbv_param_mismatch";
+                }
+            }
+            Some(IndirectArgType::ShaderResourceView) => {
+                if rp.typ != 3 {
+                    return "srv_param_mismatch";
+                }
+            }
+            Some(IndirectArgType::UnorderedAccessView) => {
+                if rp.typ != 4 {
+                    return "uav_param_mismatch";
+                }
+            }
+            _ => return "unsupported_prefix_kind",
+        }
+    }
+    "ok"
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct IndirectBatchRange {
+    pub ok: bool,
+    pub reason: &'static str,
+    pub total_bytes: u64,
+}
+
+pub fn compute_indirect_batch_range(
+    args_offset: u64,
+    max_command_count: u32,
+    byte_stride: u32,
+    buffer_bytes: u64,
+) -> IndirectBatchRange {
+    if max_command_count == 0 {
+        return IndirectBatchRange {
+            ok: true,
+            reason: "ok",
+            total_bytes: 0,
+        };
+    }
+    if byte_stride == 0 {
+        return IndirectBatchRange {
+            ok: false,
+            reason: "stride_zero",
+            total_bytes: 0,
+        };
+    }
+    let Some(span) = u64::from(max_command_count).checked_mul(u64::from(byte_stride)) else {
+        return IndirectBatchRange {
+            ok: false,
+            reason: "args_range_overflow",
+            total_bytes: 0,
+        };
+    };
+    let Some(end) = args_offset.checked_add(span) else {
+        return IndirectBatchRange {
+            ok: false,
+            reason: "args_range_overflow",
+            total_bytes: 0,
+        };
+    };
+    if end > buffer_bytes {
+        return IndirectBatchRange {
+            ok: false,
+            reason: "args_out_of_range",
+            total_bytes: 0,
+        };
+    }
+    IndirectBatchRange {
+        ok: true,
+        reason: "ok",
+        total_bytes: span,
+    }
+}
+
+pub fn count_prep_chunk_groups(
+    remaining_commands: u32,
+    threads_per_group: u32,
+    max_groups_per_dispatch: u32,
+) -> u32 {
+    if remaining_commands == 0 || threads_per_group == 0 || max_groups_per_dispatch == 0 {
+        return 0;
+    }
+    let groups = u64::from(remaining_commands).div_ceil(u64::from(threads_per_group));
+    groups.min(u64::from(max_groups_per_dispatch)) as u32
+}
+
+pub fn indirect_norm_range(max_command_count: u32, byte_stride: u32, capacity: u64) -> Option<u64> {
+    if byte_stride == 0 {
+        return None;
+    }
+    if max_command_count == 0 {
+        return Some(0);
+    }
+    let bytes = u64::from(max_command_count).checked_mul(u64::from(byte_stride))?;
+    if bytes > capacity {
+        return None;
+    }
+    Some(bytes)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn command_signature_validates_17_64_and_65_args() {
+        // 17 args (16 root constants + DISPATCH_MESH)
+        let mut args17: Vec<IndirectArgDescInput> = (0..16)
+            .map(|i| IndirectArgDescInput {
+                typ: IndirectArgType::RootConstant as u32,
+                root_param_index: i,
+                dest_offset_dwords: 0,
+                num_dwords: 1,
+            })
+            .collect();
+        args17.push(IndirectArgDescInput {
+            typ: IndirectArgType::DispatchMesh as u32,
+            ..Default::default()
+        });
+        let l17 = analyze_command_signature(&args17, 16 * 4 + 12);
+        assert!(l17.supported, "17 args should be supported: {}", l17.reason);
+        assert_eq!(l17.prefix_args.len(), 16);
+        assert_eq!(l17.mesh_offset, 64);
+
+        // 64 args (63 root constants + DISPATCH_MESH)
+        let mut args64: Vec<IndirectArgDescInput> = (0..63)
+            .map(|i| IndirectArgDescInput {
+                typ: IndirectArgType::RootConstant as u32,
+                root_param_index: i,
+                dest_offset_dwords: 0,
+                num_dwords: 1,
+            })
+            .collect();
+        args64.push(IndirectArgDescInput {
+            typ: IndirectArgType::DispatchMesh as u32,
+            ..Default::default()
+        });
+        let l64 = analyze_command_signature(&args64, 63 * 4 + 12);
+        assert!(l64.supported, "64 args should be supported: {}", l64.reason);
+        assert_eq!(l64.prefix_args.len(), 63);
+        assert_eq!(l64.mesh_offset, 252);
+
+        // 65 args (rejected)
+        let mut args65 = args64;
+        args65.insert(
+            0,
+            IndirectArgDescInput {
+                typ: IndirectArgType::RootConstant as u32,
+                root_param_index: 0,
+                dest_offset_dwords: 0,
+                num_dwords: 1,
+            },
+        );
+        let l65 = analyze_command_signature(&args65, 64 * 4 + 12);
+        assert!(!l65.supported);
+        assert_eq!(l65.reason, "too_many_arguments");
+    }
+
+    #[test]
+    fn command_signature_rejects_args_after_dispatch_mesh_and_bad_prefixes() {
+        let args = [
+            IndirectArgDescInput {
+                typ: IndirectArgType::DispatchMesh as u32,
+                ..Default::default()
+            },
+            IndirectArgDescInput {
+                typ: IndirectArgType::RootConstant as u32,
+                root_param_index: 0,
+                dest_offset_dwords: 0,
+                num_dwords: 1,
+            },
+        ];
+        let l = analyze_command_signature(&args, 16);
+        assert!(!l.supported);
+        assert_eq!(l.reason, "args_after_dispatch_mesh");
+
+        let cbv_args = [
+            IndirectArgDescInput {
+                typ: IndirectArgType::ConstantBufferView as u32,
+                root_param_index: 1,
+                ..Default::default()
+            },
+            IndirectArgDescInput {
+                typ: IndirectArgType::DispatchMesh as u32,
+                ..Default::default()
+            },
+        ];
+        let lcbv = analyze_command_signature(&cbv_args, 20);
+        assert!(lcbv.supported);
+        let params_ok = [
+            RootParamSigInfo { typ: 0, num_dwords: 0 },
+            RootParamSigInfo { typ: 2, num_dwords: 0 },
+        ];
+        assert_eq!(validate_prefix_args_against_root_params(&lcbv, &params_ok), "ok");
+        let params_bad = [
+            RootParamSigInfo { typ: 0, num_dwords: 0 },
+            RootParamSigInfo { typ: 3, num_dwords: 0 },
+        ];
+        assert_eq!(
+            validate_prefix_args_against_root_params(&lcbv, &params_bad),
+            "cbv_param_mismatch"
+        );
+    }
+
+    #[test]
+    fn indirect_batch_range_checks_overflow_and_bounds() {
+        assert!(compute_indirect_batch_range(16, 4, 12, 64).ok);
+        assert!(!compute_indirect_batch_range(16, 5, 12, 64).ok);
+        assert_eq!(
+            compute_indirect_batch_range(u64::MAX - 4, 1, 12, u64::MAX).reason,
+            "args_range_overflow"
+        );
+    }
+
+    #[test]
+    fn variant_selection_handles_fast_auto_fast_and_fallback() {
+        assert_eq!(
+            choose_variant_for_pso(true, false, false, true, true, true),
+            VariantChoice::Fast
+        );
+        assert_eq!(
+            choose_variant_for_pso(true, false, false, false, true, true),
+            VariantChoice::Fallback
+        );
+        assert_eq!(
+            choose_variant_for_pso(true, true, true, true, true, true),
+            VariantChoice::Fallback
+        );
+        assert_eq!(
+            choose_variant_for_pso(true, true, false, false, false, true),
+            VariantChoice::Fallback
+        );
+        assert_eq!(
+            choose_variant_for_pso(false, false, false, false, false, false),
+            VariantChoice::None
+        );
+        assert!(auto_fast_policy_from_env(None));
+        assert!(auto_fast_policy_from_env(Some("")));
+        assert!(auto_fast_policy_from_env(Some("1")));
+        assert!(!auto_fast_policy_from_env(Some("0")));
+    }
+
+    #[test]
+    fn validate_auto_fast_direct_and_compacted_and_nan_free_guard() {
+        // max_verts=64, max_prims=126, R16 => idx_bytes=756, r16_limit=1024
+        let idx_bytes = 126u64 * 3 * 2;
+        let max_groups = 1024u32;
+        let idx_region = ((u64::from(max_groups) * idx_bytes + 255) & !255) as u32;
+        let base = FastCheckInput {
+            convert_ok: true,
+            computed_layout_hash: 0x1234,
+            meta_layout_hash: 0x1234,
+            computed_ms_hash: 0x5678,
+            computed_root_sig_hash: 0x9ABC,
+            meta_parsed: true,
+            parsed_num_threads_x: 128,
+            parsed_num_threads_y: 1,
+            parsed_num_threads_z: 1,
+            parsed_max_verts: 64,
+            parsed_max_prims: 126,
+            parsed_output_topology: 3,
+            meta_bundle_crc32: 0xAABB_CCDD,
+            artifact_crc32: 0xAABB_CCDD,
+            fast_available: true,
+            fast_index_only: true,
+            fast_max_verts: 64,
+            fast_max_prims: 126,
+            fast_vertex_bytes: 0,
+            fast_max_groups: max_groups,
+            fast_idx_region: idx_region,
+            fast_num_threads_x: 128,
+            fast_num_threads_y: 1,
+            fast_num_threads_z: 1,
+            fast_cs_size: 1000,
+            fast_vs_size: 500,
+            actual_cs_size: 1000,
+            actual_vs_size: 500,
+            fast_index_size: 2,
+            fast_index_r16: true,
+            fast_compacted: false,
+            fast_flags: VARIANT_FLAG_AVAILABLE
+                | VARIANT_FLAG_INDEX_ONLY
+                | VARIANT_FLAG_NAN_SANITIZED
+                | VARIANT_FLAG_INDEX_R16,
+            fast_nan_sanitized: true,
+            ..Default::default()
+        };
+        assert_eq!(validate_auto_fast_variant(&base), FastReject::None);
+
+        let mut compacted = base.clone();
+        compacted.fast_compacted = true;
+        compacted.fast_flags |= VARIANT_FLAG_COMPACTED;
+        assert_eq!(validate_auto_fast_variant(&compacted), FastReject::None);
+
+        let mut nan_free = base;
+        nan_free.fast_nan_free_fast = true;
+        nan_free.fast_flags |= VARIANT_FLAG_NAN_FREE_FAST;
+        assert_eq!(
+            validate_auto_fast_variant(&nan_free),
+            FastReject::NanFreeFastNotTrusted
+        );
+    }
+
+    #[test]
+    fn validate_fallback_accepts_line_and_as_flags() {
+        let fb = FallbackCheckInput {
+            convert_ok: true,
+            meta_layout_hash: 0x42,
+            computed_layout_hash: 0x42,
+            fallback_available: true,
+            fallback_max_verts: 64,
+            fallback_max_prims: 64,
+            fallback_vertex_bytes: 32,
+            fallback_max_groups: 16,
+            fallback_idx_region: 16 * 64 * 8,
+            fallback_num_threads_x: 64,
+            fallback_num_threads_y: 1,
+            fallback_num_threads_z: 1,
+            fallback_cs_size: 2048,
+            fallback_vs_size: 1024,
+            actual_cs_size: 2048,
+            actual_vs_size: 1024,
+            meta_parsed: true,
+            parsed_max_verts: 64,
+            parsed_max_prims: 64,
+            parsed_num_threads_x: 64,
+            parsed_num_threads_y: 1,
+            parsed_num_threads_z: 1,
+            parsed_output_topology: 2, // LINE
+            fallback_flags: VARIANT_FLAG_AVAILABLE
+                | VARIANT_FLAG_NAN_SANITIZED
+                | VARIANT_FLAG_AMPLIFICATION,
+            ..Default::default()
+        };
+        assert_eq!(validate_fallback_variant(&fb), FastReject::None);
+    }
+
+    #[test]
+    fn upload_slot_token_lifecycle() {
+        let mut pending = vec![0u64; 4];
+        let mut owner = vec![0u64; 4];
+        let mut counter = 0u64;
+        let r1 = next_upload_reservation_id(&mut counter);
+        reserve_upload_slot(1, r1, &mut pending, &mut owner);
+        assert!(!upload_slot_free_for_reserve(pending[1], 100));
+        assert!(!release_reserved_upload_slot(1, r1 + 1, &mut pending, &mut owner));
+        assert!(assign_upload_slot_execution(1, r1, 5, &mut pending, &owner));
+        assert!(!upload_slot_free_for_reserve(pending[1], 4));
+        assert!(upload_slot_free_for_reserve(pending[1], 5));
+        let r2 = next_upload_reservation_id(&mut counter);
+        reserve_upload_slot(1, r2, &mut pending, &mut owner);
+        assert!(release_reserved_upload_slot(1, r2, &mut pending, &mut owner));
+        assert_eq!(pending[1], 0);
+    }
+}

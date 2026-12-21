@@ -1,0 +1,3961 @@
+//! Core Mesh/Amplification Shader emulation engine.
+//!
+//! Mirrors `refs/mesh-hybrid-cpp/src/proxy/emu.cpp`:
+//! - `handle_create_mesh_pipeline_state` (stand-in PSO cache, `pipeline_lib.bin`
+//!   -> `pso_cache.bin` v2 -> cold compile, lazy FALLBACK)
+//! - `handle_dispatch_mesh` (`MS` `FAST_R16_DIRECT`/`FAST_R16_COMPACTED`/`FALLBACK`,
+//!   `AS + MS`, `LINE` topology, dirty-tracking)
+//! - `handle_execute_indirect_mesh` (up to 64 args, `pCountBuffer` GPU pre-pass,
+//!   prefix args, multi-queue fail-safe)
+//! - `flush_emu_state_if_active`, `on_cl_reset`, `handle_execute_command_lists`
+
+use core::ffi::c_void;
+use core::mem::size_of;
+use core::ptr;
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Mutex, OnceLock, RwLock};
+
+use mh_abi::hash::{compute_layout_hash, fnv1a64, sha256_u64, LayoutKey, LAYOUT_POLICY_NEEDS_LOWER16};
+use mh_abi::pipeline_lib::make_pipeline_key;
+use mh_abi::pso_cache::{compute_gfx_aux_hash, is_safe_pod_gfx_subobject, PsoStage};
+use mh_abi::registry::{
+    is_fallback_required, MregClassification, MregFlags, MregOutputTopology, ResolveReasonBits,
+    CONVERT_ABI_CURRENT,
+};
+use mh_d3d12_raw::guids::{
+    IID_ID3D12_COMMAND_SIGNATURE, IID_ID3D12_DEVICE, IID_ID3D12_FENCE,
+    IID_ID3D12_PIPELINE_STATE, IID_ID3D12_ROOT_SIGNATURE,
+};
+use mh_d3d12_raw::types::{
+    D3D12CachedPipelineState, D3D12CommandSignatureDesc, D3D12ComputePipelineStateDesc,
+    D3D12GpuDescriptorHandle, D3D12GpuVirtualAddress, D3D12HeapFlags, D3D12HeapProperties,
+    D3D12HeapType, D3D12IndexBufferView, D3D12IndirectArgConstant,
+    D3D12IndirectArgRootDescriptor, D3D12IndirectArgumentDesc, D3D12IndirectArgumentDescUnion,
+    D3D12PipelineStateStreamDesc, D3D12PrimitiveTopology, D3D12Range, D3D12ResourceBarrier,
+    D3D12ResourceBarrierUnion, D3D12ResourceDesc, D3D12ResourceFlags, D3D12ResourceStates,
+    D3D12ResourceTransitionBarrier, D3D12ResourceUavBarrier, D3D12RootConstants,
+    D3D12RootDescriptor1, D3D12RootParameter1, D3D12RootParameter1Union,
+    D3D12RootSignatureDesc1, D3D12ShaderBytecode, D3D12VersionedRootSignatureDesc,
+    D3D12VersionedRootSignatureDescUnion, D3D12_FENCE_FLAG_NONE, D3D12_HEAP_TYPE_DEFAULT,
+    D3D12_HEAP_TYPE_READBACK, D3D12_HEAP_TYPE_UPLOAD, D3D12_INDIRECT_ARGUMENT_TYPE_CONSTANT,
+    D3D12_INDIRECT_ARGUMENT_TYPE_CONSTANT_BUFFER_VIEW, D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH,
+    D3D12_INDIRECT_ARGUMENT_TYPE_DRAW_INDEXED,
+    D3D12_INDIRECT_ARGUMENT_TYPE_SHADER_RESOURCE_VIEW,
+    D3D12_INDIRECT_ARGUMENT_TYPE_UNORDERED_ACCESS_VIEW,
+    D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_AS, D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_CACHED_PSO,
+    D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_MS,
+    D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PRIMITIVE_TOPOLOGY,
+    D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PS, D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_ROOT_SIGNATURE,
+    D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_VS, D3D12_PRIMITIVE_TOPOLOGY_TYPE_LINE,
+    D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+    D3D12_RESOURCE_BARRIER_FLAG_NONE, D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
+    D3D12_RESOURCE_BARRIER_TYPE_UAV, D3D12_RESOURCE_DIMENSION_BUFFER,
+    D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_FLAG_NONE,
+    D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST,
+    D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_GENERIC_READ,
+    D3D12_RESOURCE_STATE_INDEX_BUFFER, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT,
+    D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+    D3D12_ROOT_DESCRIPTOR_FLAG_DATA_VOLATILE, D3D12_ROOT_DESCRIPTOR_FLAG_NONE,
+    D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS, D3D12_ROOT_PARAMETER_TYPE_SRV,
+    D3D12_ROOT_PARAMETER_TYPE_UAV, D3D12_ROOT_SIGNATURE_FLAG_NONE, D3D12_SHADER_VISIBILITY_ALL,
+    D3D_PRIMITIVE_TOPOLOGY_LINELIST, D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST,
+    D3D_ROOT_SIGNATURE_VERSION_1_1, DXGI_FORMAT_R16_UINT, DXGI_FORMAT_R32_UINT, E_FAIL,
+    E_INVALIDARG,
+};
+use mh_d3d12_raw::vtables::{
+    ID3D12CommandList, ID3D12CommandQueue, ID3D12CommandSignature, ID3D12Device, ID3D12Device2,
+    ID3D12Fence, ID3D12GraphicsCommandList, ID3D12GraphicsCommandList6, ID3D12PipelineState,
+    ID3D12Resource, ID3D12RootSignature, ID3DBlob,
+};
+use mh_d3d12_raw::{ComPtr, DxcSession, RealD3D12, GUID, HRESULT};
+use mh_dxil::dxbc::{null_vs_bytecode, shader_needs_native16};
+use mh_dxil::meta::{
+    extract_ms_meta_from_dxbc, MsMeta, K_AS_DISPATCH_ARGS_OFFSET, K_AS_HEADER_OFFSET,
+    K_DRAW_ARGS_OFFSET, K_INDIRECT_COUNT_OFFSET, K_MAX_FAST_GROUPS, K_META_HEADER_SIZE,
+    K_META_MAGIC, K_META_VERSION, K_SCRATCH_CAP, K_SCRATCH_TOTAL,
+    VARIANT_FLAG_AVAILABLE, VARIANT_FLAG_COMPACTED, VARIANT_FLAG_INDEX_ONLY,
+    VARIANT_FLAG_INDEX_R16, VARIANT_FLAG_NAN_FREE_FAST, VARIANT_FLAG_NAN_SANITIZED,
+};
+
+use crate::cache::{
+    auto_fast_enabled, cached_bundle_exists, capture_log, capture_pso, convert_or_load_bundle,
+    get_paths, get_pipeline_library_ptr, get_pso_cache_state, global_registry,
+    init_pso_cache_locked, lookup_cached_pso, lower_ps_if_needed, write_failure_json,
+    write_gfx_state_sidecar_if_missing, ConvertBundleRequest,
+};
+use crate::logic::{
+    analyze_command_signature, choose_variant_for_pso, compute_chunk_dims,
+    compute_indirect_batch_range, count_prep_chunk_groups, indirect_norm_range,
+    make_dispatch_key, next_upload_reservation_id, release_reserved_upload_slot,
+    reserve_upload_slot, assign_upload_slot_execution, upload_slot_free_for_reserve,
+    valid_bytecode_length, validate_auto_fast_variant, validate_fallback_variant,
+    validate_fast_variant, validate_prefix_args_against_root_params, CommandSignatureLayout,
+    DispatchArgPattern, DispatchPattern, DispatchVbPattern, FallbackCheckInput, FastCheckInput,
+    FastReject, IndirectArgDescInput, IndirectArgType, RootParamSigInfo, UploadSlotRef,
+    VariantChoice,
+};
+use crate::root_sig::{ensure_rs_variants, get_rs_info, RsParamLayout};
+use crate::stream::{AlignedStreamBuf, StreamView};
+use crate::track::{any_emu_active, find_cl_state, get_cl_state, set_emu_active, BindState, ClState, RootArg};
+
+// ---------------------------------------------------------------------------
+// Constants
+// ---------------------------------------------------------------------------
+const UPLOAD_SLOTS: u32 = 4096;
+const EMU_OFF_DWORDS: u32 = 3;
+const MAX_INDIRECT_COMMANDS: u32 = 4096;
+const MAX_INDIRECT_RECORD_STRIDE: u32 = 512;
+const INDIRECT_NORM_BYTES: u64 = (MAX_INDIRECT_COMMANDS as u64) * (MAX_INDIRECT_RECORD_STRIDE as u64);
+const INDIRECT_DRAW_REC_BYTES: u64 = 1024;
+const INDIRECT_COUNT_THREADS: u32 = 64;
+const INDIRECT_COUNT_MAX_GROUPS: u32 = 65535;
+const DRAW_INDEXED_ARG_BYTES: u64 = 20;
+
+const K_SCRATCH_READ: D3D12ResourceStates = D3D12_RESOURCE_STATE_INDEX_BUFFER
+    | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE
+    | D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT
+    | D3D12_RESOURCE_STATE_COPY_SOURCE;
+
+const K_NORM_READ_STATE: D3D12ResourceStates =
+    D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT | D3D12_RESOURCE_STATE_COPY_SOURCE;
+
+// ---------------------------------------------------------------------------
+// Unhooked COM callback tables supplied by `mh-proxy`
+// ---------------------------------------------------------------------------
+pub type FnCreateComputePso = unsafe extern "system" fn(
+    *mut ID3D12Device,
+    *const D3D12ComputePipelineStateDesc,
+    *const GUID,
+    *mut *mut c_void,
+) -> HRESULT;
+pub type FnCreateGfxPso = unsafe extern "system" fn(
+    *mut ID3D12Device2,
+    *const D3D12PipelineStateStreamDesc,
+    *const GUID,
+    *mut *mut c_void,
+) -> HRESULT;
+pub type FnCreateBuffer = unsafe extern "system" fn(
+    *mut ID3D12Device,
+    D3D12HeapType,
+    u64,
+    D3D12ResourceFlags,
+    D3D12ResourceStates,
+    *mut *mut ID3D12Resource,
+) -> HRESULT;
+pub type FnCreateRootSignature = unsafe extern "system" fn(
+    *mut ID3D12Device,
+    u32,
+    *const c_void,
+    usize,
+    *const GUID,
+    *mut *mut c_void,
+) -> HRESULT;
+pub type FnCreateCommandSignature = unsafe extern "system" fn(
+    *mut ID3D12Device,
+    *const D3D12CommandSignatureDesc,
+    *mut ID3D12RootSignature,
+    *const GUID,
+    *mut *mut c_void,
+) -> HRESULT;
+
+#[derive(Clone, Copy, Default)]
+pub struct EmuDeviceOps {
+    pub create_compute_pso: Option<FnCreateComputePso>,
+    pub create_gfx_pso: Option<FnCreateGfxPso>,
+    pub create_buffer: Option<FnCreateBuffer>,
+    pub create_root_signature: Option<FnCreateRootSignature>,
+    pub create_command_signature: Option<FnCreateCommandSignature>,
+}
+
+#[derive(Clone, Copy, Default)]
+pub struct EmuClOps {
+    pub resource_barrier:
+        Option<unsafe extern "system" fn(*mut ID3D12GraphicsCommandList, u32, *const D3D12ResourceBarrier)>,
+    pub set_pipeline_state:
+        Option<unsafe extern "system" fn(*mut ID3D12GraphicsCommandList, *mut c_void)>,
+    pub set_compute_rs:
+        Option<unsafe extern "system" fn(*mut ID3D12GraphicsCommandList, *mut c_void)>,
+    pub set_graphics_rs:
+        Option<unsafe extern "system" fn(*mut ID3D12GraphicsCommandList, *mut c_void)>,
+    pub set_compute_table:
+        Option<unsafe extern "system" fn(*mut ID3D12GraphicsCommandList, u32, D3D12GpuDescriptorHandle)>,
+    pub set_graphics_table:
+        Option<unsafe extern "system" fn(*mut ID3D12GraphicsCommandList, u32, D3D12GpuDescriptorHandle)>,
+    pub set_compute_consts:
+        Option<unsafe extern "system" fn(*mut ID3D12GraphicsCommandList, u32, u32, *const c_void, u32)>,
+    pub set_graphics_consts:
+        Option<unsafe extern "system" fn(*mut ID3D12GraphicsCommandList, u32, u32, *const c_void, u32)>,
+    pub set_compute_cbv:
+        Option<unsafe extern "system" fn(*mut ID3D12GraphicsCommandList, u32, D3D12GpuVirtualAddress)>,
+    pub set_graphics_cbv:
+        Option<unsafe extern "system" fn(*mut ID3D12GraphicsCommandList, u32, D3D12GpuVirtualAddress)>,
+    pub set_compute_srv:
+        Option<unsafe extern "system" fn(*mut ID3D12GraphicsCommandList, u32, D3D12GpuVirtualAddress)>,
+    pub set_graphics_srv:
+        Option<unsafe extern "system" fn(*mut ID3D12GraphicsCommandList, u32, D3D12GpuVirtualAddress)>,
+    pub set_compute_uav:
+        Option<unsafe extern "system" fn(*mut ID3D12GraphicsCommandList, u32, D3D12GpuVirtualAddress)>,
+    pub set_graphics_uav:
+        Option<unsafe extern "system" fn(*mut ID3D12GraphicsCommandList, u32, D3D12GpuVirtualAddress)>,
+    pub ia_set_index_buffer:
+        Option<unsafe extern "system" fn(*mut ID3D12GraphicsCommandList, *const D3D12IndexBufferView)>,
+    pub ia_set_primitive_topology:
+        Option<unsafe extern "system" fn(*mut ID3D12GraphicsCommandList, D3D12PrimitiveTopology)>,
+    pub dispatch:
+        Option<unsafe extern "system" fn(*mut ID3D12GraphicsCommandList, u32, u32, u32)>,
+    pub draw_indexed_instanced:
+        Option<unsafe extern "system" fn(*mut ID3D12GraphicsCommandList, u32, u32, u32, i32, u32)>,
+    pub execute_indirect: Option<
+        unsafe extern "system" fn(
+            *mut ID3D12GraphicsCommandList,
+            *mut c_void,
+            u32,
+            *mut c_void,
+            u64,
+            *mut c_void,
+            u64,
+        ),
+    >,
+    pub copy_buffer_region: Option<
+        unsafe extern "system" fn(*mut ID3D12GraphicsCommandList, *mut c_void, u64, *mut c_void, u64, u64),
+    >,
+    pub create_buffer: Option<FnCreateBuffer>,
+    pub create_command_signature: Option<FnCreateCommandSignature>,
+    pub create_compute_pso: Option<FnCreateComputePso>,
+    pub create_gfx_pso: Option<FnCreateGfxPso>,
+    pub create_root_signature: Option<FnCreateRootSignature>,
+}
+
+pub type PfnQueueExecuteCommandLists =
+    unsafe extern "system" fn(*mut ID3D12CommandQueue, u32, *const *mut ID3D12CommandList);
+
+// ---------------------------------------------------------------------------
+// Global device capability state
+// ---------------------------------------------------------------------------
+fn native16_map() -> &'static RwLock<HashMap<usize, bool>> {
+    static M: OnceLock<RwLock<HashMap<usize, bool>>> = OnceLock::new();
+    M.get_or_init(|| RwLock::new(HashMap::new()))
+}
+
+pub fn set_device_native16(dev: *mut ID3D12Device, supported: bool) {
+    if dev.is_null() {
+        return;
+    }
+    if let Ok(mut g) = native16_map().write() {
+        g.insert(dev as usize, supported);
+    }
+}
+
+pub fn get_device_native16(dev: *mut ID3D12Device) -> bool {
+    if dev.is_null() {
+        return false;
+    }
+    native16_map()
+        .read()
+        .ok()
+        .and_then(|g| g.get(&(dev as usize)).copied())
+        .unwrap_or(false)
+}
+
+/// Preloads `pipeline_lib.bin` and `pso_cache.bin` v2 into RAM on device creation.
+///
+/// # Safety
+/// `dev` must be a valid live `ID3D12Device*`.
+pub unsafe fn on_device_created(dev: *mut ID3D12Device) {
+    if dev.is_null() {
+        return;
+    }
+    if let Some(cell) = get_pso_cache_state(dev as usize) {
+        if let Ok(mut g) = cell.lock() {
+            // SAFETY: Caller guarantees `dev` is a live `ID3D12Device*`.
+            unsafe { init_pso_cache_locked(dev, &mut g) };
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// EmuPso & global O(1) stand-in lookup
+// ---------------------------------------------------------------------------
+#[derive(Default)]
+struct VariantInfo {
+    available: bool,
+    cs: Option<ComPtr<ID3D12PipelineState>>,
+    gfx: Option<ComPtr<ID3D12PipelineState>>,
+    max_prims: u32,
+    max_groups: u32,
+    idx_region: u32,
+    compacted: bool,
+    index_r16: bool,
+}
+
+struct DeferredFallback {
+    attempted: bool,
+    dev: *mut ID3D12Device2,
+    compute_rs: *mut ID3D12RootSignature,
+    base_stream: AlignedStreamBuf,
+    ps_bytes: Vec<u8>,
+    cs_bytes: Vec<u8>,
+    vs_bytes: Vec<u8>,
+    layout_hash: u64,
+    bundle_crc: u32,
+    max_prims: u32,
+    max_groups: u32,
+    idx_region: u32,
+    gfx_aux_hash: u64,
+    pod_safe: bool,
+    is_line: bool,
+}
+
+struct EmuPso {
+    layout_hash: u64,
+    mesh_group_id: u64,
+    ms_hash64: u64,
+    root_sig_hash64: u64,
+    has_entry: bool,
+    entry_index_size: u32,
+    entry_uvi_size: u32,
+    rejected: bool,
+    auto_fast: bool,
+    has_as: bool,
+    is_line: bool,
+    game_rs: usize,
+    gfx_rs: *mut ID3D12RootSignature,
+    compute_rs: *mut ID3D12RootSignature,
+    rs_params: Vec<RsParamLayout>,
+    emu_uav: i32,
+    emu_srv: i32,
+    emu_args: i32,
+    emu_off: i32,
+    as_cs_pso: Option<ComPtr<ID3D12PipelineState>>,
+    fast: VariantInfo,
+    fallback: VariantInfo,
+    deferred_fallback: Option<DeferredFallback>,
+}
+
+// SAFETY: Always accessed behind `Mutex<EmuPso>` inside process-lifetime leaked memory.
+unsafe impl Send for EmuPso {}
+// SAFETY: Always accessed behind `Mutex<EmuPso>` inside process-lifetime leaked memory.
+unsafe impl Sync for EmuPso {}
+
+type PsoMap = RwLock<HashMap<usize, &'static Mutex<EmuPso>>>;
+
+fn pso_map() -> &'static PsoMap {
+    static M: OnceLock<&'static PsoMap> = OnceLock::new();
+    M.get_or_init(|| Box::leak(Box::new(RwLock::new(HashMap::new()))))
+}
+
+fn find_emu_pso(pso: usize) -> Option<&'static Mutex<EmuPso>> {
+    if pso == 0 {
+        return None;
+    }
+    pso_map().read().ok()?.get(&pso).copied()
+}
+
+/// O(1) check whether a COM `ID3D12PipelineState*` is a stand-in created by `mh-emu`.
+#[inline]
+pub fn is_emu_pso(pso: *mut c_void) -> bool {
+    if pso.is_null() {
+        return false;
+    }
+    find_emu_pso(pso as usize).is_some()
+}
+
+// ---------------------------------------------------------------------------
+// Command signatures with DISPATCH_MESH
+// ---------------------------------------------------------------------------
+#[derive(Clone, Debug)]
+struct MeshSigInfo {
+    root_sig: usize,
+    layout: CommandSignatureLayout,
+}
+
+fn sig_map() -> &'static RwLock<HashMap<usize, MeshSigInfo>> {
+    static M: OnceLock<RwLock<HashMap<usize, MeshSigInfo>>> = OnceLock::new();
+    M.get_or_init(|| RwLock::new(HashMap::new()))
+}
+
+/// Records or clears a command signature pointer for `ExecuteIndirect(DISPATCH_MESH)`.
+///
+/// # Safety
+/// If `desc` is non-null, `desc.p_argument_descs` must have at least `min(num_argument_descs, 64)` entries.
+pub unsafe fn register_command_signature(
+    sig: *mut c_void,
+    desc: *const D3D12CommandSignatureDesc,
+    root_sig: *mut c_void,
+    mesh: bool,
+) {
+    if sig.is_null() {
+        return;
+    }
+    let key = sig as usize;
+    if !mesh {
+        if let Ok(mut g) = sig_map().write() {
+            g.remove(&key);
+        }
+        return;
+    }
+    let mut layout = CommandSignatureLayout {
+        supported: false,
+        reason: "null_desc",
+        ..CommandSignatureLayout::default()
+    };
+    if !desc.is_null() {
+        // SAFETY: Caller guarantees `desc` is readable.
+        let d = unsafe { &*desc };
+        let n = d.num_argument_descs as usize;
+        if n > 0 && n <= 64 && !d.p_argument_descs.is_null() {
+            // SAFETY: Bounded to `<= 64` readable entries.
+            let slice = unsafe { core::slice::from_raw_parts(d.p_argument_descs, n) };
+            let mut inputs = Vec::with_capacity(n);
+            for a in slice {
+                let mut inp = IndirectArgDescInput {
+                    typ: a.typ,
+                    ..Default::default()
+                };
+                match a.typ {
+                    D3D12_INDIRECT_ARGUMENT_TYPE_CONSTANT => {
+                        // SAFETY: Union variant matches `CONSTANT`.
+                        let c = unsafe { a.data.constant };
+                        inp.root_param_index = c.root_parameter_index;
+                        inp.dest_offset_dwords = c.dest_offset_in_32bit_values;
+                        inp.num_dwords = c.num_32bit_values_to_set;
+                    }
+                    D3D12_INDIRECT_ARGUMENT_TYPE_CONSTANT_BUFFER_VIEW => {
+                        // SAFETY: Union variant matches `CBV`.
+                        inp.root_param_index = unsafe { a.data.constant_buffer_view.root_parameter_index };
+                    }
+                    D3D12_INDIRECT_ARGUMENT_TYPE_SHADER_RESOURCE_VIEW => {
+                        // SAFETY: Union variant matches `SRV`.
+                        inp.root_param_index = unsafe { a.data.shader_resource_view.root_parameter_index };
+                    }
+                    D3D12_INDIRECT_ARGUMENT_TYPE_UNORDERED_ACCESS_VIEW => {
+                        // SAFETY: Union variant matches `UAV`.
+                        inp.root_param_index = unsafe { a.data.unordered_access_view.root_parameter_index };
+                    }
+                    _ => {}
+                }
+                inputs.push(inp);
+            }
+            layout = analyze_command_signature(&inputs, d.byte_stride);
+        } else if n > 64 {
+            layout.reason = "too_many_arguments";
+        }
+    }
+    if let Ok(mut g) = sig_map().write() {
+        if g.len() >= 4096 && !g.contains_key(&key) {
+            g.clear();
+        }
+        g.insert(
+            key,
+            MeshSigInfo {
+                root_sig: root_sig as usize,
+                layout,
+            },
+        );
+    }
+}
+
+pub fn is_mesh_command_signature(sig: *const c_void) -> bool {
+    if sig.is_null() {
+        return false;
+    }
+    sig_map()
+        .read()
+        .ok()
+        .map(|g| g.contains_key(&(sig as usize)))
+        .unwrap_or(false)
+}
+
+fn get_mesh_sig_info(sig: *const c_void) -> Option<MeshSigInfo> {
+    if sig.is_null() {
+        return None;
+    }
+    sig_map().read().ok()?.get(&(sig as usize)).cloned()
+}
+
+// ---------------------------------------------------------------------------
+// Per-device GPU emulation resources
+// ---------------------------------------------------------------------------
+struct UploadRingState {
+    cursor: u32,
+    reserva_id_next: u64,
+    fence_next: u64,
+    slot_pending: Vec<u64>,
+    slot_reserva_id: Vec<u64>,
+}
+
+struct EmuDevice {
+    key: usize,
+    dev: ComPtr<ID3D12Device>,
+    tried: bool,
+    ok: bool,
+    scratch: Option<ComPtr<ID3D12Resource>>,
+    scratch_va: u64,
+    scratch_state: D3D12ResourceStates,
+    committed_scratch_state: D3D12ResourceStates,
+    upload: Option<ComPtr<ID3D12Resource>>,
+    upload_va: u64,
+    upload_ptr: *mut u32,
+    fence: Option<ComPtr<ID3D12Fence>>,
+    dispatch_sig: Option<ComPtr<ID3D12CommandSignature>>,
+    draw_indexed_sig: Option<ComPtr<ID3D12CommandSignature>>,
+    zero_blob: Option<ComPtr<ID3D12Resource>>,
+    as_dispatch_arg_buf: Option<ComPtr<ID3D12Resource>>,
+    as_dispatch_arg_state: D3D12ResourceStates,
+    norm_buf: Option<ComPtr<ID3D12Resource>>,
+    norm_va: u64,
+    norm_state: D3D12ResourceStates,
+    committed_norm_state: D3D12ResourceStates,
+    draw_rec_buf: Option<ComPtr<ID3D12Resource>>,
+    draw_rec_state: D3D12ResourceStates,
+    committed_draw_rec_state: D3D12ResourceStates,
+    count_prep_rs: Option<ComPtr<ID3D12RootSignature>>,
+    count_prep_pso: Option<ComPtr<ID3D12PipelineState>>,
+    internal_sigs: HashMap<(usize, usize, u32, u32), ComPtr<ID3D12CommandSignature>>,
+    upload_mu: Mutex<UploadRingState>,
+    submit_mu: Mutex<()>,
+    first_queue: AtomicUsize,
+    multi_queue_disabled: AtomicBool,
+}
+
+// SAFETY: Synchronized by `record_mu` / `upload_mu` / `submit_mu`.
+unsafe impl Send for EmuDevice {}
+// SAFETY: Synchronized by `record_mu` / `upload_mu` / `submit_mu`.
+unsafe impl Sync for EmuDevice {}
+
+struct EmuDeviceSlot {
+    record_mu: Mutex<()>,
+    inner: Mutex<EmuDevice>,
+}
+
+type DevMap = Mutex<HashMap<usize, &'static EmuDeviceSlot>>;
+
+fn dev_map() -> &'static DevMap {
+    static M: OnceLock<&'static DevMap> = OnceLock::new();
+    M.get_or_init(|| Box::leak(Box::new(Mutex::new(HashMap::new()))))
+}
+
+fn find_emu_device(key: usize) -> Option<&'static EmuDeviceSlot> {
+    if key == 0 {
+        return None;
+    }
+    dev_map().lock().ok()?.get(&key).copied()
+}
+
+unsafe fn set_obj_name(obj: *mut c_void, name: &str) {
+    if obj.is_null() {
+        return;
+    }
+    let w: Vec<u16> = name.encode_utf16().chain(Some(0)).collect();
+    let res = obj as *mut ID3D12Resource;
+    // SAFETY: Caller guarantees `obj` inherits `ID3D12Object`.
+    unsafe {
+        let _ = ((*(*res).vtbl).base.base.base.set_name)(obj, w.as_ptr());
+    }
+}
+
+unsafe fn get_or_create_emu_device(
+    dev: *mut ID3D12Device,
+    ops: &EmuDeviceOps,
+) -> Option<&'static EmuDeviceSlot> {
+    if dev.is_null() {
+        return None;
+    }
+    let key = dev as usize;
+    let slot = {
+        let mut g = dev_map().lock().ok()?;
+        if let Some(&s) = g.get(&key) {
+            s
+        } else {
+            // SAFETY: Retain our own reference on `dev` for process lifetime.
+            unsafe {
+                ((*(*dev).vtbl).base.base.add_ref)(dev as *mut _);
+            }
+            // SAFETY: AddRef succeeded above.
+            let dev_com = unsafe { ComPtr::from_raw(dev) }?;
+            let leaked = Box::leak(Box::new(EmuDeviceSlot {
+                record_mu: Mutex::new(()),
+                inner: Mutex::new(EmuDevice {
+                    key,
+                    dev: dev_com,
+                    tried: false,
+                    ok: false,
+                    scratch: None,
+                    scratch_va: 0,
+                    scratch_state: D3D12_RESOURCE_STATE_COMMON,
+                    committed_scratch_state: D3D12_RESOURCE_STATE_COMMON,
+                    upload: None,
+                    upload_va: 0,
+                    upload_ptr: ptr::null_mut(),
+                    fence: None,
+                    dispatch_sig: None,
+                    draw_indexed_sig: None,
+                    zero_blob: None,
+                    as_dispatch_arg_buf: None,
+                    as_dispatch_arg_state: D3D12_RESOURCE_STATE_COMMON,
+                    norm_buf: None,
+                    norm_va: 0,
+                    norm_state: D3D12_RESOURCE_STATE_COMMON,
+                    committed_norm_state: D3D12_RESOURCE_STATE_COMMON,
+                    draw_rec_buf: None,
+                    draw_rec_state: D3D12_RESOURCE_STATE_COMMON,
+                    committed_draw_rec_state: D3D12_RESOURCE_STATE_COMMON,
+                    count_prep_rs: None,
+                    count_prep_pso: None,
+                    internal_sigs: HashMap::new(),
+                    upload_mu: Mutex::new(UploadRingState {
+                        cursor: 0,
+                        reserva_id_next: 0,
+                        fence_next: 0,
+                        slot_pending: Vec::new(),
+                        slot_reserva_id: Vec::new(),
+                    }),
+                    submit_mu: Mutex::new(()),
+                    first_queue: AtomicUsize::new(0),
+                    multi_queue_disabled: AtomicBool::new(false),
+                }),
+            }));
+            g.insert(key, leaked);
+            &*leaked
+        }
+    };
+
+    let Ok(mut d) = slot.inner.lock() else {
+        return None;
+    };
+    if d.tried {
+        return if d.ok { Some(slot) } else { None };
+    }
+    d.tried = true;
+    let (Some(create_buf), Some(create_sig)) = (ops.create_buffer, ops.create_command_signature)
+    else {
+        return None;
+    };
+
+    // 1. Scratch buffer
+    let mut raw_scratch: *mut ID3D12Resource = ptr::null_mut();
+    // SAFETY: `dev` is live; `create_buf` is unhooked original.
+    let hr = unsafe {
+        create_buf(
+            dev,
+            D3D12_HEAP_TYPE_DEFAULT,
+            u64::from(K_SCRATCH_TOTAL),
+            D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+            D3D12_RESOURCE_STATE_COMMON,
+            &mut raw_scratch,
+        )
+    };
+    if hr < 0 || raw_scratch.is_null() {
+        return None;
+    }
+    // SAFETY: `create_buf` succeeded.
+    let scratch = unsafe { ComPtr::from_raw(raw_scratch) }?;
+    // SAFETY: Valid resource.
+    unsafe {
+        set_obj_name(scratch.as_ptr() as *mut c_void, "mesh_hybrid scratch");
+    }
+    // SAFETY: Buffer resource yields valid GPU VA.
+    let scratch_va = unsafe { ((*(*scratch.as_ptr()).vtbl).get_gpu_virtual_address)(scratch.as_ptr()) };
+
+    // 2. Upload ring (4096 * 16 B) persistently mapped
+    let mut raw_upload: *mut ID3D12Resource = ptr::null_mut();
+    // SAFETY: `dev` is live.
+    let hr = unsafe {
+        create_buf(
+            dev,
+            D3D12_HEAP_TYPE_UPLOAD,
+            u64::from(UPLOAD_SLOTS) * 16,
+            D3D12_RESOURCE_FLAG_NONE,
+            D3D12_RESOURCE_STATE_GENERIC_READ,
+            &mut raw_upload,
+        )
+    };
+    if hr < 0 || raw_upload.is_null() {
+        return None;
+    }
+    // SAFETY: `create_buf` succeeded.
+    let upload = unsafe { ComPtr::from_raw(raw_upload) }?;
+    // SAFETY: Valid resource.
+    unsafe {
+        set_obj_name(upload.as_ptr() as *mut c_void, "mesh_hybrid upload dims");
+    }
+    // SAFETY: Buffer resource yields valid GPU VA.
+    let upload_va = unsafe { ((*(*upload.as_ptr()).vtbl).get_gpu_virtual_address)(upload.as_ptr()) };
+    let none = D3D12Range { begin: 0, end: 0 };
+    let mut mapped: *mut c_void = ptr::null_mut();
+    // SAFETY: Upload buffer can be persistently mapped with empty read range.
+    let hr = unsafe { ((*(*upload.as_ptr()).vtbl).map)(upload.as_ptr(), 0, &none, &mut mapped) };
+    if hr < 0 || mapped.is_null() {
+        return None;
+    }
+
+    // 3. Fence
+    let mut raw_fence: *mut c_void = ptr::null_mut();
+    // SAFETY: `dev` is live; IID matches `ID3D12Fence`.
+    let hr = unsafe {
+        ((*(*dev).vtbl).create_fence)(dev, 0, D3D12_FENCE_FLAG_NONE, &IID_ID3D12_FENCE, &mut raw_fence)
+    };
+    if hr < 0 || raw_fence.is_null() {
+        return None;
+    }
+    // SAFETY: `CreateFence` succeeded.
+    let fence = unsafe { ComPtr::from_raw(raw_fence as *mut ID3D12Fence) }?;
+
+    // 4. Internal command signatures: {DISPATCH} (12 B) & {DRAW_INDEXED} (20 B)
+    let da_disp = D3D12IndirectArgumentDesc {
+        typ: D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH,
+        data: D3D12IndirectArgumentDescUnion {
+            constant_buffer_view: D3D12IndirectArgRootDescriptor {
+                root_parameter_index: 0,
+            },
+        },
+    };
+    let dsd_disp = D3D12CommandSignatureDesc {
+        byte_stride: 12,
+        num_argument_descs: 1,
+        p_argument_descs: &da_disp,
+        node_mask: 0,
+    };
+    let mut raw_dsig: *mut c_void = ptr::null_mut();
+    // SAFETY: `dev` is live and `dsd_disp` is valid for the call.
+    let hr = unsafe {
+        create_sig(
+            dev,
+            &dsd_disp,
+            ptr::null_mut(),
+            &IID_ID3D12_COMMAND_SIGNATURE,
+            &mut raw_dsig,
+        )
+    };
+    if hr < 0 || raw_dsig.is_null() {
+        return None;
+    }
+    // SAFETY: `create_sig` succeeded.
+    let dispatch_sig = unsafe { ComPtr::from_raw(raw_dsig as *mut ID3D12CommandSignature) }?;
+
+    let da_draw = D3D12IndirectArgumentDesc {
+        typ: D3D12_INDIRECT_ARGUMENT_TYPE_DRAW_INDEXED,
+        data: D3D12IndirectArgumentDescUnion {
+            constant_buffer_view: D3D12IndirectArgRootDescriptor {
+                root_parameter_index: 0,
+            },
+        },
+    };
+    let dsd_draw = D3D12CommandSignatureDesc {
+        byte_stride: 20,
+        num_argument_descs: 1,
+        p_argument_descs: &da_draw,
+        node_mask: 0,
+    };
+    let mut raw_drawsig: *mut c_void = ptr::null_mut();
+    // SAFETY: `dev` is live and `dsd_draw` is valid for the call.
+    let hr = unsafe {
+        create_sig(
+            dev,
+            &dsd_draw,
+            ptr::null_mut(),
+            &IID_ID3D12_COMMAND_SIGNATURE,
+            &mut raw_drawsig,
+        )
+    };
+    if hr < 0 || raw_drawsig.is_null() {
+        return None;
+    }
+    // SAFETY: `create_sig` succeeded.
+    let draw_indexed_sig = unsafe { ComPtr::from_raw(raw_drawsig as *mut ID3D12CommandSignature) }?;
+
+    // 5. zero_blob (64 B upload)
+    let mut raw_zero: *mut ID3D12Resource = ptr::null_mut();
+    // SAFETY: `dev` is live.
+    let hr = unsafe {
+        create_buf(
+            dev,
+            D3D12_HEAP_TYPE_UPLOAD,
+            64,
+            D3D12_RESOURCE_FLAG_NONE,
+            D3D12_RESOURCE_STATE_GENERIC_READ,
+            &mut raw_zero,
+        )
+    };
+    if hr < 0 || raw_zero.is_null() {
+        return None;
+    }
+    // SAFETY: `create_buf` succeeded.
+    let zero_blob = unsafe { ComPtr::from_raw(raw_zero) }?;
+    let mut zmap: *mut c_void = ptr::null_mut();
+    // SAFETY: Upload buffer map/zero/unmap.
+    let zhr = unsafe { ((*(*zero_blob.as_ptr()).vtbl).map)(zero_blob.as_ptr(), 0, &none, &mut zmap) };
+    if zhr < 0 || zmap.is_null() {
+        return None;
+    }
+    // SAFETY: `zmap` is 64 writable bytes.
+    unsafe {
+        ptr::write_bytes(zmap as *mut u8, 0, 64);
+        let wrote = D3D12Range { begin: 0, end: 64 };
+        ((*(*zero_blob.as_ptr()).vtbl).unmap)(zero_blob.as_ptr(), 0, &wrote);
+    }
+
+    // 6. as_dispatch_arg_buf (256 B default heap, no UAV flag to avoid UAV/INDIRECT conflict)
+    let mut raw_as_arg: *mut ID3D12Resource = ptr::null_mut();
+    // SAFETY: `dev` is live.
+    let ahr = unsafe {
+        create_buf(
+            dev,
+            D3D12_HEAP_TYPE_DEFAULT,
+            256,
+            D3D12_RESOURCE_FLAG_NONE,
+            D3D12_RESOURCE_STATE_COMMON,
+            &mut raw_as_arg,
+        )
+    };
+    let as_dispatch_arg_buf = if ahr >= 0 && !raw_as_arg.is_null() {
+        // SAFETY: `create_buf` succeeded.
+        unsafe {
+            set_obj_name(raw_as_arg as *mut c_void, "mesh_hybrid as_dispatch_args");
+            ComPtr::from_raw(raw_as_arg)
+        }
+    } else {
+        None
+    };
+
+    d.scratch = Some(scratch);
+    d.scratch_va = scratch_va;
+    d.upload = Some(upload);
+    d.upload_va = upload_va;
+    d.upload_ptr = mapped as *mut u32;
+    d.fence = Some(fence);
+    d.dispatch_sig = Some(dispatch_sig);
+    d.draw_indexed_sig = Some(draw_indexed_sig);
+    d.zero_blob = Some(zero_blob);
+    d.as_dispatch_arg_buf = as_dispatch_arg_buf;
+    d.as_dispatch_arg_state = D3D12_RESOURCE_STATE_COMMON;
+    if let Ok(mut u) = d.upload_mu.lock() {
+        u.slot_pending = vec![0; UPLOAD_SLOTS as usize];
+        u.slot_reserva_id = vec![0; UPLOAD_SLOTS as usize];
+        u.reserva_id_next = 0;
+    }
+    d.ok = true;
+    drop(d);
+    Some(slot)
+}
+
+// ---------------------------------------------------------------------------
+// Barrier & binding helpers
+// ---------------------------------------------------------------------------
+#[inline]
+fn make_transition(
+    res: *mut c_void,
+    before: D3D12ResourceStates,
+    after: D3D12ResourceStates,
+) -> D3D12ResourceBarrier {
+    D3D12ResourceBarrier {
+        typ: D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
+        flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+        data: D3D12ResourceBarrierUnion {
+            transition: D3D12ResourceTransitionBarrier {
+                p_resource: res,
+                subresource: D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                state_before: before,
+                state_after: after,
+            },
+        },
+    }
+}
+
+#[inline]
+fn make_uav_barrier(res: *mut c_void) -> D3D12ResourceBarrier {
+    D3D12ResourceBarrier {
+        typ: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+        flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+        data: D3D12ResourceBarrierUnion {
+            uav: D3D12ResourceUavBarrier { p_resource: res },
+        },
+    }
+}
+
+unsafe fn bind_root_args(
+    cl: *mut ID3D12GraphicsCommandList,
+    ops: &EmuClOps,
+    bs: &BindState,
+    graphics: bool,
+) {
+    for (i, arg) in bs.args.iter().enumerate() {
+        let idx = i as u32;
+        // SAFETY: Caller guarantees `cl` is live and `ops` function pointers are unhooked originals.
+        unsafe {
+            match arg {
+                RootArg::None => {}
+                RootArg::Table(ptr) => {
+                    let h = D3D12GpuDescriptorHandle { ptr: *ptr };
+                    if graphics {
+                        if let Some(f) = ops.set_graphics_table {
+                            f(cl, idx, h);
+                        }
+                    } else if let Some(f) = ops.set_compute_table {
+                        f(cl, idx, h);
+                    }
+                }
+                RootArg::Consts(vals) if !vals.is_empty() => {
+                    if graphics {
+                        if let Some(f) = ops.set_graphics_consts {
+                            f(cl, idx, vals.len() as u32, vals.as_ptr() as *const c_void, 0);
+                        }
+                    } else if let Some(f) = ops.set_compute_consts {
+                        f(cl, idx, vals.len() as u32, vals.as_ptr() as *const c_void, 0);
+                    }
+                }
+                RootArg::Cbv(va) => {
+                    if graphics {
+                        if let Some(f) = ops.set_graphics_cbv {
+                            f(cl, idx, *va);
+                        }
+                    } else if let Some(f) = ops.set_compute_cbv {
+                        f(cl, idx, *va);
+                    }
+                }
+                RootArg::Srv(va) => {
+                    if graphics {
+                        if let Some(f) = ops.set_graphics_srv {
+                            f(cl, idx, *va);
+                        }
+                    } else if let Some(f) = ops.set_compute_srv {
+                        f(cl, idx, *va);
+                    }
+                }
+                RootArg::Uav(va) => {
+                    if graphics {
+                        if let Some(f) = ops.set_graphics_uav {
+                            f(cl, idx, *va);
+                        }
+                    } else if let Some(f) = ops.set_compute_uav {
+                        f(cl, idx, *va);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// PSO creation helpers (`pipeline_lib.bin` -> `pso_cache.bin` v2 -> cold)
+// ---------------------------------------------------------------------------
+fn utf16_nul(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain(Some(0)).collect()
+}
+
+#[allow(clippy::too_many_arguments)]
+unsafe fn create_cs_pso(
+    dev: *mut ID3D12Device,
+    rs: *mut ID3D12RootSignature,
+    cs: &[u8],
+    ops: &EmuDeviceOps,
+    layout_hash: u64,
+    bundle_crc32: u32,
+    stage: PsoStage,
+    aux_hash: u64,
+) -> Result<ComPtr<ID3D12PipelineState>, HRESULT> {
+    let create_cs = ops.create_compute_pso.ok_or(E_INVALIDARG)?;
+    if dev.is_null() || rs.is_null() || cs.is_empty() {
+        return Err(E_INVALIDARG);
+    }
+    let mut cd = D3D12ComputePipelineStateDesc {
+        p_root_signature: rs as *mut c_void,
+        cs: D3D12ShaderBytecode {
+            p_shader_bytecode: cs.as_ptr() as *const c_void,
+            bytecode_length: cs.len(),
+        },
+        node_mask: 0,
+        cached_pso: D3D12CachedPipelineState {
+            p_cached_blob: ptr::null(),
+            cached_blob_size_in_bytes: 0,
+        },
+        flags: 0,
+    };
+
+    // 1. Try ID3D12PipelineLibrary1
+    if bundle_crc32 != 0 {
+        // SAFETY: `dev` is a live `ID3D12Device*`.
+        let lib_ptr = unsafe { get_pipeline_library_ptr(dev) };
+        if !lib_ptr.is_null() {
+            // SAFETY: `get_pipeline_library_ptr` AddRef'd `lib_ptr`.
+            let lib = unsafe { ComPtr::from_raw(lib_ptr) }.unwrap();
+            let key = utf16_nul(&make_pipeline_key(
+                layout_hash,
+                stage as u32,
+                bundle_crc32,
+                aux_hash,
+            ));
+            let mut out: *mut c_void = ptr::null_mut();
+            // SAFETY: `lib`, `key`, and `cd` are valid for the call.
+            let hr = unsafe {
+                ((*(*lib.as_ptr()).vtbl).base.load_compute_pipeline)(
+                    lib.as_ptr() as *mut _,
+                    key.as_ptr(),
+                    &cd as *const _ as *const c_void,
+                    &IID_ID3D12_PIPELINE_STATE,
+                    &mut out,
+                )
+            };
+            if hr >= 0 && !out.is_null() {
+                // SAFETY: `LoadComputePipeline` succeeded.
+                if let Some(pso) = unsafe { ComPtr::from_raw(out as *mut ID3D12PipelineState) } {
+                    return Ok(pso);
+                }
+            }
+        }
+    }
+
+    // 2. Try pso_cache.bin v2
+    // SAFETY: `dev` is a live `ID3D12Device*`.
+    if let Some(blob) = unsafe { lookup_cached_pso(dev, layout_hash, bundle_crc32, stage, aux_hash) } {
+        cd.cached_pso = D3D12CachedPipelineState {
+            p_cached_blob: blob.as_ptr() as *const c_void,
+            cached_blob_size_in_bytes: blob.len(),
+        };
+        let mut out: *mut c_void = ptr::null_mut();
+        // SAFETY: `blob` stays alive for the call.
+        let hr = unsafe { create_cs(dev, &cd, &IID_ID3D12_PIPELINE_STATE, &mut out) };
+        if hr >= 0 && !out.is_null() {
+            // SAFETY: `create_cs` succeeded.
+            if let Some(pso) = unsafe { ComPtr::from_raw(out as *mut ID3D12PipelineState) } {
+                return Ok(pso);
+            }
+        }
+        cd.cached_pso = D3D12CachedPipelineState {
+            p_cached_blob: ptr::null(),
+            cached_blob_size_in_bytes: 0,
+        };
+    }
+
+    // 3. Cold compile
+    let mut out: *mut c_void = ptr::null_mut();
+    // SAFETY: `dev` and `cd` are valid for the call.
+    let hr = unsafe { create_cs(dev, &cd, &IID_ID3D12_PIPELINE_STATE, &mut out) };
+    if hr < 0 || out.is_null() {
+        return Err(hr);
+    }
+    // SAFETY: `create_cs` succeeded.
+    unsafe { ComPtr::from_raw(out as *mut ID3D12PipelineState) }.ok_or(E_FAIL)
+}
+
+#[allow(clippy::too_many_arguments)]
+unsafe fn create_gfx_pso(
+    dev2: *mut ID3D12Device2,
+    base_stream: &AlignedStreamBuf,
+    ps_bytes: &[u8],
+    vs_bytes: &[u8],
+    ops: &EmuDeviceOps,
+    layout_hash: u64,
+    bundle_crc32: u32,
+    stage: PsoStage,
+    aux_hash: u64,
+    use_cache: bool,
+    is_line: bool,
+) -> Result<ComPtr<ID3D12PipelineState>, HRESULT> {
+    let create_gfx = ops.create_gfx_pso.ok_or(E_INVALIDARG)?;
+    if dev2.is_null() || vs_bytes.is_empty() {
+        return Err(E_INVALIDARG);
+    }
+    let mut buf = base_stream.clone();
+    if !ps_bytes.is_empty() {
+        buf.append_subobj(
+            D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PS,
+            D3D12ShaderBytecode {
+                p_shader_bytecode: ps_bytes.as_ptr() as *const c_void,
+                bytecode_length: ps_bytes.len(),
+            },
+        );
+    }
+    buf.append_subobj(
+        D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_VS,
+        D3D12ShaderBytecode {
+            p_shader_bytecode: vs_bytes.as_ptr() as *const c_void,
+            bytecode_length: vs_bytes.len(),
+        },
+    );
+    buf.append_subobj(
+        D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PRIMITIVE_TOPOLOGY,
+        if is_line {
+            D3D12_PRIMITIVE_TOPOLOGY_TYPE_LINE
+        } else {
+            D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE
+        },
+    );
+
+    let dev = dev2 as *mut ID3D12Device;
+    if use_cache && bundle_crc32 != 0 {
+        // 1. Try ID3D12PipelineLibrary1
+        // SAFETY: `dev` is a live `ID3D12Device*`.
+        let lib_ptr = unsafe { get_pipeline_library_ptr(dev) };
+        if !lib_ptr.is_null() {
+            // SAFETY: `get_pipeline_library_ptr` AddRef'd `lib_ptr`.
+            let lib = unsafe { ComPtr::from_raw(lib_ptr) }.unwrap();
+            let key = utf16_nul(&make_pipeline_key(
+                layout_hash,
+                stage as u32,
+                bundle_crc32,
+                aux_hash,
+            ));
+            let ld = buf.as_mut_stream_desc();
+            let mut out: *mut c_void = ptr::null_mut();
+            // SAFETY: `lib`, `key`, and `ld` are valid.
+            let hr = unsafe {
+                ((*(*lib.as_ptr()).vtbl).load_pipeline)(
+                    lib.as_ptr(),
+                    key.as_ptr(),
+                    &ld,
+                    &IID_ID3D12_PIPELINE_STATE,
+                    &mut out,
+                )
+            };
+            if hr >= 0 && !out.is_null() {
+                // SAFETY: `LoadPipeline` succeeded.
+                if let Some(pso) = unsafe { ComPtr::from_raw(out as *mut ID3D12PipelineState) } {
+                    return Ok(pso);
+                }
+            }
+        }
+
+        // 2. Try pso_cache.bin v2
+        // SAFETY: `dev` is a live `ID3D12Device*`.
+        if let Some(blob) = unsafe { lookup_cached_pso(dev, layout_hash, bundle_crc32, stage, aux_hash) } {
+            let mut cached_buf = buf.clone();
+            cached_buf.append_subobj(
+                D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_CACHED_PSO,
+                D3D12CachedPipelineState {
+                    p_cached_blob: blob.as_ptr() as *const c_void,
+                    cached_blob_size_in_bytes: blob.len(),
+                },
+            );
+            let cd = cached_buf.as_mut_stream_desc();
+            let mut out: *mut c_void = ptr::null_mut();
+            // SAFETY: `cached_buf` and `blob` live during the call.
+            let hr = unsafe { create_gfx(dev2, &cd, &IID_ID3D12_PIPELINE_STATE, &mut out) };
+            if hr >= 0 && !out.is_null() {
+                // SAFETY: `create_gfx` succeeded.
+                if let Some(pso) = unsafe { ComPtr::from_raw(out as *mut ID3D12PipelineState) } {
+                    return Ok(pso);
+                }
+            }
+        }
+    }
+
+    // 3. Cold compile
+    let desc = buf.as_mut_stream_desc();
+    let mut out: *mut c_void = ptr::null_mut();
+    // SAFETY: `dev2` and `desc` live during the call.
+    let hr = unsafe { create_gfx(dev2, &desc, &IID_ID3D12_PIPELINE_STATE, &mut out) };
+    if hr < 0 || out.is_null() {
+        return Err(hr);
+    }
+    // SAFETY: `create_gfx` succeeded.
+    unsafe { ComPtr::from_raw(out as *mut ID3D12PipelineState) }.ok_or(E_FAIL)
+}
+
+unsafe fn ensure_fallback_variant(e: &mut EmuPso, ops: &EmuDeviceOps) -> bool {
+    if e.fallback.available {
+        return true;
+    }
+    let Some(df) = e.deferred_fallback.as_mut() else {
+        return false;
+    };
+    if df.attempted {
+        return e.fallback.available;
+    }
+    df.attempted = true;
+    let Ok(cs) = (unsafe {
+        create_cs_pso(
+            df.dev as *mut ID3D12Device,
+            df.compute_rs,
+            &df.cs_bytes,
+            ops,
+            df.layout_hash,
+            df.bundle_crc,
+            PsoStage::CsFallback,
+            0,
+        )
+    }) else {
+        e.deferred_fallback = None;
+        return false;
+    };
+    let Ok(gfx) = (unsafe {
+        create_gfx_pso(
+            df.dev,
+            &df.base_stream,
+            &df.ps_bytes,
+            &df.vs_bytes,
+            ops,
+            df.layout_hash,
+            df.bundle_crc,
+            PsoStage::GfxFallback,
+            df.gfx_aux_hash,
+            df.pod_safe,
+            df.is_line,
+        )
+    }) else {
+        e.deferred_fallback = None;
+        return false;
+    };
+    e.fallback = VariantInfo {
+        available: true,
+        cs: Some(cs),
+        gfx: Some(gfx),
+        max_prims: df.max_prims,
+        max_groups: df.max_groups,
+        idx_region: df.idx_region,
+        compacted: false,
+        index_r16: false,
+    };
+    e.deferred_fallback = None;
+    true
+}
+
+// ---------------------------------------------------------------------------
+// Public entry point: HandleCreateMeshPipelineState
+// ---------------------------------------------------------------------------
+/// Handles `CreatePipelineState` / `PipelineLibrary1::LoadPipeline` when the
+/// stream contains an `MS` subobject.
+///
+/// # Safety
+/// `dev2`, `desc`, `riid`, and `out` must be valid per the D3D12 `CreatePipelineState` contract.
+pub unsafe fn handle_create_mesh_pipeline_state(
+    dev2: *mut ID3D12Device2,
+    sv: &StreamView,
+    riid: *const GUID,
+    out: *mut *mut c_void,
+    ops: &EmuDeviceOps,
+) -> HRESULT {
+    let (Some(create_gfx), Some(_create_cs)) = (ops.create_gfx_pso, ops.create_compute_pso) else {
+        return E_FAIL;
+    };
+    if dev2.is_null() || out.is_null() || riid.is_null() {
+        return E_INVALIDARG;
+    }
+
+    // SAFETY: Caller keeps stream alive for the duration of this call.
+    let ms = unsafe { sv.shader(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_MS) };
+    let ps = unsafe { sv.shader(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PS) };
+    let as_bc = unsafe { sv.shader(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_AS) };
+    let Some(ms) = ms else {
+        return E_INVALIDARG;
+    };
+    if !valid_bytecode_length(ms.bytecode_length as u64) {
+        return E_INVALIDARG;
+    }
+    if let Some(p) = ps {
+        if !valid_bytecode_length(p.bytecode_length as u64) {
+            return E_INVALIDARG;
+        }
+    }
+    if let Some(a) = as_bc {
+        if !valid_bytecode_length(a.bytecode_length as u64) {
+            return E_INVALIDARG;
+        }
+    }
+
+    // SAFETY: Bytecode slices validated non-null and bounded above.
+    let ms_bytes = unsafe {
+        core::slice::from_raw_parts(ms.p_shader_bytecode as *const u8, ms.bytecode_length)
+    };
+    let ps_bytes = match ps {
+        Some(p) => unsafe {
+            core::slice::from_raw_parts(p.p_shader_bytecode as *const u8, p.bytecode_length)
+        },
+        None => &[],
+    };
+    let as_bytes = match as_bc {
+        Some(a) => unsafe {
+            core::slice::from_raw_parts(a.p_shader_bytecode as *const u8, a.bytecode_length)
+        },
+        None => &[],
+    };
+    let has_as = !as_bytes.is_empty();
+
+    let ms_hash64 = sha256_u64(ms_bytes);
+    let ps_hash64 = if ps_bytes.is_empty() { 0 } else { sha256_u64(ps_bytes) };
+    let as_hash64 = if as_bytes.is_empty() { 0 } else { sha256_u64(as_bytes) };
+
+    // SAFETY: Caller keeps stream alive.
+    let game_rs_ptr = unsafe { sv.root_signature() };
+    let rs_info_cell = get_rs_info(game_rs_ptr as usize);
+    let root_sig_hash64 = rs_info_cell
+        .and_then(|c| c.lock().ok().map(|i| i.original_hash64))
+        .unwrap_or(0);
+
+    // Extract MS metadata (pure Rust from DXBC)
+    let ms_meta = extract_ms_meta_from_dxbc(ms_bytes).unwrap_or(MsMeta {
+        output_topology: 3,
+        ..Default::default()
+    });
+    let meta_ok = ms_meta.parsed;
+    let sfi_needs_lower16 = shader_needs_native16(ms_bytes);
+    let ms_needs_lower16 = if meta_ok {
+        ms_meta.needs_lower16
+    } else {
+        sfi_needs_lower16
+    };
+
+    let layout_key = LayoutKey {
+        layout_version: 1,
+        convert_abi: CONVERT_ABI_CURRENT,
+        dxil_ms_hash: ms_hash64,
+        dxil_ps_hash: ps_hash64,
+        dxil_as_hash: as_hash64,
+        root_sig_hash: root_sig_hash64,
+        numthreads_x: ms_meta.numthreads_x,
+        numthreads_y: ms_meta.numthreads_y,
+        numthreads_z: ms_meta.numthreads_z,
+        shader_max_verts: ms_meta.shader_max_verts,
+        shader_max_prims: ms_meta.shader_max_prims,
+        output_topology: if meta_ok { ms_meta.output_topology } else { 3 },
+        policy: if ms_needs_lower16 {
+            LAYOUT_POLICY_NEEDS_LOWER16
+        } else {
+            0
+        },
+    };
+    let layout_hash = compute_layout_hash(&layout_key).unwrap_or(0);
+    let layout_hex = format!("{layout_hash:016x}");
+
+    let _ = cached_bundle_exists(&get_paths().cache_root, layout_hash);
+
+    // Registry lookup
+    let reg = global_registry();
+    let res = reg.map(|r| r.resolve(layout_hash)).unwrap_or_default();
+    let entry = res.entry;
+    let mgid = entry.map(|e| e.identity.mesh_group_id).unwrap_or(0);
+    let entry_flags = entry.map(|e| e.classify.flags).unwrap_or(0);
+    let mut meta_mismatch = false;
+    if let (Some(e), true) = (entry, meta_ok) {
+        let g = &e.geometry;
+        if g.numthreads_x != ms_meta.numthreads_x
+            || g.numthreads_y != ms_meta.numthreads_y
+            || g.numthreads_z != ms_meta.numthreads_z
+            || g.shader_max_verts != ms_meta.shader_max_verts
+            || g.shader_max_prims != ms_meta.shader_max_prims
+            || g.output_topology != ms_meta.output_topology
+        {
+            meta_mismatch = true;
+        }
+    }
+
+    // Build stand-in stream, emu base stream, and POD stream for gfx_state.bin
+    let mut stand_buf = AlignedStreamBuf::new();
+    let mut emu_base_stream = AlignedStreamBuf::new();
+    let mut pod_stream = AlignedStreamBuf::new();
+    let mut pod_safe = true;
+    for it in &sv.items {
+        // SAFETY: `it.ptr` spans `it.size` readable bytes inside the live caller stream.
+        let raw = unsafe { core::slice::from_raw_parts(it.ptr, it.size) };
+        match it.typ {
+            D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_MS
+            | D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_AS
+            | D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PS
+            | D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_VS
+            | D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_CACHED_PSO
+            | D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PRIMITIVE_TOPOLOGY => {}
+            D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_ROOT_SIGNATURE => {
+                stand_buf.append_raw(raw);
+            }
+            _ => {
+                stand_buf.append_raw(raw);
+                emu_base_stream.append_raw(raw);
+                if is_safe_pod_gfx_subobject(it.typ) {
+                    pod_stream.append_raw(raw);
+                } else {
+                    pod_safe = false;
+                }
+            }
+        }
+    }
+    if pod_stream.is_empty() || !pod_stream.len_bytes().is_multiple_of(8) {
+        pod_safe = false;
+    }
+
+    // 1. Create stand-in PSO (reusing CachedPSO blob in RAM when possible)
+    let null_vs = null_vs_bytecode();
+    if null_vs.is_empty() {
+        return E_FAIL;
+    }
+    let is_line = meta_ok && ms_meta.output_topology == 2;
+    let stand_key = fnv1a64(stand_buf.as_bytes()) ^ if is_line { 0x101 } else { 0 };
+    stand_buf.append_subobj(
+        D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_VS,
+        D3D12ShaderBytecode {
+            p_shader_bytecode: null_vs.as_ptr() as *const c_void,
+            bytecode_length: null_vs.len(),
+        },
+    );
+    stand_buf.append_subobj(
+        D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PRIMITIVE_TOPOLOGY,
+        if is_line {
+            D3D12_PRIMITIVE_TOPOLOGY_TYPE_LINE
+        } else {
+            D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE
+        },
+    );
+
+    let dev = dev2 as *mut ID3D12Device;
+    let mut hr_stand = E_FAIL;
+    let mut stand_used_cache = false;
+    if let Some(pst_cell) = get_pso_cache_state(dev as usize) {
+        let cached_stand = pst_cell
+            .lock()
+            .ok()
+            .and_then(|pst| pst.stand_in_blobs.get(&stand_key).cloned());
+        if let Some(blob) = cached_stand {
+            let mut stand_cached = stand_buf.clone();
+            stand_cached.append_subobj(
+                D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_CACHED_PSO,
+                D3D12CachedPipelineState {
+                    p_cached_blob: blob.as_ptr() as *const c_void,
+                    cached_blob_size_in_bytes: blob.len(),
+                },
+            );
+            let cd = stand_cached.as_mut_stream_desc();
+            // SAFETY: `dev2`, `cd`, `riid`, and `out` are valid.
+            hr_stand = unsafe { create_gfx(dev2, &cd, riid, out) };
+            // SAFETY: `out` is valid.
+            if hr_stand >= 0 && unsafe { !(*out).is_null() } {
+                stand_used_cache = true;
+            }
+        }
+    }
+    if !stand_used_cache {
+        let sd = stand_buf.as_mut_stream_desc();
+        // SAFETY: `dev2`, `sd`, `riid`, and `out` are valid.
+        hr_stand = unsafe { create_gfx(dev2, &sd, riid, out) };
+        // SAFETY: `out` is valid.
+        if hr_stand >= 0 && unsafe { !(*out).is_null() } {
+            if let Some(pst_cell) = get_pso_cache_state(dev as usize) {
+                // SAFETY: Cache stand-in blob via `GetCachedBlob`.
+                unsafe {
+                    let game_pso = *out as *mut ID3D12PipelineState;
+                    let mut ps_raw: *mut c_void = ptr::null_mut();
+                    let qhr = ((*(*game_pso).vtbl).base.base.base.base.query_interface)(
+                        game_pso as *mut _,
+                        &IID_ID3D12_PIPELINE_STATE,
+                        &mut ps_raw,
+                    );
+                    if qhr >= 0 && !ps_raw.is_null() {
+                        if let Some(ps_com) = ComPtr::from_raw(ps_raw as *mut ID3D12PipelineState) {
+                            let mut blob_raw: *mut ID3DBlob = ptr::null_mut();
+                            let bhr = ((*(*ps_com.as_ptr()).vtbl).get_cached_blob)(
+                                ps_com.as_ptr(),
+                                &mut blob_raw,
+                            );
+                            if bhr >= 0 && !blob_raw.is_null() {
+                                if let Some(b) = ComPtr::from_raw(blob_raw) {
+                                    let p = ((*(*b.as_ptr()).vtbl).get_buffer_pointer)(b.as_ptr())
+                                        as *const u8;
+                                    let n = ((*(*b.as_ptr()).vtbl).get_buffer_size)(b.as_ptr());
+                                    if !p.is_null() && n > 0 {
+                                        let bytes = core::slice::from_raw_parts(p, n).to_vec();
+                                        if let Ok(mut pst) = pst_cell.lock() {
+                                            if pst.stand_in_blobs.len() < 256 {
+                                                pst.stand_in_blobs.entry(stand_key).or_insert(bytes);
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    // SAFETY: `out` is valid.
+    let game_pso = if hr_stand >= 0 { unsafe { *out } } else { ptr::null_mut() };
+    if hr_stand < 0 || game_pso.is_null() {
+        write_failure_json(
+            &format!("unknown_{ms_hash64:016x}"),
+            "stand_in",
+            hr_stand,
+            "stand_in_failed",
+            &layout_hex,
+        );
+        return hr_stand;
+    }
+
+    // 2. Ensure auxiliary root signatures
+    let rs_ready = match rs_info_cell {
+        // SAFETY: `dev` is live and `ops` are unhooked originals.
+        Some(c) => unsafe { ensure_rs_variants(dev, c, ops) },
+        None => false,
+    };
+    let (gfx_rs, compute_rs, emu_uav, emu_srv, emu_args, emu_off, rs_params) = if rs_ready {
+        if let Some(c) = rs_info_cell {
+            if let Ok(info) = c.lock() {
+                (
+                    info.gfx_variant_rs
+                        .as_ref()
+                        .map(|p| p.as_ptr())
+                        .unwrap_or(ptr::null_mut()),
+                    info.compute_rs
+                        .as_ref()
+                        .map(|p| p.as_ptr())
+                        .unwrap_or(ptr::null_mut()),
+                    info.emu_uav,
+                    info.emu_srv,
+                    info.emu_args,
+                    info.emu_off,
+                    info.params.clone(),
+                )
+            } else {
+                (ptr::null_mut(), ptr::null_mut(), -1, -1, -1, -1, Vec::new())
+            }
+        } else {
+            (ptr::null_mut(), ptr::null_mut(), -1, -1, -1, -1, Vec::new())
+        }
+    } else {
+        (ptr::null_mut(), ptr::null_mut(), -1, -1, -1, -1, Vec::new())
+    };
+    if !gfx_rs.is_null() {
+        emu_base_stream.append_subobj(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_ROOT_SIGNATURE, gfx_rs);
+    }
+
+    // 3. Load or translate DXIL bundle
+    let allow_fast_conv = meta_ok && !has_as && ms_meta.output_topology == 3;
+    let auto_fast_eligible = auto_fast_enabled()
+        && !res.found
+        && res.reason_mask == ResolveReasonBits::NOT_FOUND
+        && allow_fast_conv
+        && rs_ready
+        && !meta_mismatch
+        && !res.rejected;
+    let trust_asset_finite = entry
+        .map(|e| {
+            meta_ok
+                && !has_as
+                && !meta_mismatch
+                && rs_ready
+                && res.found
+                && res.use_fast_path
+                && !res.rejected
+                && e.classify.classification == MregClassification::StaticFastPath as u32
+                && (e.classify.flags & MregFlags::ASSET_VERIFIED) != 0
+                && !is_fallback_required(e.classify.flags)
+        })
+        .unwrap_or(false);
+
+    let conv = convert_or_load_bundle(&ConvertBundleRequest {
+        ms_bytes,
+        ps_bytes,
+        as_bytes,
+        ms_meta,
+        layout_hash,
+        mesh_group_id: mgid,
+        ms_hash64,
+        ps_hash64,
+        as_hash64,
+        root_sig_hash64,
+        allow_fast: allow_fast_conv,
+        force_fallback: !allow_fast_conv,
+        trust_asset_finite,
+    });
+
+    if !conv.ok {
+        capture_log(
+            "error",
+            &format!(
+                "ConvertMeshShader ok=0 reason={} layout={layout_hex} has_as={has_as} is_line={is_line}",
+                conv.reason
+            ),
+        );
+        write_failure_json(
+            &format!("unknown_{ms_hash64:016x}"),
+            "dxil_converter",
+            E_FAIL,
+            &conv.reason,
+            &layout_hex,
+        );
+    } else {
+        capture_log(
+            "info",
+            &format!(
+                "ConvertMeshShader ok=1 layout={layout_hex} has_as={has_as} is_line={is_line}"
+            ),
+        );
+    }
+
+    let meta_abi_ok = conv.ok
+        && conv.meta.magic == K_META_MAGIC
+        && conv.meta.version == K_META_VERSION
+        && conv.meta.header_size == K_META_HEADER_SIZE as u16
+        && conv.meta.convert_abi == CONVERT_ABI_CURRENT
+        && conv.meta.layout_hash == layout_hash
+        && (conv.artifact_crc32 == 0 || conv.artifact_crc32 == conv.meta.bundle_crc32);
+
+    // 4. Validate FAST and FALLBACK
+    let mut fast_valid = false;
+    let mut fallback_valid = false;
+    if conv.ok && !res.rejected {
+        let mut f = FastCheckInput {
+            resolve_found: res.found,
+            resolve_use_fast_path: res.use_fast_path,
+            resolve_rejected: res.rejected,
+            resolve_effective_classification: res.effective_classification as u32,
+            entry_present: entry.is_some(),
+            convert_ok: meta_abi_ok,
+            stream_has_as: has_as,
+            convert_abi_current: CONVERT_ABI_CURRENT,
+            convert_abi: conv.meta.convert_abi,
+            computed_layout_hash: layout_hash,
+            computed_ms_hash: ms_hash64,
+            computed_ps_hash: ps_hash64,
+            computed_as_hash: as_hash64,
+            computed_root_sig_hash: root_sig_hash64,
+            meta_parsed: meta_ok,
+            parsed_num_threads_x: u32::from(ms_meta.numthreads_x),
+            parsed_num_threads_y: u32::from(ms_meta.numthreads_y),
+            parsed_num_threads_z: u32::from(ms_meta.numthreads_z),
+            parsed_max_verts: u32::from(ms_meta.shader_max_verts),
+            parsed_max_prims: u32::from(ms_meta.shader_max_prims),
+            parsed_output_topology: u32::from(ms_meta.output_topology),
+            meta_magic: conv.meta.magic,
+            meta_version: conv.meta.version,
+            meta_header_size: conv.meta.header_size,
+            meta_convert_abi: conv.meta.convert_abi,
+            meta_layout_hash: conv.meta.layout_hash,
+            meta_bundle_crc32: conv.meta.bundle_crc32,
+            artifact_crc32: conv.artifact_crc32,
+            fast_available: (conv.meta.fast.flags & VARIANT_FLAG_AVAILABLE) != 0,
+            fast_index_only: (conv.meta.fast.flags & VARIANT_FLAG_INDEX_ONLY) != 0,
+            fast_max_verts: conv.meta.fast.max_verts,
+            fast_max_prims: conv.meta.fast.max_prims,
+            fast_vertex_bytes: conv.meta.fast.vertex_bytes,
+            fast_max_groups: conv.meta.fast.max_groups,
+            fast_idx_region: conv.meta.fast.idx_region,
+            fast_num_threads_x: conv.meta.fast.numthreads_x,
+            fast_num_threads_y: conv.meta.fast.numthreads_y,
+            fast_num_threads_z: conv.meta.fast.numthreads_z,
+            fast_cs_size: conv.meta.fast.cs_size,
+            fast_vs_size: conv.meta.fast.vs_size,
+            actual_cs_size: conv.fast_cs.len() as u32,
+            actual_vs_size: conv.fast_vs.len() as u32,
+            fast_index_size: conv.meta.fast.index_size,
+            fast_index_r16: (conv.meta.fast.flags & VARIANT_FLAG_INDEX_R16) != 0,
+            fast_compacted: (conv.meta.fast.flags & VARIANT_FLAG_COMPACTED) != 0,
+            fast_draw_args_offset: conv.meta.fast.draw_args_offset,
+            fast_trash_offset: conv.meta.fast.trash_offset,
+            fast_flags: conv.meta.fast.flags,
+            fast_nan_free_fast: (conv.meta.fast.flags & VARIANT_FLAG_NAN_FREE_FAST) != 0,
+            fast_nan_sanitized: (conv.meta.fast.flags & VARIANT_FLAG_NAN_SANITIZED) != 0,
+            trust_asset_finite,
+            ..Default::default()
+        };
+        if let Some(e) = entry {
+            f.entry_classification = e.classify.classification;
+            f.entry_flags = e.classify.flags;
+            f.entry_convert_abi = e.classify.convert_abi;
+            f.entry_mesh_group_id = e.identity.mesh_group_id;
+            f.entry_layout_hash = e.identity.layout_hash;
+            f.entry_ms_hash = e.identity.dxil_ms_hash;
+            f.entry_ps_hash = e.identity.dxil_ps_hash;
+            f.entry_as_hash = e.identity.dxil_as_hash;
+            f.entry_root_sig_hash = e.identity.root_sig_hash;
+            f.entry_vertex_stride = e.geometry.vertex_stride;
+            f.entry_artifact_crc32 = e.name_artifact.artifact_crc32;
+            f.entry_max_verts = e.geometry.shader_max_verts;
+            f.entry_max_prims = e.geometry.shader_max_prims;
+            f.entry_num_threads_x = e.geometry.numthreads_x;
+            f.entry_num_threads_y = e.geometry.numthreads_y;
+            f.entry_num_threads_z = e.geometry.numthreads_z;
+            f.entry_output_topology = e.geometry.output_topology;
+        }
+        if res.found {
+            fast_valid = validate_fast_variant(&f) == FastReject::None && !has_as;
+        } else if auto_fast_eligible {
+            fast_valid = validate_auto_fast_variant(&f) == FastReject::None && !has_as;
+        }
+
+        let fb = FallbackCheckInput {
+            convert_ok: meta_abi_ok,
+            meta_magic: conv.meta.magic,
+            meta_version: conv.meta.version,
+            meta_header_size: conv.meta.header_size,
+            meta_convert_abi: conv.meta.convert_abi,
+            convert_abi_current: CONVERT_ABI_CURRENT,
+            meta_layout_hash: conv.meta.layout_hash,
+            computed_layout_hash: layout_hash,
+            fallback_available: (conv.meta.fallback.flags & VARIANT_FLAG_AVAILABLE) != 0,
+            fallback_max_verts: conv.meta.fallback.max_verts,
+            fallback_max_prims: conv.meta.fallback.max_prims,
+            fallback_vertex_bytes: conv.meta.fallback.vertex_bytes,
+            fallback_max_groups: conv.meta.fallback.max_groups,
+            fallback_idx_region: conv.meta.fallback.idx_region,
+            fallback_num_threads_x: conv.meta.fallback.numthreads_x,
+            fallback_num_threads_y: conv.meta.fallback.numthreads_y,
+            fallback_num_threads_z: conv.meta.fallback.numthreads_z,
+            fallback_cs_size: conv.meta.fallback.cs_size,
+            fallback_vs_size: conv.meta.fallback.vs_size,
+            actual_cs_size: conv.fallback_cs.len() as u32,
+            actual_vs_size: conv.fallback_vs.len() as u32,
+            meta_parsed: meta_ok,
+            parsed_max_verts: u32::from(ms_meta.shader_max_verts),
+            parsed_max_prims: u32::from(ms_meta.shader_max_prims),
+            parsed_num_threads_x: u32::from(ms_meta.numthreads_x),
+            parsed_num_threads_y: u32::from(ms_meta.numthreads_y),
+            parsed_num_threads_z: u32::from(ms_meta.numthreads_z),
+            parsed_output_topology: u32::from(ms_meta.output_topology),
+            entry_vertex_stride: entry.map(|e| e.geometry.vertex_stride).unwrap_or(0),
+            scratch_cap: K_SCRATCH_CAP,
+            fallback_index_size: conv.meta.fallback.index_size,
+            fallback_index_r16: (conv.meta.fallback.flags & VARIANT_FLAG_INDEX_R16) != 0,
+            fallback_compacted: (conv.meta.fallback.flags & VARIANT_FLAG_COMPACTED) != 0,
+            fallback_flags: conv.meta.fallback.flags,
+            fallback_draw_args_offset: conv.meta.fallback.draw_args_offset,
+            fallback_trash_offset: conv.meta.fallback.trash_offset,
+        };
+        fallback_valid = validate_fallback_variant(&fb) == FastReject::None;
+    }
+
+    // 5. Lower PS 16-bit if needed, persist gfx_state.bin, compute aux hash
+    let native16 = get_device_native16(dev);
+    let ps_lowered = lower_ps_if_needed(ps_bytes, native16);
+    let ps_used = ps_lowered.as_deref().unwrap_or(ps_bytes);
+    if conv.ok && !conv.bundle_dir.as_os_str().is_empty() && pod_safe {
+        write_gfx_state_sidecar_if_missing(&conv.bundle_dir, pod_stream.as_bytes());
+    }
+    let gfx_aux_hash = if pod_safe {
+        compute_gfx_aux_hash(pod_stream.as_bytes(), ps_used)
+    } else {
+        0
+    };
+    let pso_crc = if conv.meta.bundle_crc32 != 0 {
+        conv.meta.bundle_crc32
+    } else {
+        conv.artifact_crc32
+    };
+
+    // 6. Create emulated PSOs
+    let mut fast_var = VariantInfo::default();
+    let mut fb_var = VariantInfo::default();
+    let mut as_cs_pso = None;
+    let mut deferred_fallback = None;
+    let mut auto_fast = false;
+
+    if fast_valid && rs_ready && !res.rejected {
+        // SAFETY: `dev`, `compute_rs`, and `ops` are valid.
+        if let (Ok(cs), Ok(gfx)) = (
+            unsafe {
+                create_cs_pso(
+                    dev,
+                    compute_rs,
+                    &conv.fast_cs,
+                    ops,
+                    layout_hash,
+                    pso_crc,
+                    PsoStage::CsFast,
+                    0,
+                )
+            },
+            unsafe {
+                create_gfx_pso(
+                    dev2,
+                    &emu_base_stream,
+                    ps_used,
+                    &conv.fast_vs,
+                    ops,
+                    layout_hash,
+                    pso_crc,
+                    PsoStage::GfxFast,
+                    gfx_aux_hash,
+                    pod_safe,
+                    false,
+                )
+            },
+        ) {
+            fast_var = VariantInfo {
+                available: true,
+                cs: Some(cs),
+                gfx: Some(gfx),
+                max_prims: conv.meta.fast.max_prims,
+                max_groups: conv.meta.fast.max_groups,
+                idx_region: conv.meta.fast.idx_region,
+                compacted: (conv.meta.fast.flags & VARIANT_FLAG_COMPACTED) != 0,
+                index_r16: (conv.meta.fast.flags & VARIANT_FLAG_INDEX_R16) != 0,
+            };
+            auto_fast = auto_fast_eligible;
+        }
+    }
+
+    if fallback_valid && rs_ready && !res.rejected && has_as && !conv.as_cs.is_empty() {
+        // SAFETY: `dev` and `compute_rs` are valid.
+        match unsafe {
+            create_cs_pso(
+                dev,
+                compute_rs,
+                &conv.as_cs,
+                ops,
+                layout_hash,
+                pso_crc,
+                PsoStage::AsCs,
+                0,
+            )
+        } {
+            Ok(p) => as_cs_pso = Some(p),
+            Err(hr) => {
+                write_failure_json(
+                    &format!("unknown_{as_hash64:016x}"),
+                    "emu_as_cs",
+                    hr,
+                    "emu_as_cs_failed",
+                    &layout_hex,
+                );
+                fallback_valid = false;
+            }
+        }
+    }
+
+    if fallback_valid && rs_ready && !res.rejected {
+        if fast_var.available {
+            // Retain device2 & compute_rs refs for lazy fallback creation.
+            // SAFETY: Both pointers are live COM objects (`ID3D12Device2` inherits `IUnknown`).
+            unsafe {
+                let d_unk = dev2 as *mut mh_d3d12_raw::vtables::IUnknown;
+                ((*(*d_unk).vtbl).add_ref)(d_unk);
+                ((*(*compute_rs).vtbl).base.base.base.add_ref)(compute_rs as *mut _);
+            }
+            deferred_fallback = Some(DeferredFallback {
+                attempted: false,
+                dev: dev2,
+                compute_rs,
+                base_stream: emu_base_stream,
+                ps_bytes: ps_used.to_vec(),
+                cs_bytes: conv.fallback_cs,
+                vs_bytes: conv.fallback_vs,
+                layout_hash,
+                bundle_crc: pso_crc,
+                max_prims: conv.meta.fallback.max_prims,
+                max_groups: conv.meta.fallback.max_groups,
+                idx_region: conv.meta.fallback.idx_region,
+                gfx_aux_hash,
+                pod_safe,
+                is_line,
+            });
+        } else if let (Ok(cs), Ok(gfx)) = (
+            unsafe {
+                create_cs_pso(
+                    dev,
+                    compute_rs,
+                    &conv.fallback_cs,
+                    ops,
+                    layout_hash,
+                    pso_crc,
+                    PsoStage::CsFallback,
+                    0,
+                )
+            },
+            unsafe {
+                create_gfx_pso(
+                    dev2,
+                    &emu_base_stream,
+                    ps_used,
+                    &conv.fallback_vs,
+                    ops,
+                    layout_hash,
+                    pso_crc,
+                    PsoStage::GfxFallback,
+                    gfx_aux_hash,
+                    pod_safe,
+                    is_line,
+                )
+            },
+        ) {
+            fb_var = VariantInfo {
+                available: true,
+                cs: Some(cs),
+                gfx: Some(gfx),
+                max_prims: conv.meta.fallback.max_prims,
+                max_groups: conv.meta.fallback.max_groups,
+                idx_region: conv.meta.fallback.idx_region,
+                compacted: false,
+                index_r16: false,
+            };
+        }
+    }
+
+    let _ = entry_flags;
+    let _ = MregOutputTopology::Triangle;
+
+    let emu = Box::leak(Box::new(Mutex::new(EmuPso {
+        layout_hash,
+        mesh_group_id: mgid,
+        ms_hash64,
+        root_sig_hash64,
+        has_entry: entry.is_some(),
+        entry_index_size: entry.map(|e| u32::from(e.geometry.index_size)).unwrap_or(0),
+        entry_uvi_size: entry
+            .map(|e| u32::from(e.geometry.unique_vertex_index_size))
+            .unwrap_or(0),
+        rejected: res.rejected,
+        auto_fast,
+        has_as,
+        is_line,
+        game_rs: game_rs_ptr as usize,
+        gfx_rs,
+        compute_rs,
+        rs_params,
+        emu_uav,
+        emu_srv,
+        emu_args,
+        emu_off,
+        as_cs_pso,
+        fast: fast_var,
+        fallback: fb_var,
+        deferred_fallback,
+    })));
+
+    if let Ok(mut g) = pso_map().write() {
+        g.insert(game_pso as usize, emu);
+        // Also register canonical ID3D12PipelineState* if distinct.
+        let mut q_raw: *mut c_void = ptr::null_mut();
+        // SAFETY: `game_pso` is a live COM PSO.
+        let qhr = unsafe {
+            let p = game_pso as *mut ID3D12PipelineState;
+            ((*(*p).vtbl).base.base.base.base.query_interface)(
+                p as *mut _,
+                &IID_ID3D12_PIPELINE_STATE,
+                &mut q_raw,
+            )
+        };
+        if qhr >= 0 && !q_raw.is_null() {
+            if q_raw != game_pso {
+                g.insert(q_raw as usize, emu);
+            }
+            // SAFETY: Release our temporary QI ref.
+            unsafe {
+                let p = q_raw as *mut ID3D12PipelineState;
+                ((*(*p).vtbl).base.base.base.base.release)(p as *mut _);
+            }
+        }
+    }
+
+    capture_pso(layout_hash, has_as, is_line, hr_stand >= 0 && conv.ok);
+    hr_stand
+}
+
+// ---------------------------------------------------------------------------
+// Variant selection helper
+// ---------------------------------------------------------------------------
+struct VariantSelection {
+    choice: VariantChoice,
+}
+
+fn evaluate_variant_selection(s: &ClState, e: &EmuPso) -> VariantSelection {
+    let mut pat = DispatchPattern {
+        args: Vec::with_capacity(s.gfx.args.len()),
+        has_ib: s.has_ib,
+        ib_location: s.ib.buffer_location,
+        ib_size: s.ib.size_in_bytes,
+        ib_format: s.ib.format,
+        vbs: s
+            .vbs
+            .iter()
+            .map(|(slot, vb)| DispatchVbPattern {
+                slot: *slot,
+                location: vb.buffer_location,
+                size: vb.size_in_bytes,
+                stride: vb.stride_in_bytes,
+            })
+            .collect(),
+    };
+    pat.vbs.sort_by_key(|v| v.slot);
+    for (i, a) in s.gfx.args.iter().enumerate() {
+        let ap = match a {
+            RootArg::Cbv(v) => DispatchArgPattern {
+                index: i as u32,
+                kind: DispatchArgPattern::KIND_CBV,
+                value: *v,
+                ..Default::default()
+            },
+            RootArg::Srv(v) => DispatchArgPattern {
+                index: i as u32,
+                kind: DispatchArgPattern::KIND_SRV,
+                value: *v,
+                ..Default::default()
+            },
+            RootArg::Uav(v) => DispatchArgPattern {
+                index: i as u32,
+                kind: DispatchArgPattern::KIND_UAV,
+                value: *v,
+                ..Default::default()
+            },
+            RootArg::Table(v) => DispatchArgPattern {
+                index: i as u32,
+                kind: DispatchArgPattern::KIND_TABLE,
+                value: *v,
+                ..Default::default()
+            },
+            RootArg::Consts(vals) => {
+                let bytes = if vals.is_empty() {
+                    &[][..]
+                } else {
+                    // SAFETY: `vals` is a valid slice of initialized `u32` values.
+                    unsafe {
+                        core::slice::from_raw_parts(
+                            vals.as_ptr() as *const u8,
+                            vals.len() * size_of::<u32>(),
+                        )
+                    }
+                };
+                DispatchArgPattern {
+                    index: i as u32,
+                    kind: DispatchArgPattern::KIND_CONSTS,
+                    value: 0,
+                    size: vals.len() as u32,
+                    const_hash: if vals.is_empty() { 0 } else { fnv1a64(bytes) },
+                }
+            }
+            RootArg::None => continue,
+        };
+        pat.args.push(ap);
+    }
+
+    let _key = make_dispatch_key(e.root_sig_hash64, e.ms_hash64, &pat);
+    let valid_group_match = (e.has_entry && e.mesh_group_id != 0) || e.auto_fast;
+    let _ = e.layout_hash;
+
+    let mut index_evidence = false;
+    let mut inferred_index_size = 0u32;
+    let lim = e.rs_params.len().min(s.gfx.args.len());
+    for i in 0..lim {
+        let p = &e.rs_params[i];
+        if p.typ == D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS
+            && p.space == 0
+            && p.shader_register == 1
+            && p.num_dwords >= 1
+        {
+            if let RootArg::Consts(ref vals) = s.gfx.args[i] {
+                if let Some(&v) = vals.first() {
+                    if v == 2 || v == 4 {
+                        inferred_index_size = v;
+                        index_evidence = true;
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    let index_mismatch = index_evidence
+        && e.has_entry
+        && (e.entry_index_size != inferred_index_size || e.entry_uvi_size != inferred_index_size);
+
+    VariantSelection {
+        choice: choose_variant_for_pso(
+            valid_group_match,
+            index_evidence,
+            index_mismatch,
+            e.auto_fast,
+            e.fast.available,
+            e.fallback.available,
+        ),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Lazy restore, CL reset, ExecuteCommandLists
+// ---------------------------------------------------------------------------
+/// Restores game pipeline state on `cl` if an emulated dispatch left it dirty.
+///
+/// # Safety
+/// `cl` must be a valid live `ID3D12GraphicsCommandList*` and `ops` must be unhooked originals.
+pub unsafe fn flush_emu_state_if_active(cl: *mut ID3D12GraphicsCommandList, ops: &EmuClOps) {
+    if cl.is_null() || !any_emu_active() {
+        return;
+    }
+    let Some(arc) = find_cl_state(cl as usize) else {
+        return;
+    };
+    let Ok(mut s) = arc.lock() else {
+        return;
+    };
+    if !s.emu_active {
+        return;
+    }
+    let (Some(set_pso), Some(set_gfx_rs), Some(set_ib), Some(set_topo), Some(set_cmp_rs)) = (
+        ops.set_pipeline_state,
+        ops.set_graphics_rs,
+        ops.ia_set_index_buffer,
+        ops.ia_set_primitive_topology,
+        ops.set_compute_rs,
+    ) else {
+        return;
+    };
+    // SAFETY: `cl` is live and `ops` are unhooked originals.
+    unsafe {
+        if s.pso != 0 {
+            set_pso(cl, s.pso as *mut c_void);
+        }
+        if s.gfx.rs != 0 {
+            set_gfx_rs(cl, s.gfx.rs as *mut c_void);
+            bind_root_args(cl, ops, &s.gfx, true);
+        } else {
+            set_gfx_rs(cl, ptr::null_mut());
+        }
+        if s.has_ib {
+            set_ib(cl, &s.ib);
+        } else {
+            set_ib(cl, ptr::null());
+        }
+        set_topo(cl, s.topo);
+        if s.cmp.rs != 0 {
+            set_cmp_rs(cl, s.cmp.rs as *mut c_void);
+            bind_root_args(cl, ops, &s.cmp, false);
+        } else {
+            set_cmp_rs(cl, ptr::null_mut());
+        }
+    }
+    s.emu_dirty_reset();
+}
+
+pub fn on_cl_reset(cl: *mut c_void) {
+    let Some(arc) = find_cl_state(cl as usize) else {
+        return;
+    };
+    let Ok(mut s) = arc.lock() else {
+        return;
+    };
+    s.emu_dirty_reset();
+    if !s.emu_upload_slots.is_empty() {
+        if let Some(slot) = find_emu_device(s.emu_device) {
+            if let Ok(_rl) = slot.record_mu.lock() {
+                if let Ok(mut d) = slot.inner.lock() {
+                    let mut unexecuted = false;
+                    if let Ok(mut u) = d.upload_mu.lock() {
+                        let u = &mut *u;
+                        for r in &s.emu_upload_slots {
+                            if release_reserved_upload_slot(
+                                r.slot,
+                                r.reserva_id,
+                                &mut u.slot_pending,
+                                &mut u.slot_reserva_id,
+                            ) {
+                                unexecuted = true;
+                            }
+                        }
+                    }
+                    if unexecuted {
+                        d.scratch_state = d.committed_scratch_state;
+                        if s.emu_touched_norm {
+                            d.norm_state = d.committed_norm_state;
+                        }
+                        if s.emu_touched_draw_rec {
+                            d.draw_rec_state = d.committed_draw_rec_state;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    s.emu_upload_reset();
+}
+
+/// Wraps `ID3D12CommandQueue::ExecuteCommandLists` to signal the upload ring fence
+/// and enforce single-queue fail-safe.
+///
+/// # Safety
+/// Arguments match `ID3D12CommandQueue::ExecuteCommandLists`.
+pub unsafe fn handle_execute_command_lists(
+    queue: *mut ID3D12CommandQueue,
+    num_lists: u32,
+    lists: *const *mut ID3D12CommandList,
+    orig: PfnQueueExecuteCommandLists,
+) {
+    let mut collected_slots: Vec<UploadSlotRef> = Vec::new();
+    let mut touched_scratch = None;
+    let mut touched_norm = None;
+    let mut touched_draw_rec = None;
+    let mut dev_slot: Option<&'static EmuDeviceSlot> = None;
+
+    if !queue.is_null() && !lists.is_null() && num_lists > 0 {
+        // SAFETY: Caller guarantees `lists` has `num_lists` readable entries.
+        let list_slice = unsafe { core::slice::from_raw_parts(lists, num_lists as usize) };
+        for &cl in list_slice {
+            let Some(arc) = find_cl_state(cl as usize) else {
+                continue;
+            };
+            let Ok(s) = arc.lock() else {
+                continue;
+            };
+            if s.emu_upload_slots.is_empty() {
+                continue;
+            }
+            if dev_slot.is_none() {
+                dev_slot = find_emu_device(s.emu_device);
+            }
+            if let Some(ds) = dev_slot {
+                if let Ok(d) = ds.inner.lock() {
+                    if s.emu_device != d.key {
+                        continue;
+                    }
+                }
+            }
+            collected_slots.extend_from_slice(&s.emu_upload_slots);
+            if s.emu_scratch_recorded {
+                touched_scratch = Some(s.emu_scratch_state_after);
+            }
+            if s.emu_touched_norm {
+                touched_norm = Some(s.emu_norm_state_after);
+            }
+            if s.emu_touched_draw_rec {
+                touched_draw_rec = Some(s.emu_draw_rec_state_after);
+            }
+        }
+    }
+
+    let Some(ds) = dev_slot else {
+        // SAFETY: No emulated CLs in this batch; forward directly.
+        unsafe { orig(queue, num_lists, lists) };
+        return;
+    };
+    if collected_slots.is_empty() {
+        // SAFETY: No upload slots to track; forward directly.
+        unsafe { orig(queue, num_lists, lists) };
+        return;
+    }
+
+    let (signal_val, fence_ptr) = {
+        let Ok(mut d) = ds.inner.lock() else {
+            // SAFETY: Lock poisoned; still forward original execution.
+            unsafe { orig(queue, num_lists, lists) };
+            return;
+        };
+        let d = &mut *d;
+        let Ok(_submit_guard) = d.submit_mu.lock() else {
+            // SAFETY: Lock poisoned; forward original execution.
+            unsafe { orig(queue, num_lists, lists) };
+            return;
+        };
+        let mut disabled = d.multi_queue_disabled.load(Ordering::Acquire);
+        if !disabled {
+            let qaddr = queue as usize;
+            match d
+                .first_queue
+                .compare_exchange(0, qaddr, Ordering::AcqRel, Ordering::Acquire)
+            {
+                Ok(_) => {}
+                Err(existing) if existing == qaddr => {}
+                Err(_) => {
+                    d.multi_queue_disabled.store(true, Ordering::Release);
+                    disabled = true;
+                }
+            }
+        }
+        let mut sv = 0u64;
+        if !disabled {
+            if let Ok(mut u) = d.upload_mu.lock() {
+                let u = &mut *u;
+                u.fence_next = u.fence_next.wrapping_add(1).max(1);
+                sv = u.fence_next;
+                for r in &collected_slots {
+                    assign_upload_slot_execution(
+                        r.slot,
+                        r.reserva_id,
+                        sv,
+                        &mut u.slot_pending,
+                        &u.slot_reserva_id,
+                    );
+                }
+            }
+            if let Some(st) = touched_scratch {
+                d.committed_scratch_state = st;
+            }
+            if let Some(st) = touched_norm {
+                d.committed_norm_state = st;
+            }
+            if let Some(st) = touched_draw_rec {
+                d.committed_draw_rec_state = st;
+            }
+        }
+        let fp = d.fence.as_ref().map(|f| f.as_ptr()).unwrap_or(ptr::null_mut());
+        (sv, fp)
+    };
+
+    // SAFETY: Execute the real command lists on the queue.
+    unsafe { orig(queue, num_lists, lists) };
+    if signal_val != 0 && !fence_ptr.is_null() {
+        // SAFETY: `queue` and `fence_ptr` are valid live COM objects.
+        unsafe {
+            let _ = ((*(*queue).vtbl).signal)(queue, fence_ptr as *mut c_void, signal_val);
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// DispatchMesh emulation
+// ---------------------------------------------------------------------------
+unsafe fn get_device_from_cl(cl6: *mut ID3D12GraphicsCommandList6) -> *mut ID3D12Device {
+    let mut raw: *mut c_void = ptr::null_mut();
+    // SAFETY: `cl6` inherits `ID3D12DeviceChild` (slot 7 = `GetDevice`).
+    let hr = unsafe {
+        ((*(*cl6).vtbl).base.base.base.base.base.base.base.base.get_device)(
+            cl6 as *mut c_void,
+            &IID_ID3D12_DEVICE,
+            &mut raw,
+        )
+    };
+    if hr >= 0 {
+        raw as *mut ID3D12Device
+    } else {
+        ptr::null_mut()
+    }
+}
+
+/// Emulates `ID3D12GraphicsCommandList6::DispatchMesh`. Returns `true` if drawn.
+///
+/// # Safety
+/// `self_` must be a live `ID3D12GraphicsCommandList6*` and `ops` must be unhooked originals.
+pub unsafe fn handle_dispatch_mesh(
+    self_: *mut ID3D12GraphicsCommandList6,
+    x: u32,
+    y: u32,
+    z: u32,
+    ops: &EmuClOps,
+) -> bool {
+    if self_.is_null() {
+        return false;
+    }
+    let Some(cl_arc) = get_cl_state(self_ as usize) else {
+        return false;
+    };
+    let Ok(mut s) = cl_arc.lock() else {
+        return false;
+    };
+    let Some(pso_cell) = find_emu_pso(s.pso) else {
+        return false;
+    };
+    let (
+        Some(resource_barrier),
+        Some(set_pso),
+        Some(set_cmp_rs),
+        Some(set_gfx_rs),
+        Some(set_cmp_uav),
+        Some(set_cmp_srv),
+        Some(set_cmp_consts),
+        Some(set_gfx_srv),
+        Some(set_gfx_consts),
+        Some(set_ib),
+        Some(set_topo),
+        Some(dispatch),
+        Some(draw_indexed),
+        Some(exec_indirect),
+        Some(copy_buf),
+    ) = (
+        ops.resource_barrier,
+        ops.set_pipeline_state,
+        ops.set_compute_rs,
+        ops.set_graphics_rs,
+        ops.set_compute_uav,
+        ops.set_compute_srv,
+        ops.set_compute_consts,
+        ops.set_graphics_srv,
+        ops.set_graphics_consts,
+        ops.ia_set_index_buffer,
+        ops.ia_set_primitive_topology,
+        ops.dispatch,
+        ops.draw_indexed_instanced,
+        ops.execute_indirect,
+        ops.copy_buffer_region,
+    )
+    else {
+        return false;
+    };
+
+    // Get device for scratch/upload ring
+    // SAFETY: `self_` is a live command list.
+    let raw_dev = unsafe { get_device_from_cl(self_) };
+    if raw_dev.is_null() {
+        return false;
+    }
+    // SAFETY: Wrap `raw_dev` so it is released on drop.
+    let dev_guard = unsafe { ComPtr::from_raw(raw_dev) }.unwrap();
+    let dev_ops = EmuDeviceOps {
+        create_compute_pso: ops.create_compute_pso,
+        create_gfx_pso: ops.create_gfx_pso,
+        create_buffer: ops.create_buffer,
+        create_root_signature: ops.create_root_signature,
+        create_command_signature: ops.create_command_signature,
+    };
+    // SAFETY: `dev_guard` is live.
+    let Some(ds) = (unsafe { get_or_create_emu_device(dev_guard.as_ptr(), &dev_ops) }) else {
+        return false;
+    };
+    let Ok(_rec_guard) = ds.record_mu.lock() else {
+        return false;
+    };
+    let Ok(mut d) = ds.inner.lock() else {
+        return false;
+    };
+    if d.multi_queue_disabled.load(Ordering::Acquire) {
+        return false;
+    }
+
+    let Ok(mut e) = pso_cell.lock() else {
+        return false;
+    };
+    if e.rejected || s.gfx.rs != e.game_rs {
+        return false;
+    }
+    if e.emu_uav < 0
+        || e.emu_srv < 0
+        || e.emu_args < 0
+        || e.emu_off < 0
+        || e.compute_rs.is_null()
+        || e.gfx_rs.is_null()
+    {
+        return false;
+    }
+
+    let mut sel = evaluate_variant_selection(&s, &e);
+    if (sel.choice != VariantChoice::Fast || !e.fast.available)
+        && !e.fallback.available
+        && e.deferred_fallback.is_some()
+    {
+        // SAFETY: `rec_guard` serializes device access.
+        if unsafe { ensure_fallback_variant(&mut e, &dev_ops) } {
+            sel = evaluate_variant_selection(&s, &e);
+        }
+    }
+    if sel.choice == VariantChoice::None {
+        return false;
+    }
+    let v = match sel.choice {
+        VariantChoice::Fast => &e.fast,
+        VariantChoice::Fallback => &e.fallback,
+        VariantChoice::None => unreachable!(),
+    };
+    if !v.available || v.max_groups == 0 || v.max_prims == 0 {
+        return false;
+    }
+    let (Some(v_cs), Some(v_gfx)) = (v.cs.as_ref(), v.gfx.as_ref()) else {
+        return false;
+    };
+    if d.scratch.is_none() || d.zero_blob.is_none() || d.draw_indexed_sig.is_none() {
+        return false;
+    }
+    if e.has_as && (e.as_cs_pso.is_none() || d.dispatch_sig.is_none() || d.as_dispatch_arg_buf.is_none()) {
+        return false;
+    }
+
+    let (cx, cy, cz) = if e.has_as {
+        (x, y, z)
+    } else {
+        compute_chunk_dims(x, y, z, v.max_groups)
+    };
+    if cx == 0 || cy == 0 || cz == 0 {
+        return false;
+    }
+    let verts_per_prim = if e.is_line { 2u64 } else { 3u64 };
+    if !v.compacted && !e.has_as {
+        let max_idx = u64::from(v.max_prims) * verts_per_prim;
+        if u64::from(cx)
+            .checked_mul(u64::from(cy))
+            .and_then(|xy| xy.checked_mul(u64::from(cz)))
+            .and_then(|g| g.checked_mul(max_idx))
+            .is_none_or(|c| c == 0 || c > u64::from(u32::MAX))
+        {
+            return false;
+        }
+    }
+
+    // Reserve upload ring slots
+    let fx = u64::from(x).div_ceil(u64::from(cx));
+    let fy = u64::from(y).div_ceil(u64::from(cy));
+    let fz = u64::from(z).div_ceil(u64::from(cz));
+    let total_chunks = fx.saturating_mul(fy).saturating_mul(fz);
+    let old_slot_count = s.emu_upload_slots.len();
+    let mut accepted = 0u64;
+    if let Ok(mut u) = d.upload_mu.lock() {
+        let mut idx = u.cursor;
+        let mut examined = 0u32;
+        let mut completed = 0u64;
+        let mut fresh = false;
+        while accepted < total_chunks && examined < UPLOAD_SLOTS {
+            examined += 1;
+            let slot_idx = idx;
+            idx = (slot_idx + 1) % UPLOAD_SLOTS;
+            let pending = u.slot_pending[slot_idx as usize];
+            if pending != 0 {
+                if !fresh {
+                    completed = d
+                        .fence
+                        .as_ref()
+                        // SAFETY: Fence is live.
+                        .map(|f| unsafe { ((*(*f.as_ptr()).vtbl).get_completed_value)(f.as_ptr()) })
+                        .unwrap_or(0);
+                    fresh = true;
+                }
+                if !upload_slot_free_for_reserve(pending, completed) {
+                    continue;
+                }
+            }
+            let rid = next_upload_reservation_id(&mut u.reserva_id_next);
+            {
+                let u_mut = &mut *u;
+                reserve_upload_slot(slot_idx, rid, &mut u_mut.slot_pending, &mut u_mut.slot_reserva_id);
+            }
+            u.cursor = (slot_idx + 1) % UPLOAD_SLOTS;
+            s.emu_upload_slots.push(UploadSlotRef {
+                slot: slot_idx,
+                reserva_id: rid,
+            });
+            accepted += 1;
+        }
+    }
+    if accepted == 0 {
+        return false;
+    }
+    s.emu_device = d.key;
+
+    let cl = self_ as *mut ID3D12GraphicsCommandList;
+    let scratch_res = d.scratch.as_ref().unwrap().as_ptr() as *mut c_void;
+    let zero_blob_ptr = d.zero_blob.as_ref().unwrap().as_ptr() as *mut c_void;
+    let draw_sig_ptr = d.draw_indexed_sig.as_ref().unwrap().as_ptr() as *mut c_void;
+    let disp_sig_ptr = d.dispatch_sig.as_ref().map(|p| p.as_ptr() as *mut c_void).unwrap_or(ptr::null_mut());
+    let as_arg_ptr = d.as_dispatch_arg_buf.as_ref().map(|p| p.as_ptr() as *mut c_void).unwrap_or(ptr::null_mut());
+    let scratch_va = d.scratch_va;
+    let mut scratch_state = d.scratch_state;
+
+    let ib_fmt = if v.index_r16 {
+        DXGI_FORMAT_R16_UINT
+    } else {
+        DXGI_FORMAT_R32_UINT
+    };
+    let need_compute_rs = !s.emu_active || s.emu_bound_compute_rs != e.compute_rs as usize;
+    let need_gfx_rs = !s.emu_active || s.emu_bound_gfx_rs != e.gfx_rs as usize;
+    let need_rs_or_args = need_compute_rs || need_gfx_rs || s.emu_bound_args_ver != s.state_ver;
+    let need_scratch = !s.emu_active || s.emu_bound_scratch_va != scratch_va;
+    let need_topo = !s.emu_active || !s.emu_bound_topo_tri;
+    let need_ib = !s.emu_active
+        || s.emu_bound_scratch_va != scratch_va
+        || s.emu_bound_ib_size != v.idx_region
+        || s.emu_bound_ib_fmt != ib_fmt;
+
+    set_emu_active(&mut s, true);
+    // SAFETY: `cl` is live and all `ops` are unhooked originals.
+    unsafe {
+        if need_compute_rs {
+            set_cmp_rs(cl, e.compute_rs as *mut c_void);
+            s.emu_bound_compute_rs = e.compute_rs as usize;
+            s.emu_bound_off_valid = false;
+        }
+        if need_rs_or_args {
+            bind_root_args(cl, ops, &s.gfx, false);
+        }
+        if need_compute_rs || need_scratch {
+            set_cmp_uav(cl, e.emu_uav as u32, scratch_va);
+        }
+        if need_gfx_rs {
+            set_gfx_rs(cl, e.gfx_rs as *mut c_void);
+            s.emu_bound_gfx_rs = e.gfx_rs as usize;
+            s.emu_bound_off_valid = false;
+        }
+        if need_rs_or_args {
+            bind_root_args(cl, ops, &s.gfx, true);
+            s.emu_bound_args_ver = s.state_ver;
+        }
+        if need_gfx_rs || need_scratch {
+            set_gfx_srv(cl, e.emu_srv as u32, scratch_va);
+        }
+        if need_scratch {
+            s.emu_bound_scratch_va = scratch_va;
+        }
+        if e.is_line {
+            set_topo(cl, D3D_PRIMITIVE_TOPOLOGY_LINELIST);
+            s.emu_bound_topo_tri = false;
+        } else if need_topo {
+            set_topo(cl, D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+            s.emu_bound_topo_tri = true;
+        }
+        if need_ib {
+            let ibv = D3D12IndexBufferView {
+                buffer_location: scratch_va,
+                size_in_bytes: v.idx_region,
+                format: ib_fmt,
+            };
+            set_ib(cl, &ibv);
+            s.emu_bound_ib_size = v.idx_region;
+            s.emu_bound_ib_fmt = ib_fmt;
+        }
+    }
+
+    s.emu_scratch_recorded = true;
+    s.emu_scratch_state_after = scratch_state;
+
+    let mut chunk_idx = 0usize;
+    let max_slots = accepted as usize;
+    let mut oz = 0u32;
+    while oz < z && chunk_idx < max_slots {
+        let mut oy = 0u32;
+        while oy < y && chunk_idx < max_slots {
+            let mut ox = 0u32;
+            while ox < x && chunk_idx < max_slots {
+                let nx = cx.min(x - ox);
+                let ny = cy.min(y - oy);
+                let nz = cz.min(z - oz);
+                let slot_id = s.emu_upload_slots[old_slot_count + chunk_idx].slot;
+                chunk_idx += 1;
+
+                // SAFETY: `d.upload_ptr` maps `UPLOAD_SLOTS * 4` u32s.
+                unsafe {
+                    let dims = d.upload_ptr.add((slot_id as usize) * 4);
+                    *dims.add(0) = nx;
+                    *dims.add(1) = ny;
+                    *dims.add(2) = nz;
+                    *dims.add(3) = 0;
+                }
+                let dims_va = d.upload_va + u64::from(slot_id) * 16;
+
+                if e.has_as {
+                    let as_pso = e.as_cs_pso.as_ref().unwrap();
+                    // SAFETY: `cl` is live; barriers keep scratch and `as_arg_ptr` strictly synchronized.
+                    unsafe {
+                        if scratch_state != D3D12_RESOURCE_STATE_COPY_DEST {
+                            let tb = make_transition(
+                                scratch_res,
+                                scratch_state,
+                                D3D12_RESOURCE_STATE_COPY_DEST,
+                            );
+                            resource_barrier(cl, 1, &tb);
+                            scratch_state = D3D12_RESOURCE_STATE_COPY_DEST;
+                            s.emu_scratch_state_after = scratch_state;
+                        }
+                        copy_buf(
+                            cl,
+                            scratch_res,
+                            u64::from(K_AS_HEADER_OFFSET),
+                            zero_blob_ptr,
+                            0,
+                            32,
+                        );
+                        copy_buf(
+                            cl,
+                            scratch_res,
+                            u64::from(K_DRAW_ARGS_OFFSET),
+                            zero_blob_ptr,
+                            0,
+                            4,
+                        );
+                        let tb_uav = make_transition(
+                            scratch_res,
+                            D3D12_RESOURCE_STATE_COPY_DEST,
+                            D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                        );
+                        resource_barrier(cl, 1, &tb_uav);
+                        scratch_state = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+                        s.emu_scratch_state_after = scratch_state;
+
+                        let zero_off = [0u32; 3];
+                        let need_zero = !s.emu_bound_off_valid || s.emu_bound_off != zero_off;
+                        set_pso(cl, as_pso.as_ptr() as *mut c_void);
+                        set_cmp_srv(cl, e.emu_args as u32, dims_va);
+                        if need_zero {
+                            set_cmp_consts(
+                                cl,
+                                e.emu_off as u32,
+                                EMU_OFF_DWORDS,
+                                zero_off.as_ptr() as *const c_void,
+                                0,
+                            );
+                        }
+                        dispatch(cl, nx, ny, nz);
+
+                        let mut bars = [make_transition(
+                            scratch_res,
+                            D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                            D3D12_RESOURCE_STATE_COPY_SOURCE,
+                        ); 2];
+                        let mut nb = 1u32;
+                        if d.as_dispatch_arg_state != D3D12_RESOURCE_STATE_COPY_DEST {
+                            bars[1] = make_transition(
+                                as_arg_ptr,
+                                d.as_dispatch_arg_state,
+                                D3D12_RESOURCE_STATE_COPY_DEST,
+                            );
+                            nb = 2;
+                        }
+                        resource_barrier(cl, nb, bars.as_ptr());
+                        scratch_state = D3D12_RESOURCE_STATE_COPY_SOURCE;
+                        s.emu_scratch_state_after = scratch_state;
+                        d.as_dispatch_arg_state = D3D12_RESOURCE_STATE_COPY_DEST;
+
+                        copy_buf(
+                            cl,
+                            as_arg_ptr,
+                            0,
+                            scratch_res,
+                            u64::from(K_AS_DISPATCH_ARGS_OFFSET),
+                            12,
+                        );
+
+                        let bars2 = [
+                            make_transition(
+                                scratch_res,
+                                D3D12_RESOURCE_STATE_COPY_SOURCE,
+                                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                            ),
+                            make_transition(
+                                as_arg_ptr,
+                                D3D12_RESOURCE_STATE_COPY_DEST,
+                                D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT,
+                            ),
+                        ];
+                        resource_barrier(cl, 2, bars2.as_ptr());
+                        scratch_state = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+                        s.emu_scratch_state_after = scratch_state;
+                        d.as_dispatch_arg_state = D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT;
+
+                        set_pso(cl, v_cs.as_ptr() as *mut c_void);
+                        set_cmp_srv(cl, e.emu_args as u32, dims_va);
+                        exec_indirect(
+                            cl,
+                            disp_sig_ptr,
+                            1,
+                            as_arg_ptr,
+                            0,
+                            ptr::null_mut(),
+                            0,
+                        );
+
+                        let tb_rd = make_transition(
+                            scratch_res,
+                            D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                            K_SCRATCH_READ,
+                        );
+                        resource_barrier(cl, 1, &tb_rd);
+                        scratch_state = K_SCRATCH_READ;
+                        s.emu_scratch_state_after = scratch_state;
+
+                        set_pso(cl, v_gfx.as_ptr() as *mut c_void);
+                        set_gfx_srv(cl, e.emu_args as u32, dims_va);
+                        if need_zero {
+                            set_gfx_consts(
+                                cl,
+                                e.emu_off as u32,
+                                EMU_OFF_DWORDS,
+                                zero_off.as_ptr() as *const c_void,
+                                0,
+                            );
+                            s.emu_bound_off_valid = true;
+                            s.emu_bound_off = zero_off;
+                        }
+                        exec_indirect(
+                            cl,
+                            draw_sig_ptr,
+                            1,
+                            scratch_res,
+                            u64::from(K_DRAW_ARGS_OFFSET),
+                            ptr::null_mut(),
+                            0,
+                        );
+                    }
+                    ox += cx;
+                    continue;
+                }
+
+                // Non-AS MS path
+                // SAFETY: `cl` is live; barriers keep scratch state consistent.
+                unsafe {
+                    if scratch_state != D3D12_RESOURCE_STATE_UNORDERED_ACCESS {
+                        let tb = make_transition(
+                            scratch_res,
+                            scratch_state,
+                            D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                        );
+                        resource_barrier(cl, 1, &tb);
+                        scratch_state = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+                        s.emu_scratch_state_after = scratch_state;
+                    } else {
+                        let ub = make_uav_barrier(scratch_res);
+                        resource_barrier(cl, 1, &ub);
+                    }
+
+                    let off = [ox, oy, oz];
+                    let need_off = !s.emu_bound_off_valid || s.emu_bound_off != off;
+                    set_pso(cl, v_cs.as_ptr() as *mut c_void);
+                    set_cmp_srv(cl, e.emu_args as u32, dims_va);
+                    if need_off {
+                        set_cmp_consts(
+                            cl,
+                            e.emu_off as u32,
+                            EMU_OFF_DWORDS,
+                            off.as_ptr() as *const c_void,
+                            0,
+                        );
+                    }
+                    dispatch(cl, nx, ny, nz);
+
+                    let tb_rd = make_transition(
+                        scratch_res,
+                        D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                        K_SCRATCH_READ,
+                    );
+                    resource_barrier(cl, 1, &tb_rd);
+                    scratch_state = K_SCRATCH_READ;
+                    s.emu_scratch_state_after = scratch_state;
+
+                    set_pso(cl, v_gfx.as_ptr() as *mut c_void);
+                    set_gfx_srv(cl, e.emu_args as u32, dims_va);
+                    if need_off {
+                        set_gfx_consts(
+                            cl,
+                            e.emu_off as u32,
+                            EMU_OFF_DWORDS,
+                            off.as_ptr() as *const c_void,
+                            0,
+                        );
+                        s.emu_bound_off_valid = true;
+                        s.emu_bound_off = off;
+                    }
+
+                    let groups = u64::from(nx) * u64::from(ny) * u64::from(nz);
+                    if v.compacted {
+                        exec_indirect(
+                            cl,
+                            draw_sig_ptr,
+                            groups as u32,
+                            scratch_res,
+                            u64::from(K_DRAW_ARGS_OFFSET),
+                            ptr::null_mut(),
+                            0,
+                        );
+                    } else {
+                        let draw_count = groups * u64::from(v.max_prims) * verts_per_prim;
+                        draw_indexed(cl, draw_count as u32, 1, 0, 0, 0);
+                    }
+                }
+                ox += cx;
+            }
+            oy += cy;
+        }
+        oz += cz;
+    }
+    d.scratch_state = scratch_state;
+    capture_log(
+        "info",
+        &format!(
+            "DispatchMesh emulado variant={} has_as={} is_line={}",
+            if sel.choice == VariantChoice::Fast { "FAST" } else { "FALLBACK" },
+            e.has_as,
+            e.is_line
+        ),
+    );
+    true
+}
+
+// ---------------------------------------------------------------------------
+// ExecuteIndirect(DISPATCH_MESH) emulation
+// ---------------------------------------------------------------------------
+const COUNT_PREP_HLSL: &str = r#"
+cbuffer Prep : register(b0) { uint g_maxCount; uint g_base; uint g_stride; uint g_pad; };
+ByteAddressBuffer g_raw : register(t0);
+ByteAddressBuffer g_cnt : register(t1);
+RWByteAddressBuffer g_out : register(u0);
+[numthreads(64, 1, 1)]
+void main(uint3 tid : SV_DispatchThreadID) {
+    uint idx = g_base + tid.x;
+    if (idx >= g_maxCount) return;
+    uint count = min(g_cnt.Load(0), g_maxCount);
+    uint dstOff = idx * g_stride;
+    uint nwords = g_stride / 4;
+    if (idx < count) {
+        for (uint w = 0; w < nwords; ++w) {
+            g_out.Store(dstOff + w * 4, g_raw.Load(dstOff + w * 4));
+        }
+    } else {
+        for (uint w = 0; w < nwords; ++w) {
+            g_out.Store(dstOff + w * 4, 0u);
+        }
+    }
+}
+"#;
+
+unsafe fn query_heap_type(res: *mut ID3D12Resource) -> Option<D3D12HeapType> {
+    if res.is_null() {
+        return None;
+    }
+    let mut hp = D3D12HeapProperties::default();
+    let mut hf: D3D12HeapFlags = 0;
+    // SAFETY: `res` is a live `ID3D12Resource`.
+    let hr = unsafe { ((*(*res).vtbl).get_heap_properties)(res, &mut hp, &mut hf) };
+    if hr >= 0 {
+        Some(hp.typ)
+    } else {
+        None
+    }
+}
+
+unsafe fn ensure_norm_buffer(d: &mut EmuDevice, ops: &EmuClOps) -> bool {
+    if d.norm_buf.is_some() {
+        return true;
+    }
+    let Some(create_buf) = ops.create_buffer else {
+        return false;
+    };
+    let mut raw: *mut ID3D12Resource = ptr::null_mut();
+    // SAFETY: `d.dev` is live.
+    let hr = unsafe {
+        create_buf(
+            d.dev.as_ptr(),
+            D3D12_HEAP_TYPE_DEFAULT,
+            INDIRECT_NORM_BYTES,
+            D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+            D3D12_RESOURCE_STATE_COMMON,
+            &mut raw,
+        )
+    };
+    if hr < 0 || raw.is_null() {
+        return false;
+    }
+    // SAFETY: `create_buf` succeeded.
+    unsafe {
+        set_obj_name(raw as *mut c_void, "mesh_hybrid indirect norm");
+        if let Some(r) = ComPtr::from_raw(raw) {
+            d.norm_va = ((*(*r.as_ptr()).vtbl).get_gpu_virtual_address)(r.as_ptr());
+            d.norm_buf = Some(r);
+            d.norm_state = D3D12_RESOURCE_STATE_COMMON;
+            return true;
+        }
+    }
+    false
+}
+
+unsafe fn ensure_draw_rec_buffer(d: &mut EmuDevice, ops: &EmuClOps) -> bool {
+    if d.draw_rec_buf.is_some() {
+        return true;
+    }
+    let Some(create_buf) = ops.create_buffer else {
+        return false;
+    };
+    let mut raw: *mut ID3D12Resource = ptr::null_mut();
+    // SAFETY: `d.dev` is live.
+    let hr = unsafe {
+        create_buf(
+            d.dev.as_ptr(),
+            D3D12_HEAP_TYPE_DEFAULT,
+            INDIRECT_DRAW_REC_BYTES,
+            D3D12_RESOURCE_FLAG_NONE,
+            D3D12_RESOURCE_STATE_COMMON,
+            &mut raw,
+        )
+    };
+    if hr < 0 || raw.is_null() {
+        return false;
+    }
+    // SAFETY: `create_buf` succeeded.
+    unsafe {
+        set_obj_name(raw as *mut c_void, "mesh_hybrid indirect draw_rec");
+        if let Some(r) = ComPtr::from_raw(raw) {
+            d.draw_rec_buf = Some(r);
+            d.draw_rec_state = D3D12_RESOURCE_STATE_COMMON;
+            return true;
+        }
+    }
+    false
+}
+
+unsafe fn ensure_count_prepass(d: &mut EmuDevice, ops: &EmuClOps) -> bool {
+    if d.count_prep_pso.is_some() && d.count_prep_rs.is_some() {
+        return true;
+    }
+    let (Some(create_rs), Some(create_cs)) = (ops.create_root_signature, ops.create_compute_pso)
+    else {
+        return false;
+    };
+    let real = RealD3D12::load(ptr::null_mut()).ok();
+    let Some(serialize) = real.and_then(|r| r.serialize_versioned_root_signature) else {
+        return false;
+    };
+    let dxc = match DxcSession::discover() {
+        Ok(s) => s,
+        Err(_) => return false,
+    };
+    let Ok(cs_bin) = dxc.compile_hlsl(COUNT_PREP_HLSL, "cs_6_0", "main") else {
+        return false;
+    };
+
+    let params = [
+        D3D12RootParameter1 {
+            parameter_type: D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS,
+            data: D3D12RootParameter1Union {
+                constants: D3D12RootConstants {
+                    shader_register: 0,
+                    register_space: 0,
+                    num_32bit_values: 4,
+                },
+            },
+            shader_visibility: D3D12_SHADER_VISIBILITY_ALL,
+        },
+        D3D12RootParameter1 {
+            parameter_type: D3D12_ROOT_PARAMETER_TYPE_SRV,
+            data: D3D12RootParameter1Union {
+                descriptor: D3D12RootDescriptor1 {
+                    shader_register: 0,
+                    register_space: 0,
+                    flags: D3D12_ROOT_DESCRIPTOR_FLAG_NONE,
+                },
+            },
+            shader_visibility: D3D12_SHADER_VISIBILITY_ALL,
+        },
+        D3D12RootParameter1 {
+            parameter_type: D3D12_ROOT_PARAMETER_TYPE_SRV,
+            data: D3D12RootParameter1Union {
+                descriptor: D3D12RootDescriptor1 {
+                    shader_register: 1,
+                    register_space: 0,
+                    flags: D3D12_ROOT_DESCRIPTOR_FLAG_NONE,
+                },
+            },
+            shader_visibility: D3D12_SHADER_VISIBILITY_ALL,
+        },
+        D3D12RootParameter1 {
+            parameter_type: D3D12_ROOT_PARAMETER_TYPE_UAV,
+            data: D3D12RootParameter1Union {
+                descriptor: D3D12RootDescriptor1 {
+                    shader_register: 0,
+                    register_space: 0,
+                    flags: D3D12_ROOT_DESCRIPTOR_FLAG_DATA_VOLATILE,
+                },
+            },
+            shader_visibility: D3D12_SHADER_VISIBILITY_ALL,
+        },
+    ];
+    let vd = D3D12VersionedRootSignatureDesc {
+        version: D3D_ROOT_SIGNATURE_VERSION_1_1,
+        desc: D3D12VersionedRootSignatureDescUnion {
+            desc_1_1: D3D12RootSignatureDesc1 {
+                num_parameters: params.len() as u32,
+                p_parameters: params.as_ptr(),
+                num_static_samplers: 0,
+                p_static_samplers: ptr::null(),
+                flags: D3D12_ROOT_SIGNATURE_FLAG_NONE,
+            },
+        },
+    };
+    let mut blob_raw: *mut ID3DBlob = ptr::null_mut();
+    let mut err_raw: *mut ID3DBlob = ptr::null_mut();
+    // SAFETY: `vd` and `params` are valid for the synchronous call.
+    let hr = unsafe { serialize(&vd as *const _ as *const c_void, &mut blob_raw, &mut err_raw) };
+    // SAFETY: Owning blob pointers.
+    let blob = unsafe { ComPtr::from_raw(blob_raw) };
+    let _err = unsafe { ComPtr::from_raw(err_raw) };
+    if hr < 0 || blob.is_none() {
+        return false;
+    }
+    let b = blob.unwrap();
+    // SAFETY: `b` is a live `ID3DBlob`.
+    let (bp, bn) = unsafe {
+        (
+            ((*(*b.as_ptr()).vtbl).get_buffer_pointer)(b.as_ptr()),
+            ((*(*b.as_ptr()).vtbl).get_buffer_size)(b.as_ptr()),
+        )
+    };
+    let mut rs_raw: *mut c_void = ptr::null_mut();
+    // SAFETY: `d.dev` is live and blob is readable.
+    let hr = unsafe {
+        create_rs(
+            d.dev.as_ptr(),
+            0,
+            bp,
+            bn,
+            &IID_ID3D12_ROOT_SIGNATURE,
+            &mut rs_raw,
+        )
+    };
+    if hr < 0 || rs_raw.is_null() {
+        return false;
+    }
+    // SAFETY: `create_rs` succeeded.
+    let rs = unsafe { ComPtr::from_raw(rs_raw as *mut ID3D12RootSignature) }.unwrap();
+    let cd = D3D12ComputePipelineStateDesc {
+        p_root_signature: rs.as_ptr() as *mut c_void,
+        cs: D3D12ShaderBytecode {
+            p_shader_bytecode: cs_bin.as_ptr() as *const c_void,
+            bytecode_length: cs_bin.len(),
+        },
+        node_mask: 0,
+        cached_pso: D3D12CachedPipelineState {
+            p_cached_blob: ptr::null(),
+            cached_blob_size_in_bytes: 0,
+        },
+        flags: 0,
+    };
+    let mut pso_raw: *mut c_void = ptr::null_mut();
+    // SAFETY: `d.dev` and `cd` are valid.
+    let hr = unsafe { create_cs(d.dev.as_ptr(), &cd, &IID_ID3D12_PIPELINE_STATE, &mut pso_raw) };
+    if hr < 0 || pso_raw.is_null() {
+        return false;
+    }
+    // SAFETY: `create_cs` succeeded.
+    let pso = unsafe { ComPtr::from_raw(pso_raw as *mut ID3D12PipelineState) }.unwrap();
+    d.count_prep_rs = Some(rs);
+    d.count_prep_pso = Some(pso);
+    true
+}
+
+unsafe fn get_or_create_internal_sig(
+    d: &mut EmuDevice,
+    ops: &EmuClOps,
+    game_sig: *const c_void,
+    layout: &CommandSignatureLayout,
+    target_rs: *mut ID3D12RootSignature,
+    tail_type: u32,
+    tail_bytes: u32,
+) -> *mut ID3D12CommandSignature {
+    let key = (game_sig as usize, target_rs as usize, tail_type, tail_bytes);
+    if let Some(existing) = d.internal_sigs.get(&key) {
+        return existing.as_ptr();
+    }
+    let Some(create_sig) = ops.create_command_signature else {
+        return ptr::null_mut();
+    };
+    let mut descs = Vec::with_capacity(layout.prefix_args.len() + 1);
+    for p in &layout.prefix_args {
+        let data = match IndirectArgType::from_u32(p.typ) {
+            Some(IndirectArgType::RootConstant) => D3D12IndirectArgumentDescUnion {
+                constant: D3D12IndirectArgConstant {
+                    root_parameter_index: p.root_param_index,
+                    dest_offset_in_32bit_values: p.dest_offset_dwords,
+                    num_32bit_values_to_set: p.num_dwords,
+                },
+            },
+            Some(IndirectArgType::ConstantBufferView) => D3D12IndirectArgumentDescUnion {
+                constant_buffer_view: D3D12IndirectArgRootDescriptor {
+                    root_parameter_index: p.root_param_index,
+                },
+            },
+            Some(IndirectArgType::ShaderResourceView) => D3D12IndirectArgumentDescUnion {
+                shader_resource_view: D3D12IndirectArgRootDescriptor {
+                    root_parameter_index: p.root_param_index,
+                },
+            },
+            Some(IndirectArgType::UnorderedAccessView) => D3D12IndirectArgumentDescUnion {
+                unordered_access_view: D3D12IndirectArgRootDescriptor {
+                    root_parameter_index: p.root_param_index,
+                },
+            },
+            _ => return ptr::null_mut(),
+        };
+        descs.push(D3D12IndirectArgumentDesc { typ: p.typ, data });
+    }
+    descs.push(D3D12IndirectArgumentDesc {
+        typ: tail_type,
+        data: D3D12IndirectArgumentDescUnion {
+            constant_buffer_view: D3D12IndirectArgRootDescriptor {
+                root_parameter_index: 0,
+            },
+        },
+    });
+    let stride = if tail_type == D3D12_INDIRECT_ARGUMENT_TYPE_DRAW_INDEXED {
+        layout.prefix_bytes + tail_bytes
+    } else {
+        layout.byte_stride
+    };
+    let csd = D3D12CommandSignatureDesc {
+        byte_stride: stride,
+        num_argument_descs: descs.len() as u32,
+        p_argument_descs: descs.as_ptr(),
+        node_mask: 0,
+    };
+    let mut raw: *mut c_void = ptr::null_mut();
+    // SAFETY: `d.dev`, `csd`, `descs`, and `target_rs` are valid.
+    let hr = unsafe {
+        create_sig(
+            d.dev.as_ptr(),
+            &csd,
+            target_rs,
+            &IID_ID3D12_COMMAND_SIGNATURE,
+            &mut raw,
+        )
+    };
+    if hr < 0 || raw.is_null() {
+        return ptr::null_mut();
+    }
+    // SAFETY: `create_sig` succeeded.
+    let Some(sig) = (unsafe { ComPtr::from_raw(raw as *mut ID3D12CommandSignature) }) else {
+        return ptr::null_mut();
+    };
+    let ptr_out = sig.as_ptr();
+    d.internal_sigs.insert(key, sig);
+    ptr_out
+}
+
+/// Emulates `ExecuteIndirect` when the command signature contains `DISPATCH_MESH`.
+///
+/// # Safety
+/// All COM pointers must be valid per the D3D12 `ExecuteIndirect` contract.
+#[allow(clippy::too_many_arguments)]
+pub unsafe fn handle_execute_indirect_mesh(
+    self_: *mut ID3D12GraphicsCommandList6,
+    sig: *mut c_void,
+    max_count: u32,
+    args: *mut ID3D12Resource,
+    args_off: u64,
+    count_buf: *mut ID3D12Resource,
+    count_off: u64,
+    ops: &EmuClOps,
+) -> bool {
+    if self_.is_null() {
+        return false;
+    }
+    let Some(sig_info) = get_mesh_sig_info(sig) else {
+        return false;
+    };
+    if max_count == 0 {
+        return true;
+    }
+    let layout = &sig_info.layout;
+    if !layout.supported
+        || layout.byte_stride == 0
+        || (layout.byte_stride & 3) != 0
+        || layout.byte_stride > MAX_INDIRECT_RECORD_STRIDE
+        || max_count > MAX_INDIRECT_COMMANDS
+        || args.is_null()
+        || (args_off & 3) != 0
+    {
+        return false;
+    }
+    let mut args_desc = D3D12ResourceDesc::default();
+    // SAFETY: `args` is live; MSVC x64 hidden out-ptr ABI.
+    unsafe {
+        ((*(*args).vtbl).get_desc)(args, &mut args_desc);
+    }
+    if args_desc.dimension != D3D12_RESOURCE_DIMENSION_BUFFER {
+        return false;
+    }
+    if !compute_indirect_batch_range(args_off, max_count, layout.byte_stride, args_desc.width).ok {
+        return false;
+    }
+    // SAFETY: Buffer resource yields GPU VA.
+    let args_va0 = unsafe { ((*(*args).vtbl).get_gpu_virtual_address)(args) };
+    if args_va0 == 0 {
+        return false;
+    }
+    // SAFETY: `args` is live.
+    let Some(args_heap) = (unsafe { query_heap_type(args) }) else {
+        return false;
+    };
+    if args_heap == D3D12_HEAP_TYPE_READBACK {
+        return false;
+    }
+
+    let mut count_va0 = 0u64;
+    let mut count_heap = D3D12_HEAP_TYPE_DEFAULT;
+    if !count_buf.is_null() {
+        if (count_off & 3) != 0 {
+            return false;
+        }
+        let mut cd = D3D12ResourceDesc::default();
+        // SAFETY: `count_buf` is live.
+        unsafe {
+            ((*(*count_buf).vtbl).get_desc)(count_buf, &mut cd);
+        }
+        if cd.dimension != D3D12_RESOURCE_DIMENSION_BUFFER
+            || count_off.checked_add(4).is_none_or(|end| end > cd.width)
+        {
+            return false;
+        }
+        // SAFETY: Buffer resource yields GPU VA.
+        count_va0 = unsafe { ((*(*count_buf).vtbl).get_gpu_virtual_address)(count_buf) };
+        if count_va0 == 0 {
+            return false;
+        }
+        // SAFETY: `count_buf` is live.
+        let Some(ch) = (unsafe { query_heap_type(count_buf) }) else {
+            return false;
+        };
+        if ch == D3D12_HEAP_TYPE_READBACK {
+            return false;
+        }
+        count_heap = ch;
+    }
+
+    let (
+        Some(resource_barrier),
+        Some(set_pso),
+        Some(set_cmp_rs),
+        Some(set_gfx_rs),
+        Some(set_cmp_uav),
+        Some(set_cmp_srv),
+        Some(set_cmp_consts),
+        Some(set_gfx_srv),
+        Some(set_gfx_consts),
+        Some(set_ib),
+        Some(set_topo),
+        Some(exec_indirect),
+        Some(copy_buf),
+    ) = (
+        ops.resource_barrier,
+        ops.set_pipeline_state,
+        ops.set_compute_rs,
+        ops.set_graphics_rs,
+        ops.set_compute_uav,
+        ops.set_compute_srv,
+        ops.set_compute_consts,
+        ops.set_graphics_srv,
+        ops.set_graphics_consts,
+        ops.ia_set_index_buffer,
+        ops.ia_set_primitive_topology,
+        ops.execute_indirect,
+        ops.copy_buffer_region,
+    )
+    else {
+        return false;
+    };
+
+    let Some(cl_arc) = get_cl_state(self_ as usize) else {
+        return false;
+    };
+    let Ok(mut s) = cl_arc.lock() else {
+        return false;
+    };
+    let Some(pso_cell) = find_emu_pso(s.pso) else {
+        return false;
+    };
+    // SAFETY: `self_` is live.
+    let raw_dev = unsafe { get_device_from_cl(self_) };
+    if raw_dev.is_null() {
+        return false;
+    }
+    // SAFETY: Release ref on drop.
+    let dev_guard = unsafe { ComPtr::from_raw(raw_dev) }.unwrap();
+    let dev_ops = EmuDeviceOps {
+        create_compute_pso: ops.create_compute_pso,
+        create_gfx_pso: ops.create_gfx_pso,
+        create_buffer: ops.create_buffer,
+        create_root_signature: ops.create_root_signature,
+        create_command_signature: ops.create_command_signature,
+    };
+    // SAFETY: `dev_guard` is live.
+    let Some(ds) = (unsafe { get_or_create_emu_device(dev_guard.as_ptr(), &dev_ops) }) else {
+        return false;
+    };
+    let Ok(_rec_guard) = ds.record_mu.lock() else {
+        return false;
+    };
+    let Ok(mut d) = ds.inner.lock() else {
+        return false;
+    };
+    if d.multi_queue_disabled.load(Ordering::Acquire) {
+        return false;
+    }
+    let Ok(mut e) = pso_cell.lock() else {
+        return false;
+    };
+    if e.rejected || s.gfx.rs != e.game_rs || e.compute_rs.is_null() || e.gfx_rs.is_null() {
+        return false;
+    }
+
+    let has_prefix = layout.has_prefix_args;
+    if has_prefix {
+        if sig_info.root_sig == 0 || sig_info.root_sig != e.game_rs {
+            return false;
+        }
+        let pinfo: Vec<RootParamSigInfo> = e
+            .rs_params
+            .iter()
+            .map(|p| RootParamSigInfo {
+                typ: p.typ,
+                num_dwords: p.num_dwords,
+            })
+            .collect();
+        if validate_prefix_args_against_root_params(layout, &pinfo) != "ok" {
+            return false;
+        }
+    }
+
+    let mut sel = evaluate_variant_selection(&s, &e);
+    if (sel.choice != VariantChoice::Fast || !e.fast.available)
+        && !e.fallback.available
+        && e.deferred_fallback.is_some()
+    {
+        // SAFETY: Serialized by `rec_guard`.
+        if unsafe { ensure_fallback_variant(&mut e, &dev_ops) } {
+            sel = evaluate_variant_selection(&s, &e);
+        }
+    }
+    if sel.choice == VariantChoice::None {
+        return false;
+    }
+    let use_fb_for_prefix = has_prefix && sel.choice == VariantChoice::Fast && e.fast.compacted;
+    if use_fb_for_prefix && !e.fallback.available && e.deferred_fallback.is_some() {
+        // SAFETY: Serialized by `rec_guard`.
+        let _ = unsafe { ensure_fallback_variant(&mut e, &dev_ops) };
+    }
+    let v = if use_fb_for_prefix || sel.choice == VariantChoice::Fallback {
+        &e.fallback
+    } else {
+        &e.fast
+    };
+    if !v.available || (use_fb_for_prefix && (v.compacted || v.index_r16)) {
+        return false;
+    }
+    if v.cs.is_none() || v.gfx.is_none() || v.max_groups == 0 || v.max_prims == 0 {
+        return false;
+    }
+    if d.zero_blob.is_none() || d.dispatch_sig.is_none() || d.draw_indexed_sig.is_none() {
+        return false;
+    }
+    if e.has_as && (e.as_cs_pso.is_none() || d.as_dispatch_arg_buf.is_none()) {
+        return false;
+    }
+
+    if !count_buf.is_null() {
+        if indirect_norm_range(max_count, layout.byte_stride, INDIRECT_NORM_BYTES).is_none() {
+            return false;
+        }
+        // SAFETY: `d` is locked and `ops` are unhooked originals.
+        if unsafe { !ensure_norm_buffer(&mut d, ops) || !ensure_count_prepass(&mut d, ops) } {
+            return false;
+        }
+    }
+    if has_prefix {
+        if u64::from(layout.prefix_bytes) + DRAW_INDEXED_ARG_BYTES > INDIRECT_DRAW_REC_BYTES {
+            return false;
+        }
+        // SAFETY: `d` is locked and `ops` are unhooked originals.
+        if unsafe { !ensure_draw_rec_buffer(&mut d, ops) } {
+            return false;
+        }
+    }
+
+    let cs_sig = if has_prefix {
+        // SAFETY: `d` is locked and `ops` are unhooked originals.
+        let p = unsafe {
+            get_or_create_internal_sig(
+                &mut d,
+                ops,
+                sig,
+                layout,
+                e.compute_rs,
+                D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH,
+                12,
+            )
+        };
+        if p.is_null() {
+            return false;
+        }
+        p
+    } else {
+        d.dispatch_sig.as_ref().unwrap().as_ptr()
+    };
+    let prefix_draw_sig = if has_prefix && !v.compacted {
+        // SAFETY: `d` is locked and `ops` are unhooked originals.
+        let p = unsafe {
+            get_or_create_internal_sig(
+                &mut d,
+                ops,
+                sig,
+                layout,
+                e.gfx_rs,
+                D3D12_INDIRECT_ARGUMENT_TYPE_DRAW_INDEXED,
+                20,
+            )
+        };
+        if p.is_null() {
+            return false;
+        }
+        p
+    } else {
+        ptr::null_mut()
+    };
+
+    // Reserve 1 upload ring slot for state commit / reset tracking
+    let reserved_slot = if let Ok(mut u) = d.upload_mu.lock() {
+        let mut idx = u.cursor;
+        let mut completed = 0u64;
+        let mut fresh = false;
+        let mut res = false;
+        for _ in 0..UPLOAD_SLOTS {
+            let slot_idx = idx;
+            idx = (slot_idx + 1) % UPLOAD_SLOTS;
+            let pending = u.slot_pending[slot_idx as usize];
+            if pending != 0 {
+                if !fresh {
+                    completed = d
+                        .fence
+                        .as_ref()
+                        // SAFETY: Fence is live.
+                        .map(|f| unsafe { ((*(*f.as_ptr()).vtbl).get_completed_value)(f.as_ptr()) })
+                        .unwrap_or(0);
+                    fresh = true;
+                }
+                if !upload_slot_free_for_reserve(pending, completed) {
+                    continue;
+                }
+            }
+            let rid = next_upload_reservation_id(&mut u.reserva_id_next);
+            {
+                let u_mut = &mut *u;
+                reserve_upload_slot(slot_idx, rid, &mut u_mut.slot_pending, &mut u_mut.slot_reserva_id);
+            }
+            u.cursor = (slot_idx + 1) % UPLOAD_SLOTS;
+            s.emu_upload_slots.push(UploadSlotRef {
+                slot: slot_idx,
+                reserva_id: rid,
+            });
+            res = true;
+            break;
+        }
+        res
+    } else {
+        false
+    };
+    if !reserved_slot {
+        return false;
+    }
+    s.emu_device = d.key;
+
+    let cl = self_ as *mut ID3D12GraphicsCommandList;
+    // GPU-side count normalization pre-pass
+    if !count_buf.is_null() {
+        set_emu_active(&mut s, true);
+        s.emu_bound_compute_rs = 0;
+        s.emu_bound_args_ver = 0;
+        s.emu_bound_off_valid = false;
+        let norm_res = d.norm_buf.as_ref().unwrap().as_ptr() as *mut c_void;
+        let same_res = count_buf == args;
+        // SAFETY: `cl` is live; barriers preserve game buffer states.
+        unsafe {
+            if args_heap != D3D12_HEAP_TYPE_UPLOAD {
+                let tb = make_transition(
+                    args as *mut c_void,
+                    D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT,
+                    D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                );
+                resource_barrier(cl, 1, &tb);
+            }
+            if count_heap != D3D12_HEAP_TYPE_UPLOAD && !same_res {
+                let tb = make_transition(
+                    count_buf as *mut c_void,
+                    D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT,
+                    D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                );
+                resource_barrier(cl, 1, &tb);
+            }
+            s.emu_touched_norm = true;
+            s.emu_norm_state_after = d.norm_state;
+            if d.norm_state != D3D12_RESOURCE_STATE_UNORDERED_ACCESS {
+                let tb = make_transition(
+                    norm_res,
+                    d.norm_state,
+                    D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                );
+                resource_barrier(cl, 1, &tb);
+                d.norm_state = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+                s.emu_norm_state_after = d.norm_state;
+            } else {
+                let ub = make_uav_barrier(norm_res);
+                resource_barrier(cl, 1, &ub);
+            }
+            set_cmp_rs(cl, d.count_prep_rs.as_ref().unwrap().as_ptr() as *mut c_void);
+            set_pso(cl, d.count_prep_pso.as_ref().unwrap().as_ptr() as *mut c_void);
+            set_cmp_srv(cl, 1, args_va0 + args_off);
+            set_cmp_srv(cl, 2, count_va0 + count_off);
+            set_cmp_uav(cl, 3, d.norm_va);
+            if let Some(dispatch) = ops.dispatch {
+                let mut base = 0u32;
+                while base < max_count {
+                    let rem = max_count - base;
+                    let groups =
+                        count_prep_chunk_groups(rem, INDIRECT_COUNT_THREADS, INDIRECT_COUNT_MAX_GROUPS);
+                    if groups == 0 {
+                        break;
+                    }
+                    let params = [max_count, base, layout.byte_stride, 0u32];
+                    set_cmp_consts(cl, 0, 4, params.as_ptr() as *const c_void, 0);
+                    dispatch(cl, groups, 1, 1);
+                    let step = (u64::from(groups) * u64::from(INDIRECT_COUNT_THREADS)).min(u64::from(rem)) as u32;
+                    base += step;
+                    if base < max_count {
+                        let ub = make_uav_barrier(norm_res);
+                        resource_barrier(cl, 1, &ub);
+                    }
+                }
+            }
+            let tb_done = make_transition(
+                norm_res,
+                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                K_NORM_READ_STATE,
+            );
+            resource_barrier(cl, 1, &tb_done);
+            d.norm_state = K_NORM_READ_STATE;
+            s.emu_norm_state_after = d.norm_state;
+
+            if args_heap != D3D12_HEAP_TYPE_UPLOAD {
+                let tb = make_transition(
+                    args as *mut c_void,
+                    D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                    D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT,
+                );
+                resource_barrier(cl, 1, &tb);
+            }
+            if count_heap != D3D12_HEAP_TYPE_UPLOAD && !same_res {
+                let tb = make_transition(
+                    count_buf as *mut c_void,
+                    D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                    D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT,
+                );
+                resource_barrier(cl, 1, &tb);
+            }
+        }
+    }
+
+    let need_args_copy_restore = count_buf.is_null() && has_prefix && args_heap != D3D12_HEAP_TYPE_UPLOAD;
+    if need_args_copy_restore {
+        let combined = D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT | D3D12_RESOURCE_STATE_COPY_SOURCE;
+        let tb = make_transition(
+            args as *mut c_void,
+            D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT,
+            combined,
+        );
+        // SAFETY: `cl` is live.
+        unsafe { resource_barrier(cl, 1, &tb) };
+    }
+
+    let (src_res, src_va, src_base) = if !count_buf.is_null() {
+        (
+            d.norm_buf.as_ref().unwrap().as_ptr() as *mut c_void,
+            d.norm_va,
+            0u64,
+        )
+    } else {
+        (args as *mut c_void, args_va0, args_off)
+    };
+
+    let scratch_res = d.scratch.as_ref().unwrap().as_ptr() as *mut c_void;
+    let scratch_va = d.scratch_va;
+    let mut scratch_state = d.scratch_state;
+    let zero_res = d.zero_blob.as_ref().unwrap().as_ptr() as *mut c_void;
+    let draw_sig = d.draw_indexed_sig.as_ref().unwrap().as_ptr() as *mut c_void;
+    let disp_sig = d.dispatch_sig.as_ref().unwrap().as_ptr() as *mut c_void;
+
+    let ib_fmt = if v.index_r16 {
+        DXGI_FORMAT_R16_UINT
+    } else {
+        DXGI_FORMAT_R32_UINT
+    };
+    let need_compute_rs = !s.emu_active || s.emu_bound_compute_rs != e.compute_rs as usize;
+    let need_gfx_rs = !s.emu_active || s.emu_bound_gfx_rs != e.gfx_rs as usize;
+    let need_rs_or_args = need_compute_rs || need_gfx_rs || s.emu_bound_args_ver != s.state_ver;
+    let need_scratch = !s.emu_active || s.emu_bound_scratch_va != scratch_va;
+    let need_topo = !s.emu_active || !s.emu_bound_topo_tri;
+    let need_ib = !s.emu_active
+        || s.emu_bound_scratch_va != scratch_va
+        || s.emu_bound_ib_size != v.idx_region
+        || s.emu_bound_ib_fmt != ib_fmt;
+
+    set_emu_active(&mut s, true);
+    // SAFETY: `cl` is live and all `ops` are unhooked originals.
+    unsafe {
+        if need_compute_rs {
+            set_cmp_rs(cl, e.compute_rs as *mut c_void);
+            s.emu_bound_compute_rs = e.compute_rs as usize;
+            s.emu_bound_off_valid = false;
+        }
+        if need_rs_or_args {
+            bind_root_args(cl, ops, &s.gfx, false);
+        }
+        if need_compute_rs || need_scratch {
+            set_cmp_uav(cl, e.emu_uav as u32, scratch_va);
+        }
+        if need_gfx_rs {
+            set_gfx_rs(cl, e.gfx_rs as *mut c_void);
+            s.emu_bound_gfx_rs = e.gfx_rs as usize;
+            s.emu_bound_off_valid = false;
+        }
+        if need_rs_or_args {
+            bind_root_args(cl, ops, &s.gfx, true);
+            s.emu_bound_args_ver = s.state_ver;
+        }
+        if need_gfx_rs || need_scratch {
+            set_gfx_srv(cl, e.emu_srv as u32, scratch_va);
+        }
+        if need_scratch {
+            s.emu_bound_scratch_va = scratch_va;
+        }
+        if e.is_line {
+            set_topo(cl, D3D_PRIMITIVE_TOPOLOGY_LINELIST);
+            s.emu_bound_topo_tri = false;
+        } else if need_topo {
+            set_topo(cl, D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+            s.emu_bound_topo_tri = true;
+        }
+        if need_ib {
+            let ibv = D3D12IndexBufferView {
+                buffer_location: scratch_va,
+                size_in_bytes: v.idx_region,
+                format: ib_fmt,
+            };
+            set_ib(cl, &ibv);
+            s.emu_bound_ib_size = v.idx_region;
+            s.emu_bound_ib_fmt = ib_fmt;
+        }
+    }
+
+    s.emu_scratch_recorded = true;
+    s.emu_scratch_state_after = scratch_state;
+    let zero_off = [0u32; 3];
+    let v_cs = v.cs.as_ref().unwrap().as_ptr() as *mut c_void;
+    let v_gfx = v.gfx.as_ref().unwrap().as_ptr() as *mut c_void;
+
+    for k in 0..max_count {
+        let offk = src_base + u64::from(k) * u64::from(layout.byte_stride);
+        let mesh_vak = src_va + offk + u64::from(layout.mesh_offset);
+
+        // SAFETY: `cl` is live; barriers keep scratch and auxiliary buffers consistent.
+        unsafe {
+            if scratch_state != D3D12_RESOURCE_STATE_COPY_DEST {
+                let tb = make_transition(scratch_res, scratch_state, D3D12_RESOURCE_STATE_COPY_DEST);
+                resource_barrier(cl, 1, &tb);
+                scratch_state = D3D12_RESOURCE_STATE_COPY_DEST;
+                s.emu_scratch_state_after = scratch_state;
+            }
+            copy_buf(cl, scratch_res, u64::from(K_DRAW_ARGS_OFFSET), zero_res, 0, 4);
+            if e.has_as {
+                copy_buf(cl, scratch_res, u64::from(K_AS_HEADER_OFFSET), zero_res, 0, 32);
+            }
+            if v.compacted {
+                copy_buf(cl, scratch_res, u64::from(K_INDIRECT_COUNT_OFFSET), zero_res, 0, 4);
+            }
+
+            let tb_uav = make_transition(
+                scratch_res,
+                scratch_state,
+                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+            );
+            resource_barrier(cl, 1, &tb_uav);
+            scratch_state = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+            s.emu_scratch_state_after = scratch_state;
+
+            let need_zero = !s.emu_bound_off_valid || s.emu_bound_off != zero_off;
+            if e.has_as {
+                let as_pso = e.as_cs_pso.as_ref().unwrap().as_ptr() as *mut c_void;
+                let as_arg = d.as_dispatch_arg_buf.as_ref().unwrap().as_ptr() as *mut c_void;
+                set_pso(cl, as_pso);
+                set_cmp_srv(cl, e.emu_args as u32, mesh_vak);
+                if need_zero {
+                    set_cmp_consts(
+                        cl,
+                        e.emu_off as u32,
+                        EMU_OFF_DWORDS,
+                        zero_off.as_ptr() as *const c_void,
+                        0,
+                    );
+                }
+                exec_indirect(cl, cs_sig as *mut c_void, 1, src_res, offk, ptr::null_mut(), 0);
+
+                let mut bars = [make_transition(
+                    scratch_res,
+                    D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                    D3D12_RESOURCE_STATE_COPY_SOURCE,
+                ); 2];
+                let mut nb = 1u32;
+                if d.as_dispatch_arg_state != D3D12_RESOURCE_STATE_COPY_DEST {
+                    bars[1] = make_transition(
+                        as_arg,
+                        d.as_dispatch_arg_state,
+                        D3D12_RESOURCE_STATE_COPY_DEST,
+                    );
+                    nb = 2;
+                }
+                resource_barrier(cl, nb, bars.as_ptr());
+                scratch_state = D3D12_RESOURCE_STATE_COPY_SOURCE;
+                s.emu_scratch_state_after = scratch_state;
+                d.as_dispatch_arg_state = D3D12_RESOURCE_STATE_COPY_DEST;
+
+                copy_buf(cl, as_arg, 0, scratch_res, u64::from(K_AS_DISPATCH_ARGS_OFFSET), 12);
+
+                let bars2 = [
+                    make_transition(
+                        scratch_res,
+                        D3D12_RESOURCE_STATE_COPY_SOURCE,
+                        D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                    ),
+                    make_transition(
+                        as_arg,
+                        D3D12_RESOURCE_STATE_COPY_DEST,
+                        D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT,
+                    ),
+                ];
+                resource_barrier(cl, 2, bars2.as_ptr());
+                scratch_state = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+                s.emu_scratch_state_after = scratch_state;
+                d.as_dispatch_arg_state = D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT;
+
+                set_pso(cl, v_cs);
+                set_cmp_srv(cl, e.emu_args as u32, mesh_vak);
+                exec_indirect(cl, disp_sig, 1, as_arg, 0, ptr::null_mut(), 0);
+            } else {
+                set_pso(cl, v_cs);
+                set_cmp_srv(cl, e.emu_args as u32, mesh_vak);
+                if need_zero {
+                    set_cmp_consts(
+                        cl,
+                        e.emu_off as u32,
+                        EMU_OFF_DWORDS,
+                        zero_off.as_ptr() as *const c_void,
+                        0,
+                    );
+                }
+                exec_indirect(cl, cs_sig as *mut c_void, 1, src_res, offk, ptr::null_mut(), 0);
+            }
+
+            let tb_rd = make_transition(
+                scratch_res,
+                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                K_SCRATCH_READ,
+            );
+            resource_barrier(cl, 1, &tb_rd);
+            scratch_state = K_SCRATCH_READ;
+            s.emu_scratch_state_after = scratch_state;
+
+            set_pso(cl, v_gfx);
+            set_gfx_srv(cl, e.emu_args as u32, mesh_vak);
+            if need_zero {
+                set_gfx_consts(
+                    cl,
+                    e.emu_off as u32,
+                    EMU_OFF_DWORDS,
+                    zero_off.as_ptr() as *const c_void,
+                    0,
+                );
+                s.emu_bound_off_valid = true;
+                s.emu_bound_off = zero_off;
+            }
+            if has_prefix {
+                s.emu_bound_args_ver = 0;
+            }
+            if v.compacted {
+                exec_indirect(
+                    cl,
+                    draw_sig,
+                    K_MAX_FAST_GROUPS,
+                    scratch_res,
+                    u64::from(K_DRAW_ARGS_OFFSET),
+                    scratch_res,
+                    u64::from(K_INDIRECT_COUNT_OFFSET),
+                );
+            } else if has_prefix {
+                let draw_rec = d.draw_rec_buf.as_ref().unwrap().as_ptr() as *mut c_void;
+                s.emu_touched_draw_rec = true;
+                s.emu_draw_rec_state_after = d.draw_rec_state;
+                if d.draw_rec_state != D3D12_RESOURCE_STATE_COPY_DEST {
+                    let tb = make_transition(
+                        draw_rec,
+                        d.draw_rec_state,
+                        D3D12_RESOURCE_STATE_COPY_DEST,
+                    );
+                    resource_barrier(cl, 1, &tb);
+                    d.draw_rec_state = D3D12_RESOURCE_STATE_COPY_DEST;
+                    s.emu_draw_rec_state_after = d.draw_rec_state;
+                }
+                copy_buf(cl, draw_rec, 0, src_res, offk, u64::from(layout.prefix_bytes));
+                copy_buf(
+                    cl,
+                    draw_rec,
+                    u64::from(layout.prefix_bytes),
+                    scratch_res,
+                    u64::from(K_DRAW_ARGS_OFFSET),
+                    DRAW_INDEXED_ARG_BYTES,
+                );
+                let tb_dr = make_transition(
+                    draw_rec,
+                    D3D12_RESOURCE_STATE_COPY_DEST,
+                    D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT,
+                );
+                resource_barrier(cl, 1, &tb_dr);
+                d.draw_rec_state = D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT;
+                s.emu_draw_rec_state_after = d.draw_rec_state;
+                exec_indirect(
+                    cl,
+                    prefix_draw_sig as *mut c_void,
+                    1,
+                    draw_rec,
+                    0,
+                    src_res,
+                    offk + u64::from(layout.mesh_offset),
+                );
+            } else {
+                exec_indirect(
+                    cl,
+                    draw_sig,
+                    1,
+                    scratch_res,
+                    u64::from(K_DRAW_ARGS_OFFSET),
+                    src_res,
+                    offk + u64::from(layout.mesh_offset),
+                );
+            }
+        }
+    }
+
+    if need_args_copy_restore {
+        let combined = D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT | D3D12_RESOURCE_STATE_COPY_SOURCE;
+        let tb = make_transition(
+            args as *mut c_void,
+            combined,
+            D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT,
+        );
+        // SAFETY: `cl` is live.
+        unsafe { resource_barrier(cl, 1, &tb) };
+    }
+
+    d.scratch_state = scratch_state;
+    capture_log(
+        "info",
+        &format!(
+            "DispatchMesh emulado variant={} indirect=1 has_as={} is_line={}",
+            if !use_fb_for_prefix && sel.choice == VariantChoice::Fast { "FAST" } else { "FALLBACK" },
+            e.has_as,
+            e.is_line
+        ),
+    );
+    true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn is_emu_pso_handles_null_and_unknown_o1() {
+        assert!(!is_emu_pso(ptr::null_mut()));
+        assert!(!is_emu_pso(0x1234_5678usize as *mut c_void));
+    }
+
+    #[test]
+    fn mesh_command_signature_registration_and_invalidation() {
+        let fake_sig = 0xCAFE_BABEusize as *mut c_void;
+        let arg = D3D12IndirectArgumentDesc {
+            typ: mh_d3d12_raw::types::D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH_MESH,
+            data: D3D12IndirectArgumentDescUnion {
+                constant_buffer_view: D3D12IndirectArgRootDescriptor {
+                    root_parameter_index: 0,
+                },
+            },
+        };
+        let desc = D3D12CommandSignatureDesc {
+            byte_stride: 12,
+            num_argument_descs: 1,
+            p_argument_descs: &arg,
+            node_mask: 0,
+        };
+        // SAFETY: `desc` and `arg` are valid stack structs.
+        unsafe {
+            register_command_signature(fake_sig, &desc, ptr::null_mut(), true);
+            assert!(is_mesh_command_signature(fake_sig));
+            let info = get_mesh_sig_info(fake_sig).unwrap();
+            assert!(info.layout.supported);
+            assert!(info.layout.simple);
+
+            register_command_signature(fake_sig, ptr::null(), ptr::null_mut(), false);
+            assert!(!is_mesh_command_signature(fake_sig));
+        }
+    }
+}

@@ -7,6 +7,7 @@ use core::ffi::c_void;
 use windows_sys::core::HRESULT;
 
 pub const S_OK: HRESULT = 0;
+pub const E_NOTIMPL: HRESULT = 0x8000_4001u32 as i32;
 pub const E_FAIL: HRESULT = 0x8000_4005u32 as i32;
 pub const E_INVALIDARG: HRESULT = 0x8007_0057u32 as i32;
 pub const E_NOINTERFACE: HRESULT = 0x8000_4002u32 as i32;
@@ -47,11 +48,18 @@ pub type D3D12PipelineStateSubobjectType = u32;
 pub const D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_ROOT_SIGNATURE: D3D12PipelineStateSubobjectType = 0;
 pub const D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_VS: D3D12PipelineStateSubobjectType = 1;
 pub const D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PS: D3D12PipelineStateSubobjectType = 2;
+pub const D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DS: D3D12PipelineStateSubobjectType = 3;
+pub const D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_HS: D3D12PipelineStateSubobjectType = 4;
+pub const D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_GS: D3D12PipelineStateSubobjectType = 5;
 pub const D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_CS: D3D12PipelineStateSubobjectType = 6;
+pub const D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_STREAM_OUTPUT: D3D12PipelineStateSubobjectType = 7;
 pub const D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_BLEND: D3D12PipelineStateSubobjectType = 8;
 pub const D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_SAMPLE_MASK: D3D12PipelineStateSubobjectType = 9;
 pub const D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RASTERIZER: D3D12PipelineStateSubobjectType = 10;
 pub const D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL: D3D12PipelineStateSubobjectType = 11;
+pub const D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_INPUT_LAYOUT: D3D12PipelineStateSubobjectType = 12;
+pub const D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_IB_STRIP_CUT_VALUE: D3D12PipelineStateSubobjectType =
+    13;
 pub const D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PRIMITIVE_TOPOLOGY: D3D12PipelineStateSubobjectType =
     14;
 pub const D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RENDER_TARGET_FORMATS:
@@ -63,6 +71,7 @@ pub const D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_NODE_MASK: D3D12PipelineStateSubob
 pub const D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_CACHED_PSO: D3D12PipelineStateSubobjectType = 19;
 pub const D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_FLAGS: D3D12PipelineStateSubobjectType = 20;
 pub const D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL1: D3D12PipelineStateSubobjectType = 21;
+pub const D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_VIEW_INSTANCING: D3D12PipelineStateSubobjectType = 22;
 pub const D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_AS: D3D12PipelineStateSubobjectType = 24;
 pub const D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_MS: D3D12PipelineStateSubobjectType = 25;
 pub const D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL2: D3D12PipelineStateSubobjectType = 26;
@@ -82,9 +91,22 @@ pub const D3D12_ROOT_DESCRIPTOR_FLAG_DATA_VOLATILE: D3D12RootDescriptorFlags = 0
 
 pub type D3D12ShaderVisibility = u32;
 pub const D3D12_SHADER_VISIBILITY_ALL: D3D12ShaderVisibility = 0;
+pub const D3D12_SHADER_VISIBILITY_VERTEX: D3D12ShaderVisibility = 1;
+pub const D3D12_SHADER_VISIBILITY_HULL: D3D12ShaderVisibility = 2;
+pub const D3D12_SHADER_VISIBILITY_DOMAIN: D3D12ShaderVisibility = 3;
+pub const D3D12_SHADER_VISIBILITY_GEOMETRY: D3D12ShaderVisibility = 4;
+pub const D3D12_SHADER_VISIBILITY_PIXEL: D3D12ShaderVisibility = 5;
+pub const D3D12_SHADER_VISIBILITY_AMPLIFICATION: D3D12ShaderVisibility = 6;
+pub const D3D12_SHADER_VISIBILITY_MESH: D3D12ShaderVisibility = 7;
 
 pub type D3D12RootSignatureFlags = u32;
 pub const D3D12_ROOT_SIGNATURE_FLAG_NONE: D3D12RootSignatureFlags = 0;
+pub const D3D12_ROOT_SIGNATURE_FLAG_DENY_VERTEX_SHADER_ROOT_ACCESS: D3D12RootSignatureFlags = 0x2;
+pub const D3D12_ROOT_SIGNATURE_FLAG_DENY_HULL_SHADER_ROOT_ACCESS: D3D12RootSignatureFlags = 0x4;
+pub const D3D12_ROOT_SIGNATURE_FLAG_LOCAL_ROOT_SIGNATURE: D3D12RootSignatureFlags = 0x80;
+pub const D3D12_ROOT_SIGNATURE_FLAG_CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED: D3D12RootSignatureFlags =
+    0x400;
+pub const D3D12_ROOT_SIGNATURE_FLAG_SAMPLER_HEAP_DIRECTLY_INDEXED: D3D12RootSignatureFlags = 0x800;
 
 pub type D3D12PrimitiveTopologyType = u32;
 pub const D3D12_PRIMITIVE_TOPOLOGY_TYPE_UNDEFINED: D3D12PrimitiveTopologyType = 0;
@@ -130,7 +152,10 @@ pub const D3D12_STENCIL_OP_KEEP: D3D12StencilOp = 1;
 pub const D3D12_DEFAULT_STENCIL_READ_MASK: u8 = 0xFF;
 pub const D3D12_DEFAULT_STENCIL_WRITE_MASK: u8 = 0xFF;
 
+pub const DXGI_FORMAT_UNKNOWN: u32 = 0;
 pub const DXGI_FORMAT_R8G8B8A8_UNORM: u32 = 28;
+pub const DXGI_FORMAT_R32_UINT: u32 = 42;
+pub const DXGI_FORMAT_R16_UINT: u32 = 57;
 
 pub type D3D12PipelineStateFlags = u32;
 pub const D3D12_PIPELINE_STATE_FLAG_NONE: D3D12PipelineStateFlags = 0;
@@ -146,12 +171,94 @@ pub type D3D12IndirectArgumentType = u32;
 pub const D3D12_INDIRECT_ARGUMENT_TYPE_DRAW: D3D12IndirectArgumentType = 0;
 pub const D3D12_INDIRECT_ARGUMENT_TYPE_DRAW_INDEXED: D3D12IndirectArgumentType = 1;
 pub const D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH: D3D12IndirectArgumentType = 2;
-pub const D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH_MESH: D3D12IndirectArgumentType = 9;
+pub const D3D12_INDIRECT_ARGUMENT_TYPE_VERTEX_BUFFER_VIEW: D3D12IndirectArgumentType = 3;
+pub const D3D12_INDIRECT_ARGUMENT_TYPE_INDEX_BUFFER_VIEW: D3D12IndirectArgumentType = 4;
+pub const D3D12_INDIRECT_ARGUMENT_TYPE_CONSTANT: D3D12IndirectArgumentType = 5;
+pub const D3D12_INDIRECT_ARGUMENT_TYPE_CONSTANT_BUFFER_VIEW: D3D12IndirectArgumentType = 6;
+pub const D3D12_INDIRECT_ARGUMENT_TYPE_SHADER_RESOURCE_VIEW: D3D12IndirectArgumentType = 7;
+pub const D3D12_INDIRECT_ARGUMENT_TYPE_UNORDERED_ACCESS_VIEW: D3D12IndirectArgumentType = 8;
+pub const D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH_RAYS: D3D12IndirectArgumentType = 9;
+pub const D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH_MESH: D3D12IndirectArgumentType = 10;
+pub const D3D12_INDIRECT_ARGUMENT_TYPE_INCREMENTING_CONSTANT: D3D12IndirectArgumentType = 11;
+
+pub const D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES: u32 = 0xFFFF_FFFF;
 
 pub type D3D12GpuVirtualAddress = u64;
 pub type D3D12PrimitiveTopology = u32;
+pub const D3D_PRIMITIVE_TOPOLOGY_UNDEFINED: D3D12PrimitiveTopology = 0;
+pub const D3D_PRIMITIVE_TOPOLOGY_LINELIST: D3D12PrimitiveTopology = 2;
+pub const D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST: D3D12PrimitiveTopology = 4;
+
 pub type D3D12ResourceStates = u32;
+pub const D3D12_RESOURCE_STATE_COMMON: D3D12ResourceStates = 0;
+pub const D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER: D3D12ResourceStates = 0x1;
+pub const D3D12_RESOURCE_STATE_INDEX_BUFFER: D3D12ResourceStates = 0x2;
+pub const D3D12_RESOURCE_STATE_UNORDERED_ACCESS: D3D12ResourceStates = 0x8;
+pub const D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE: D3D12ResourceStates = 0x40;
+pub const D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE: D3D12ResourceStates = 0x80;
+pub const D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT: D3D12ResourceStates = 0x200;
+pub const D3D12_RESOURCE_STATE_COPY_DEST: D3D12ResourceStates = 0x400;
+pub const D3D12_RESOURCE_STATE_COPY_SOURCE: D3D12ResourceStates = 0x800;
+pub const D3D12_RESOURCE_STATE_GENERIC_READ: D3D12ResourceStates = 0xAC3;
+
 pub type D3D12HeapFlags = u32;
+pub const D3D12_HEAP_FLAG_NONE: D3D12HeapFlags = 0;
+
+pub type D3D12HeapType = u32;
+pub const D3D12_HEAP_TYPE_DEFAULT: D3D12HeapType = 1;
+pub const D3D12_HEAP_TYPE_UPLOAD: D3D12HeapType = 2;
+pub const D3D12_HEAP_TYPE_READBACK: D3D12HeapType = 3;
+pub const D3D12_HEAP_TYPE_CUSTOM: D3D12HeapType = 4;
+
+pub type D3D12CpuPageProperty = u32;
+pub const D3D12_CPU_PAGE_PROPERTY_UNKNOWN: D3D12CpuPageProperty = 0;
+
+pub type D3D12MemoryPool = u32;
+pub const D3D12_MEMORY_POOL_UNKNOWN: D3D12MemoryPool = 0;
+
+pub type D3D12ResourceDimension = u32;
+pub const D3D12_RESOURCE_DIMENSION_BUFFER: D3D12ResourceDimension = 1;
+
+pub type D3D12TextureLayout = u32;
+pub const D3D12_TEXTURE_LAYOUT_ROW_MAJOR: D3D12TextureLayout = 1;
+
+pub type D3D12ResourceFlags = u32;
+pub const D3D12_RESOURCE_FLAG_NONE: D3D12ResourceFlags = 0;
+pub const D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS: D3D12ResourceFlags = 0x4;
+
+pub type D3D12ResourceBarrierType = u32;
+pub const D3D12_RESOURCE_BARRIER_TYPE_TRANSITION: D3D12ResourceBarrierType = 0;
+pub const D3D12_RESOURCE_BARRIER_TYPE_ALIASING: D3D12ResourceBarrierType = 1;
+pub const D3D12_RESOURCE_BARRIER_TYPE_UAV: D3D12ResourceBarrierType = 2;
+
+pub type D3D12ResourceBarrierFlags = u32;
+pub const D3D12_RESOURCE_BARRIER_FLAG_NONE: D3D12ResourceBarrierFlags = 0;
+
+pub type D3D12DescriptorHeapType = u32;
+pub const D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV: D3D12DescriptorHeapType = 0;
+pub const D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER: D3D12DescriptorHeapType = 1;
+pub const D3D12_DESCRIPTOR_HEAP_TYPE_RTV: D3D12DescriptorHeapType = 2;
+pub const D3D12_DESCRIPTOR_HEAP_TYPE_DSV: D3D12DescriptorHeapType = 3;
+
+pub type D3D12DescriptorHeapFlags = u32;
+pub const D3D12_DESCRIPTOR_HEAP_FLAG_NONE: D3D12DescriptorHeapFlags = 0;
+pub const D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE: D3D12DescriptorHeapFlags = 0x1;
+
+pub type D3D12CommandListFlags = u32;
+pub const D3D12_COMMAND_LIST_FLAG_NONE: D3D12CommandListFlags = 0;
+
+pub type D3D12FenceFlags = u32;
+pub const D3D12_FENCE_FLAG_NONE: D3D12FenceFlags = 0;
+
+pub type D3D12DescriptorRangeType = u32;
+pub const D3D12_DESCRIPTOR_RANGE_TYPE_SRV: D3D12DescriptorRangeType = 0;
+pub const D3D12_DESCRIPTOR_RANGE_TYPE_UAV: D3D12DescriptorRangeType = 1;
+pub const D3D12_DESCRIPTOR_RANGE_TYPE_CBV: D3D12DescriptorRangeType = 2;
+pub const D3D12_DESCRIPTOR_RANGE_TYPE_SAMPLER: D3D12DescriptorRangeType = 3;
+
+pub type D3D12DescriptorRangeFlags = u32;
+pub const D3D12_DESCRIPTOR_RANGE_FLAG_NONE: D3D12DescriptorRangeFlags = 0;
+
 pub type DxgiFormat = u32;
 
 #[repr(C)]
@@ -243,9 +350,252 @@ pub struct D3D12FeatureDataShaderModel {
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct D3D12FeatureDataD3D12Options4 {
+    pub msaa_64kb_aligned_texture_supported: i32,
+    pub shared_resource_compatibility_tier: u32,
+    pub native_16bit_shader_ops_supported: i32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct D3D12FeatureDataFeatureLevels {
+    pub num_feature_levels: u32,
+    pub p_feature_levels_requested: *const D3DFeatureLevel,
+    pub max_supported_feature_level: D3DFeatureLevel,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct D3D12FeatureDataD3D12Options7 {
     pub mesh_shader_tier: D3D12MeshShaderTier,
     pub sampler_feedback_tier: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct D3D12HeapProperties {
+    pub typ: D3D12HeapType,
+    pub cpu_page_property: D3D12CpuPageProperty,
+    pub memory_pool_preference: D3D12MemoryPool,
+    pub creation_node_mask: u32,
+    pub visible_node_mask: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct D3D12HeapDesc {
+    pub size_in_bytes: u64,
+    pub properties: D3D12HeapProperties,
+    pub alignment: u64,
+    pub flags: D3D12HeapFlags,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct D3D12MipRegion {
+    pub width: u32,
+    pub height: u32,
+    pub depth: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct D3D12ResourceDesc {
+    pub dimension: D3D12ResourceDimension,
+    pub alignment: u64,
+    pub width: u64,
+    pub height: u32,
+    pub depth_or_array_size: u16,
+    pub mip_levels: u16,
+    pub format: DxgiFormat,
+    pub sample_desc: DxgiSampleDesc,
+    pub layout: D3D12TextureLayout,
+    pub flags: D3D12ResourceFlags,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct D3D12ResourceDesc1 {
+    pub dimension: D3D12ResourceDimension,
+    pub alignment: u64,
+    pub width: u64,
+    pub height: u32,
+    pub depth_or_array_size: u16,
+    pub mip_levels: u16,
+    pub format: DxgiFormat,
+    pub sample_desc: DxgiSampleDesc,
+    pub layout: D3D12TextureLayout,
+    pub flags: D3D12ResourceFlags,
+    pub sampler_feedback_mip_region: D3D12MipRegion,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct D3D12ResourceTransitionBarrier {
+    pub p_resource: *mut c_void,
+    pub subresource: u32,
+    pub state_before: D3D12ResourceStates,
+    pub state_after: D3D12ResourceStates,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct D3D12ResourceAliasingBarrier {
+    pub p_resource_before: *mut c_void,
+    pub p_resource_after: *mut c_void,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct D3D12ResourceUavBarrier {
+    pub p_resource: *mut c_void,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub union D3D12ResourceBarrierUnion {
+    pub transition: D3D12ResourceTransitionBarrier,
+    pub aliasing: D3D12ResourceAliasingBarrier,
+    pub uav: D3D12ResourceUavBarrier,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct D3D12ResourceBarrier {
+    pub typ: D3D12ResourceBarrierType,
+    pub flags: D3D12ResourceBarrierFlags,
+    pub data: D3D12ResourceBarrierUnion,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct D3D12DescriptorHeapDesc {
+    pub typ: D3D12DescriptorHeapType,
+    pub num_descriptors: u32,
+    pub flags: D3D12DescriptorHeapFlags,
+    pub node_mask: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct D3D12IndirectArgVertexBuffer {
+    pub slot: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct D3D12IndirectArgConstant {
+    pub root_parameter_index: u32,
+    pub dest_offset_in_32bit_values: u32,
+    pub num_32bit_values_to_set: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct D3D12IndirectArgRootDescriptor {
+    pub root_parameter_index: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct D3D12IndirectArgIncrementingConstant {
+    pub root_parameter_index: u32,
+    pub dest_offset_in_32bit_values: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub union D3D12IndirectArgumentDescUnion {
+    pub vertex_buffer: D3D12IndirectArgVertexBuffer,
+    pub constant: D3D12IndirectArgConstant,
+    pub constant_buffer_view: D3D12IndirectArgRootDescriptor,
+    pub shader_resource_view: D3D12IndirectArgRootDescriptor,
+    pub unordered_access_view: D3D12IndirectArgRootDescriptor,
+    pub incrementing_constant: D3D12IndirectArgIncrementingConstant,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct D3D12IndirectArgumentDesc {
+    pub typ: D3D12IndirectArgumentType,
+    pub data: D3D12IndirectArgumentDescUnion,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct D3D12CommandSignatureDesc {
+    pub byte_stride: u32,
+    pub num_argument_descs: u32,
+    pub p_argument_descs: *const D3D12IndirectArgumentDesc,
+    pub node_mask: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct D3D12Range {
+    pub begin: usize,
+    pub end: usize,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct D3D12DescriptorRange {
+    pub range_type: D3D12DescriptorRangeType,
+    pub num_descriptors: u32,
+    pub base_shader_register: u32,
+    pub register_space: u32,
+    pub offset_in_descriptors_from_table_start: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct D3D12DescriptorRange1 {
+    pub range_type: D3D12DescriptorRangeType,
+    pub num_descriptors: u32,
+    pub base_shader_register: u32,
+    pub register_space: u32,
+    pub flags: D3D12DescriptorRangeFlags,
+    pub offset_in_descriptors_from_table_start: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct D3D12RootDescriptorTable {
+    pub num_descriptor_ranges: u32,
+    pub p_descriptor_ranges: *const D3D12DescriptorRange,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct D3D12RootDescriptor {
+    pub shader_register: u32,
+    pub register_space: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub union D3D12RootParameterUnion {
+    pub descriptor_table: D3D12RootDescriptorTable,
+    pub constants: D3D12RootConstants,
+    pub descriptor: D3D12RootDescriptor,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct D3D12RootParameter {
+    pub parameter_type: D3D12RootParameterType,
+    pub data: D3D12RootParameterUnion,
+    pub shader_visibility: D3D12ShaderVisibility,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct D3D12RootSignatureDesc {
+    pub num_parameters: u32,
+    pub p_parameters: *const D3D12RootParameter,
+    pub num_static_samplers: u32,
+    pub p_static_samplers: *const c_void,
+    pub flags: D3D12RootSignatureFlags,
 }
 
 #[repr(C)]
@@ -288,18 +638,37 @@ pub struct D3D12RootParameter1 {
 }
 
 #[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct D3D12StaticSamplerDesc {
+    pub filter: u32,
+    pub address_u: u32,
+    pub address_v: u32,
+    pub address_w: u32,
+    pub mip_lod_bias: f32,
+    pub max_anisotropy: u32,
+    pub comparison_func: D3D12ComparisonFunc,
+    pub border_color: u32,
+    pub min_lod: f32,
+    pub max_lod: f32,
+    pub shader_register: u32,
+    pub register_space: u32,
+    pub shader_visibility: D3D12ShaderVisibility,
+}
+
+#[repr(C)]
 #[derive(Clone, Copy, Debug)]
 pub struct D3D12RootSignatureDesc1 {
     pub num_parameters: u32,
     pub p_parameters: *const D3D12RootParameter1,
     pub num_static_samplers: u32,
-    pub p_static_samplers: *const c_void,
+    pub p_static_samplers: *const D3D12StaticSamplerDesc,
     pub flags: D3D12RootSignatureFlags,
 }
 
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub union D3D12VersionedRootSignatureDescUnion {
+    pub desc_1_0: D3D12RootSignatureDesc,
     pub desc_1_1: D3D12RootSignatureDesc1,
 }
 
@@ -454,11 +823,54 @@ mod tests {
         assert_eq!(size_of::<D3D12IndexBufferView>(), 16);
         assert_eq!(size_of::<D3D12VertexBufferView>(), 16);
         assert_eq!(size_of::<D3D12Rect>(), 16);
+        assert_eq!(size_of::<D3D12FeatureDataD3D12Options4>(), 12);
+        assert_eq!(size_of::<D3D12FeatureDataFeatureLevels>(), 24);
+        assert_eq!(offset_of!(D3D12FeatureDataFeatureLevels, p_feature_levels_requested), 8);
+        assert_eq!(offset_of!(D3D12FeatureDataFeatureLevels, max_supported_feature_level), 16);
         assert_eq!(size_of::<D3D12FeatureDataD3D12Options7>(), 8);
+        assert_eq!(size_of::<D3D12HeapProperties>(), 20);
+        assert_eq!(size_of::<D3D12HeapDesc>(), 48);
+        assert_eq!(offset_of!(D3D12HeapDesc, properties), 8);
+        assert_eq!(offset_of!(D3D12HeapDesc, alignment), 32);
+        assert_eq!(offset_of!(D3D12HeapDesc, flags), 40);
+        assert_eq!(size_of::<D3D12MipRegion>(), 12);
+        assert_eq!(size_of::<D3D12ResourceDesc>(), 56);
+        assert_eq!(offset_of!(D3D12ResourceDesc, width), 16);
+        assert_eq!(offset_of!(D3D12ResourceDesc, format), 32);
+        assert_eq!(offset_of!(D3D12ResourceDesc, sample_desc), 36);
+        assert_eq!(offset_of!(D3D12ResourceDesc, layout), 44);
+        assert_eq!(offset_of!(D3D12ResourceDesc, flags), 48);
+        assert_eq!(size_of::<D3D12ResourceDesc1>(), 64);
+        assert_eq!(offset_of!(D3D12ResourceDesc1, sampler_feedback_mip_region), 52);
+        assert_eq!(size_of::<D3D12ResourceTransitionBarrier>(), 24);
+        assert_eq!(size_of::<D3D12ResourceAliasingBarrier>(), 16);
+        assert_eq!(size_of::<D3D12ResourceUavBarrier>(), 8);
+        assert_eq!(size_of::<D3D12ResourceBarrier>(), 32);
+        assert_eq!(offset_of!(D3D12ResourceBarrier, data), 8);
+        assert_eq!(size_of::<D3D12DescriptorHeapDesc>(), 16);
+        assert_eq!(size_of::<D3D12IndirectArgumentDesc>(), 16);
+        assert_eq!(offset_of!(D3D12IndirectArgumentDesc, data), 4);
+        assert_eq!(size_of::<D3D12CommandSignatureDesc>(), 24);
+        assert_eq!(offset_of!(D3D12CommandSignatureDesc, p_argument_descs), 8);
+        assert_eq!(offset_of!(D3D12CommandSignatureDesc, node_mask), 16);
+        assert_eq!(size_of::<D3D12Range>(), 16);
+        assert_eq!(size_of::<D3D12DescriptorRange>(), 20);
+        assert_eq!(size_of::<D3D12DescriptorRange1>(), 24);
+        assert_eq!(size_of::<D3D12RootDescriptorTable>(), 16);
+        assert_eq!(size_of::<D3D12RootDescriptor>(), 8);
+        assert_eq!(size_of::<D3D12RootParameter>(), 32);
+        assert_eq!(offset_of!(D3D12RootParameter, data), 8);
+        assert_eq!(offset_of!(D3D12RootParameter, shader_visibility), 24);
+        assert_eq!(size_of::<D3D12RootSignatureDesc>(), 40);
         assert_eq!(size_of::<D3D12RootDescriptor1>(), 12);
         assert_eq!(size_of::<D3D12RootConstants>(), 12);
         assert_eq!(size_of::<D3D12RootDescriptorTable1>(), 16);
         assert_eq!(size_of::<D3D12RootParameter1>(), 32);
+        assert_eq!(size_of::<D3D12StaticSamplerDesc>(), 52);
+        assert_eq!(offset_of!(D3D12StaticSamplerDesc, shader_visibility), 48);
+        assert_eq!(D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH_RAYS, 9);
+        assert_eq!(D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH_MESH, 10);
+        assert_eq!(D3D12_INDIRECT_ARGUMENT_TYPE_INCREMENTING_CONSTANT, 11);
         assert_eq!(offset_of!(D3D12RootParameter1, data), 8);
         assert_eq!(offset_of!(D3D12RootParameter1, shader_visibility), 24);
         assert_eq!(size_of::<D3D12RootSignatureDesc1>(), 40);

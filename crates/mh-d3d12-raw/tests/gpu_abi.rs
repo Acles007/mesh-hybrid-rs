@@ -9,16 +9,22 @@ use core::ffi::c_void;
 use core::ptr;
 
 use mh_d3d12_raw::guids::{
-    IID_ID3D10_DEVICE, IID_ID3D11_DEVICE, IID_ID3D12_DEVICE, IID_ID3D12_DEVICE1,
-    IID_ID3D12_DEVICE6, IID_ID3D12_PIPELINE_LIBRARY1, IID_IDXGI_ADAPTER1, IID_IDXGI_FACTORY4,
+    IID_ID3D10_DEVICE, IID_ID3D11_DEVICE, IID_ID3D12_DESCRIPTOR_HEAP, IID_ID3D12_DEVICE,
+    IID_ID3D12_DEVICE1, IID_ID3D12_DEVICE6, IID_ID3D12_FENCE, IID_ID3D12_PIPELINE_LIBRARY1,
+    IID_ID3D12_RESOURCE, IID_IDXGI_ADAPTER1, IID_IDXGI_FACTORY4,
 };
 use mh_d3d12_raw::types::{
-    D3D12_BACKGROUND_PROCESSING_MODE_ALLOWED, D3D12_MEASUREMENTS_ACTION_KEEP_ALL,
-    D3D_FEATURE_LEVEL_12_0, D3D_FEATURE_LEVEL_12_1, D3D_FEATURE_LEVEL_12_2, DxgiAdapterDesc, Luid,
+    D3D12CpuDescriptorHandle, D3D12DescriptorHeapDesc, D3D12HeapProperties, D3D12ResourceDesc,
+    D3D12_BACKGROUND_PROCESSING_MODE_ALLOWED, D3D12_DESCRIPTOR_HEAP_FLAG_NONE,
+    D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, D3D12_FENCE_FLAG_NONE, D3D12_HEAP_FLAG_NONE,
+    D3D12_HEAP_TYPE_DEFAULT, D3D12_MEASUREMENTS_ACTION_KEEP_ALL, D3D12_RESOURCE_DIMENSION_BUFFER,
+    D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COMMON, D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+    D3D_FEATURE_LEVEL_12_0, D3D_FEATURE_LEVEL_12_1, D3D_FEATURE_LEVEL_12_2, DxgiAdapterDesc,
+    DxgiSampleDesc, DXGI_FORMAT_UNKNOWN, Luid,
 };
 use mh_d3d12_raw::vtables::{
-    ID3D12Device, ID3D12Device1, ID3D12Device6, ID3D12PipelineLibrary1, IDXGIAdapter,
-    IDXGIAdapter1, IDXGIFactory4,
+    ID3D12DescriptorHeap, ID3D12Device, ID3D12Device1, ID3D12Device6, ID3D12Fence,
+    ID3D12PipelineLibrary1, ID3D12Resource, IDXGIAdapter, IDXGIAdapter1, IDXGIFactory4,
 };
 use mh_d3d12_raw::{ComPtr, RealD3D12, RealDxgi};
 
@@ -166,4 +172,136 @@ fn host_gpu_get_adapter_luid_dxgi_and_pipeline_lib() {
     drop(adapter);
     drop(factory);
     drop(dev);
+}
+
+#[test]
+fn host_gpu_resource_fence_and_descriptor_heap_abi() {
+    let d3d = RealD3D12::load(ptr::null_mut()).expect("load System32\\d3d12.dll");
+    let dev = create_real_device(&d3d);
+
+    // 1. CreateCommittedResource + ID3D12Resource::GetDesc (hidden out-ptr) + GetGPUVirtualAddress.
+    let hp = D3D12HeapProperties {
+        typ: D3D12_HEAP_TYPE_DEFAULT,
+        ..D3D12HeapProperties::default()
+    };
+    let rd = D3D12ResourceDesc {
+        dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+        alignment: 0,
+        width: 4096,
+        height: 1,
+        depth_or_array_size: 1,
+        mip_levels: 1,
+        format: DXGI_FORMAT_UNKNOWN,
+        sample_desc: DxgiSampleDesc {
+            count: 1,
+            quality: 0,
+        },
+        layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+        flags: D3D12_RESOURCE_FLAG_NONE,
+    };
+    let mut res_raw: *mut c_void = ptr::null_mut();
+    // SAFETY: `dev` is a valid `ID3D12Device`; heap/resource descs are initialized `#[repr(C)]` structs.
+    let hr = unsafe {
+        ((*(*dev.as_ptr()).vtbl).create_committed_resource)(
+            dev.as_ptr(),
+            &hp,
+            D3D12_HEAP_FLAG_NONE,
+            &rd,
+            D3D12_RESOURCE_STATE_COMMON,
+            ptr::null(),
+            &IID_ID3D12_RESOURCE,
+            &mut res_raw,
+        )
+    };
+    assert!(hr >= 0, "CreateCommittedResource failed: 0x{:08x}", hr as u32);
+    // SAFETY: `CreateCommittedResource` succeeded and returned an owning `ID3D12Resource`.
+    let res = unsafe { ComPtr::from_raw(res_raw as *mut ID3D12Resource) }
+        .expect("non-null ID3D12Resource");
+
+    let mut out_desc = D3D12ResourceDesc::default();
+    let out_desc_ptr: *mut D3D12ResourceDesc = &mut out_desc;
+    // SAFETY: `res` is valid; MSVC x64 returns `D3D12_RESOURCE_DESC` via hidden 2nd arg.
+    let ret_desc_ptr =
+        unsafe { ((*(*res.as_ptr()).vtbl).get_desc)(res.as_ptr(), out_desc_ptr) };
+    assert_eq!(ret_desc_ptr, out_desc_ptr, "Resource::GetDesc must return out-pointer");
+    assert_eq!(out_desc.dimension, D3D12_RESOURCE_DIMENSION_BUFFER);
+    assert_eq!(out_desc.width, 4096);
+    assert_eq!(out_desc.height, 1);
+
+    // SAFETY: `res` is a buffer resource, so `GetGPUVirtualAddress` returns a non-zero VA.
+    let gpu_va = unsafe { ((*(*res.as_ptr()).vtbl).get_gpu_virtual_address)(res.as_ptr()) };
+    assert_ne!(gpu_va, 0, "buffer GPU virtual address should be non-zero");
+
+    // 2. CreateFence + GetCompletedValue.
+    let mut fence_raw: *mut c_void = ptr::null_mut();
+    // SAFETY: `dev` is a valid `ID3D12Device` and `IID_ID3D12_FENCE` matches `ID3D12Fence`.
+    let hr = unsafe {
+        ((*(*dev.as_ptr()).vtbl).create_fence)(
+            dev.as_ptr(),
+            42,
+            D3D12_FENCE_FLAG_NONE,
+            &IID_ID3D12_FENCE,
+            &mut fence_raw,
+        )
+    };
+    assert!(hr >= 0, "CreateFence failed: 0x{:08x}", hr as u32);
+    // SAFETY: `CreateFence` succeeded and returned an owning `ID3D12Fence`.
+    let fence = unsafe { ComPtr::from_raw(fence_raw as *mut ID3D12Fence) }
+        .expect("non-null ID3D12Fence");
+    // SAFETY: `fence` is valid and live.
+    let val = unsafe { ((*(*fence.as_ptr()).vtbl).get_completed_value)(fence.as_ptr()) };
+    assert_eq!(val, 42, "initial fence completed value must match initial_value");
+
+    // 3. CreateDescriptorHeap + GetCPUDescriptorHandleForHeapStart (hidden out-ptr).
+    let heap_desc = D3D12DescriptorHeapDesc {
+        typ: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+        num_descriptors: 16,
+        flags: D3D12_DESCRIPTOR_HEAP_FLAG_NONE,
+        node_mask: 0,
+    };
+    let mut heap_raw: *mut c_void = ptr::null_mut();
+    // SAFETY: `dev` is valid; `heap_desc` is a valid CPU-only CBV/SRV/UAV descriptor heap desc.
+    let hr = unsafe {
+        ((*(*dev.as_ptr()).vtbl).create_descriptor_heap)(
+            dev.as_ptr(),
+            &heap_desc,
+            &IID_ID3D12_DESCRIPTOR_HEAP,
+            &mut heap_raw,
+        )
+    };
+    assert!(hr >= 0, "CreateDescriptorHeap failed: 0x{:08x}", hr as u32);
+    // SAFETY: `CreateDescriptorHeap` succeeded and returned an owning `ID3D12DescriptorHeap`.
+    let heap = unsafe { ComPtr::from_raw(heap_raw as *mut ID3D12DescriptorHeap) }
+        .expect("non-null ID3D12DescriptorHeap");
+
+    let mut cpu_handle = D3D12CpuDescriptorHandle::default();
+    let cpu_handle_ptr: *mut D3D12CpuDescriptorHandle = &mut cpu_handle;
+    // SAFETY: `heap` is valid; MSVC x64 returns `D3D12_CPU_DESCRIPTOR_HANDLE` via hidden 2nd arg.
+    let ret_cpu_ptr = unsafe {
+        ((*(*heap.as_ptr()).vtbl).get_cpu_descriptor_handle_for_heap_start)(
+            heap.as_ptr(),
+            cpu_handle_ptr,
+        )
+    };
+    assert_eq!(
+        ret_cpu_ptr, cpu_handle_ptr,
+        "GetCPUDescriptorHandleForHeapStart must return out-pointer"
+    );
+    assert_ne!(cpu_handle.ptr, 0, "CPU descriptor handle start should be non-zero");
+
+    let mut out_hdesc = D3D12DescriptorHeapDesc::default();
+    let out_hdesc_ptr: *mut D3D12DescriptorHeapDesc = &mut out_hdesc;
+    // SAFETY: `heap` is valid; MSVC x64 returns `D3D12_DESCRIPTOR_HEAP_DESC` via hidden 2nd arg.
+    let ret_hdesc_ptr =
+        unsafe { ((*(*heap.as_ptr()).vtbl).get_desc)(heap.as_ptr(), out_hdesc_ptr) };
+    assert_eq!(ret_hdesc_ptr, out_hdesc_ptr, "DescriptorHeap::GetDesc must return out-pointer");
+    assert_eq!(out_hdesc.typ, heap_desc.typ);
+    assert_eq!(out_hdesc.num_descriptors, heap_desc.num_descriptors);
+    assert_eq!(out_hdesc.flags, heap_desc.flags);
+    assert!(out_hdesc.node_mask == 1 || out_hdesc.node_mask == heap_desc.node_mask);
+
+    eprintln!(
+        "GPU ABI extra ok: res_va=0x{gpu_va:x} fence={val} cpu_desc=0x{:x}",
+        cpu_handle.ptr
+    );
 }

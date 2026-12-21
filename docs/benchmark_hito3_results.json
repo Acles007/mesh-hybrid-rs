@@ -1,0 +1,1855 @@
+{
+    "schema":  "mesh-hybrid-rs-bench-hito3-v1",
+    "milestone":  "Hito 3",
+    "version":  "0.8.0-alpha.2",
+    "generated_at_utc":  "2026-12-21T03:33:17Z",
+    "sanitized":  true,
+    "host":  {
+                 "os":  "Microsoft Windows NT 10.0.19044.0",
+                 "gpu":  "AMD Radeon (TM) Graphics",
+                 "mesh_shader_tier_real":  0,
+                 "highest_shader_model":  "0x67",
+                 "logical_cpus":  16,
+                 "agility_d3d12core":  "1.618.3.0.20251110.1",
+                 "dxc_version":  "dxcompiler.dll: 1.9(5184-21d28f72)(1.9.2602.17) - 1.9.2602.17 (21d28f727)"
+             },
+    "binaries":  {
+                     "rust_d3d12_dll":  {
+                                            "bytes":  943616,
+                                            "sha256":  "1f21d541f7b1a9a337709e8ab4864c9c6789d55bb17d850ee5d7fd28273a48bb",
+                                            "imports":  [
+                                                            "kernel32.dll",
+                                                            "api-ms-win-core-synch-l1-2-0.dll",
+                                                            "ntdll.dll",
+                                                            "bcryptprimitives.dll",
+                                                            "KERNEL32.dll",
+                                                            "VCRUNTIME140.dll",
+                                                            "api-ms-win-crt-string-l1-1-0.dll",
+                                                            "api-ms-win-crt-runtime-l1-1-0.dll"
+                                                        ],
+                                            "export_count":  142
+                                        },
+                     "cpp_d3d12_dll":  {
+                                           "bytes":  1131520,
+                                           "sha256":  "85cd8354beab96fbdbf6a64bb2830fafbc4025551166d64b16e1471f22379abf",
+                                           "imports":  [
+                                                           "dxgi.dll",
+                                                           "KERNEL32.dll",
+                                                           "MSVCP140.dll",
+                                                           "VCRUNTIME140.dll",
+                                                           "VCRUNTIME140_1.dll",
+                                                           "api-ms-win-crt-string-l1-1-0.dll",
+                                                           "api-ms-win-crt-stdio-l1-1-0.dll",
+                                                           "api-ms-win-crt-heap-l1-1-0.dll",
+                                                           "api-ms-win-crt-filesystem-l1-1-0.dll",
+                                                           "api-ms-win-crt-math-l1-1-0.dll",
+                                                           "api-ms-win-crt-runtime-l1-1-0.dll",
+                                                           "api-ms-win-crt-convert-l1-1-0.dll",
+                                                           "api-ms-win-crt-environment-l1-1-0.dll",
+                                                           "api-ms-win-crt-locale-l1-1-0.dll"
+                                                       ],
+                                           "export_count":  70
+                                       },
+                     "meshemu_d3d12_dll":  {
+                                               "bytes":  576000,
+                                               "sha256":  "0074144d0e0174ba9c43f3db508169bb0c6d66284e7d3f0f8f4fc00204229b0e"
+                                           },
+                     "rust_mesh_warmer":  {
+                                              "bytes":  580608,
+                                              "sha256":  "ebdecbaad85d8003fdc6ef78717012351ab633efee270486aebf5212cc46ec33",
+                                              "imports":  [
+                                                              "kernel32.dll",
+                                                              "api-ms-win-core-synch-l1-2-0.dll",
+                                                              "ntdll.dll",
+                                                              "bcryptprimitives.dll",
+                                                              "KERNEL32.dll",
+                                                              "VCRUNTIME140.dll",
+                                                              "api-ms-win-crt-string-l1-1-0.dll",
+                                                              "api-ms-win-crt-runtime-l1-1-0.dll",
+                                                              "api-ms-win-crt-math-l1-1-0.dll",
+                                                              "api-ms-win-crt-stdio-l1-1-0.dll",
+                                                              "api-ms-win-crt-locale-l1-1-0.dll",
+                                                              "api-ms-win-crt-heap-l1-1-0.dll"
+                                                          ]
+                                          },
+                     "cpp_mesh_warmer":  {
+                                             "bytes":  950272,
+                                             "sha256":  "492ee9f95a01c19859859fec8c5bd6744ff15c4d33332bb836fcb2c97f6dab1d",
+                                             "imports":  [
+                                                             "dxgi.dll",
+                                                             "KERNEL32.dll",
+                                                             "MSVCP140.dll",
+                                                             "VCRUNTIME140.dll",
+                                                             "VCRUNTIME140_1.dll",
+                                                             "api-ms-win-crt-string-l1-1-0.dll",
+                                                             "api-ms-win-crt-heap-l1-1-0.dll",
+                                                             "api-ms-win-crt-stdio-l1-1-0.dll",
+                                                             "api-ms-win-crt-filesystem-l1-1-0.dll",
+                                                             "api-ms-win-crt-time-l1-1-0.dll",
+                                                             "api-ms-win-crt-runtime-l1-1-0.dll",
+                                                             "api-ms-win-crt-math-l1-1-0.dll",
+                                                             "api-ms-win-crt-convert-l1-1-0.dll",
+                                                             "api-ms-win-crt-environment-l1-1-0.dll",
+                                                             "api-ms-win-crt-locale-l1-1-0.dll"
+                                                         ]
+                                         }
+                 },
+    "modes":  {
+                  "Standard":  {
+                                   "grid":  "9x9",
+                                   "indirect":  false,
+                                   "frames":  1000,
+                                   "warmup":  200,
+                                   "repeats":  5,
+                                   "configs":  {
+                                                   "meshemu_vs":  {
+                                                                      "label":  "MeshEmu 0.3.1-beta VS-mode",
+                                                                      "gpu_us_per_dispatch":  {
+                                                                                                  "n":  5,
+                                                                                                  "median":  14.5034,
+                                                                                                  "mean":  16.4089,
+                                                                                                  "std":  4.8255,
+                                                                                                  "min":  13.5974,
+                                                                                                  "max":  24.9814
+                                                                                              },
+                                                                      "cpu_us_per_dispatch":  {
+                                                                                                  "n":  5,
+                                                                                                  "median":  1.3984,
+                                                                                                  "mean":  1.4003,
+                                                                                                  "std":  0.0157,
+                                                                                                  "min":  1.3872,
+                                                                                                  "max":  1.427
+                                                                                              },
+                                                                      "wall_ms_total":  {
+                                                                                            "n":  5,
+                                                                                            "median":  18.5957,
+                                                                                            "mean":  20.6003,
+                                                                                            "std":  4.808,
+                                                                                            "min":  17.6144,
+                                                                                            "max":  29.1498
+                                                                                        },
+                                                                      "delta_vs_meshemu_vs_pct":  0,
+                                                                      "delta_vs_cpp_fast_pct":  0.71,
+                                                                      "delta_vs_rs_fallback_pct":  8.11,
+                                                                      "pixel_match":  {
+                                                                                          "pass_all":  true,
+                                                                                          "max_channel_delta":  1,
+                                                                                          "big_pixels_gt2_max":  0,
+                                                                                          "hashes":  [
+                                                                                                         "0xc8ac65937b9d7649"
+                                                                                                     ]
+                                                                                      },
+                                                                      "warmup_capture":  null
+                                                                  },
+                                                   "meshemu_fallback":  {
+                                                                            "label":  "MeshEmu 0.3.1-beta FALLBACK",
+                                                                            "gpu_us_per_dispatch":  {
+                                                                                                        "n":  5,
+                                                                                                        "median":  14.028,
+                                                                                                        "mean":  14.016,
+                                                                                                        "std":  0.3927,
+                                                                                                        "min":  13.4691,
+                                                                                                        "max":  14.5715
+                                                                                                    },
+                                                                            "cpu_us_per_dispatch":  {
+                                                                                                        "n":  5,
+                                                                                                        "median":  1.42,
+                                                                                                        "mean":  1.4143,
+                                                                                                        "std":  0.0217,
+                                                                                                        "min":  1.3774,
+                                                                                                        "max":  1.4342
+                                                                                                    },
+                                                                            "wall_ms_total":  {
+                                                                                                  "n":  5,
+                                                                                                  "median":  18.136,
+                                                                                                  "mean":  18.0746,
+                                                                                                  "std":  0.4574,
+                                                                                                  "min":  17.4954,
+                                                                                                  "max":  18.5141
+                                                                                              },
+                                                                            "delta_vs_meshemu_vs_pct":  -3.28,
+                                                                            "delta_vs_cpp_fast_pct":  -2.59,
+                                                                            "delta_vs_rs_fallback_pct":  4.56,
+                                                                            "pixel_match":  {
+                                                                                                "pass_all":  true,
+                                                                                                "max_channel_delta":  1,
+                                                                                                "big_pixels_gt2_max":  0,
+                                                                                                "hashes":  [
+                                                                                                               "0xc8ac65937b9d7649"
+                                                                                                           ]
+                                                                                            },
+                                                                            "warmup_capture":  null
+                                                                        },
+                                                   "cpp_fallback":  {
+                                                                        "label":  "mesh-hybrid C++ v0.8.0 FALLBACK",
+                                                                        "gpu_us_per_dispatch":  {
+                                                                                                    "n":  5,
+                                                                                                    "median":  14.8986,
+                                                                                                    "mean":  24.694,
+                                                                                                    "std":  21.9888,
+                                                                                                    "min":  14.3892,
+                                                                                                    "max":  64.0237
+                                                                                                },
+                                                                        "cpu_us_per_dispatch":  {
+                                                                                                    "n":  5,
+                                                                                                    "median":  1.6226,
+                                                                                                    "mean":  1.6286,
+                                                                                                    "std":  0.0259,
+                                                                                                    "min":  1.6038,
+                                                                                                    "max":  1.67
+                                                                                                },
+                                                                        "wall_ms_total":  {
+                                                                                              "n":  5,
+                                                                                              "median":  19.5476,
+                                                                                              "mean":  29.2258,
+                                                                                              "std":  22.0978,
+                                                                                              "min":  18.6727,
+                                                                                              "max":  68.7485
+                                                                                          },
+                                                                        "delta_vs_meshemu_vs_pct":  2.72,
+                                                                        "delta_vs_cpp_fast_pct":  3.46,
+                                                                        "delta_vs_rs_fallback_pct":  11.05,
+                                                                        "pixel_match":  {
+                                                                                            "pass_all":  true,
+                                                                                            "max_channel_delta":  1,
+                                                                                            "big_pixels_gt2_max":  0,
+                                                                                            "hashes":  [
+                                                                                                           "0xc8ac65937b9d7649"
+                                                                                                       ]
+                                                                                        },
+                                                                        "warmup_capture":  {
+                                                                                               "exists":  true,
+                                                                                               "variant_fast_count":  0,
+                                                                                               "variant_fallback_count":  1,
+                                                                                               "indirect_fast_count":  0,
+                                                                                               "emulated_dispatches":  1,
+                                                                                               "skipped_dispatches":  0,
+                                                                                               "pso_ok":  1,
+                                                                                               "pso_failed":  0,
+                                                                                               "error_events":  0,
+                                                                                               "loaded_pso_cache":  false,
+                                                                                               "loaded_pipeline_lib":  false,
+                                                                                               "hit_count":  0,
+                                                                                               "hit_pso_cache":  0,
+                                                                                               "hit_pipeline_lib":  0,
+                                                                                               "rejected_count":  0,
+                                                                                               "ignored_count":  0
+                                                                                           }
+                                                                    },
+                                                   "cpp_fast":  {
+                                                                    "label":  "mesh-hybrid C++ v0.8.0 FAST_R16",
+                                                                    "gpu_us_per_dispatch":  {
+                                                                                                "n":  5,
+                                                                                                "median":  14.4006,
+                                                                                                "mean":  14.5033,
+                                                                                                "std":  0.2967,
+                                                                                                "min":  14.1432,
+                                                                                                "max":  14.8614
+                                                                                            },
+                                                                    "cpu_us_per_dispatch":  {
+                                                                                                "n":  5,
+                                                                                                "median":  1.6313,
+                                                                                                "mean":  1.6632,
+                                                                                                "std":  0.0738,
+                                                                                                "min":  1.6102,
+                                                                                                "max":  1.7873
+                                                                                            },
+                                                                    "wall_ms_total":  {
+                                                                                          "n":  5,
+                                                                                          "median":  19.4632,
+                                                                                          "mean":  19.8859,
+                                                                                          "std":  1.2957,
+                                                                                          "min":  18.7979,
+                                                                                          "max":  22.101
+                                                                                      },
+                                                                    "delta_vs_meshemu_vs_pct":  -0.71,
+                                                                    "delta_vs_cpp_fast_pct":  0,
+                                                                    "delta_vs_rs_fallback_pct":  7.34,
+                                                                    "pixel_match":  {
+                                                                                        "pass_all":  true,
+                                                                                        "max_channel_delta":  1,
+                                                                                        "big_pixels_gt2_max":  0,
+                                                                                        "hashes":  [
+                                                                                                       "0xc8ac65937b9d7649"
+                                                                                                   ]
+                                                                                    },
+                                                                    "warmup_capture":  {
+                                                                                           "exists":  true,
+                                                                                           "variant_fast_count":  1,
+                                                                                           "variant_fallback_count":  0,
+                                                                                           "indirect_fast_count":  0,
+                                                                                           "emulated_dispatches":  1,
+                                                                                           "skipped_dispatches":  0,
+                                                                                           "pso_ok":  1,
+                                                                                           "pso_failed":  0,
+                                                                                           "error_events":  0,
+                                                                                           "loaded_pso_cache":  false,
+                                                                                           "loaded_pipeline_lib":  false,
+                                                                                           "hit_count":  0,
+                                                                                           "hit_pso_cache":  0,
+                                                                                           "hit_pipeline_lib":  0,
+                                                                                           "rejected_count":  0,
+                                                                                           "ignored_count":  0
+                                                                                       }
+                                                                },
+                                                   "rs_fallback":  {
+                                                                       "label":  "mesh-hybrid-rs Rust FALLBACK",
+                                                                       "gpu_us_per_dispatch":  {
+                                                                                                   "n":  5,
+                                                                                                   "median":  13.4156,
+                                                                                                   "mean":  13.6184,
+                                                                                                   "std":  0.4753,
+                                                                                                   "min":  13.3088,
+                                                                                                   "max":  14.459
+                                                                                               },
+                                                                       "cpu_us_per_dispatch":  {
+                                                                                                   "n":  5,
+                                                                                                   "median":  1.4638,
+                                                                                                   "mean":  1.468,
+                                                                                                   "std":  0.0273,
+                                                                                                   "min":  1.43,
+                                                                                                   "max":  1.502
+                                                                                               },
+                                                                       "wall_ms_total":  {
+                                                                                             "n":  5,
+                                                                                             "median":  17.9631,
+                                                                                             "mean":  17.9862,
+                                                                                             "std":  0.418,
+                                                                                             "min":  17.5479,
+                                                                                             "max":  18.6554
+                                                                                         },
+                                                                       "delta_vs_meshemu_vs_pct":  -7.5,
+                                                                       "delta_vs_cpp_fast_pct":  -6.84,
+                                                                       "delta_vs_rs_fallback_pct":  0,
+                                                                       "pixel_match":  {
+                                                                                           "pass_all":  true,
+                                                                                           "max_channel_delta":  1,
+                                                                                           "big_pixels_gt2_max":  0,
+                                                                                           "hashes":  [
+                                                                                                          "0xc8ac65937b9d7649"
+                                                                                                      ]
+                                                                                       },
+                                                                       "warmup_capture":  {
+                                                                                              "exists":  true,
+                                                                                              "variant_fast_count":  0,
+                                                                                              "variant_fallback_count":  1,
+                                                                                              "indirect_fast_count":  0,
+                                                                                              "emulated_dispatches":  1,
+                                                                                              "skipped_dispatches":  0,
+                                                                                              "pso_ok":  1,
+                                                                                              "pso_failed":  0,
+                                                                                              "error_events":  0,
+                                                                                              "loaded_pso_cache":  false,
+                                                                                              "loaded_pipeline_lib":  false,
+                                                                                              "hit_count":  0,
+                                                                                              "hit_pso_cache":  0,
+                                                                                              "hit_pipeline_lib":  0,
+                                                                                              "rejected_count":  0,
+                                                                                              "ignored_count":  0
+                                                                                          }
+                                                                   },
+                                                   "rs_fast":  {
+                                                                   "label":  "mesh-hybrid-rs Rust FAST_R16",
+                                                                   "gpu_us_per_dispatch":  {
+                                                                                               "n":  5,
+                                                                                               "median":  13.8563,
+                                                                                               "mean":  13.8475,
+                                                                                               "std":  0.4376,
+                                                                                               "min":  13.3194,
+                                                                                               "max":  14.4323
+                                                                                           },
+                                                                   "cpu_us_per_dispatch":  {
+                                                                                               "n":  5,
+                                                                                               "median":  1.4385,
+                                                                                               "mean":  1.5298,
+                                                                                               "std":  0.1583,
+                                                                                               "min":  1.4236,
+                                                                                               "max":  1.7963
+                                                                                           },
+                                                                   "wall_ms_total":  {
+                                                                                         "n":  5,
+                                                                                         "median":  17.988,
+                                                                                         "mean":  21.1476,
+                                                                                         "std":  7.0152,
+                                                                                         "min":  17.3243,
+                                                                                         "max":  33.6543
+                                                                                     },
+                                                                   "delta_vs_meshemu_vs_pct":  -4.46,
+                                                                   "delta_vs_cpp_fast_pct":  -3.78,
+                                                                   "delta_vs_rs_fallback_pct":  3.28,
+                                                                   "pixel_match":  {
+                                                                                       "pass_all":  true,
+                                                                                       "max_channel_delta":  1,
+                                                                                       "big_pixels_gt2_max":  0,
+                                                                                       "hashes":  [
+                                                                                                      "0xc8ac65937b9d7649"
+                                                                                                  ]
+                                                                                   },
+                                                                   "warmup_capture":  {
+                                                                                          "exists":  true,
+                                                                                          "variant_fast_count":  1,
+                                                                                          "variant_fallback_count":  0,
+                                                                                          "indirect_fast_count":  0,
+                                                                                          "emulated_dispatches":  1,
+                                                                                          "skipped_dispatches":  0,
+                                                                                          "pso_ok":  1,
+                                                                                          "pso_failed":  0,
+                                                                                          "error_events":  0,
+                                                                                          "loaded_pso_cache":  false,
+                                                                                          "loaded_pipeline_lib":  false,
+                                                                                          "hit_count":  0,
+                                                                                          "hit_pso_cache":  0,
+                                                                                          "hit_pipeline_lib":  0,
+                                                                                          "rejected_count":  0,
+                                                                                          "ignored_count":  0
+                                                                                      }
+                                                               }
+                                               }
+                               },
+                  "Large":  {
+                                "grid":  "27x30",
+                                "indirect":  false,
+                                "frames":  1000,
+                                "warmup":  200,
+                                "repeats":  5,
+                                "configs":  {
+                                                "meshemu_vs":  {
+                                                                   "label":  "MeshEmu 0.3.1-beta VS-mode",
+                                                                   "gpu_us_per_dispatch":  {
+                                                                                               "n":  5,
+                                                                                               "median":  71.4897,
+                                                                                               "mean":  71.5392,
+                                                                                               "std":  0.3708,
+                                                                                               "min":  71.0851,
+                                                                                               "max":  71.9586
+                                                                                           },
+                                                                   "cpu_us_per_dispatch":  {
+                                                                                               "n":  5,
+                                                                                               "median":  1.4465,
+                                                                                               "mean":  1.4651,
+                                                                                               "std":  0.0788,
+                                                                                               "min":  1.4046,
+                                                                                               "max":  1.6021
+                                                                                           },
+                                                                   "wall_ms_total":  {
+                                                                                         "n":  5,
+                                                                                         "median":  86.7384,
+                                                                                         "mean":  86.8463,
+                                                                                         "std":  0.5861,
+                                                                                         "min":  86.1843,
+                                                                                         "max":  87.7915
+                                                                                     },
+                                                                   "delta_vs_meshemu_vs_pct":  0,
+                                                                   "delta_vs_cpp_fast_pct":  32.16,
+                                                                   "delta_vs_rs_fallback_pct":  -47.04,
+                                                                   "pixel_match":  {
+                                                                                       "pass_all":  true,
+                                                                                       "max_channel_delta":  1,
+                                                                                       "big_pixels_gt2_max":  0,
+                                                                                       "hashes":  [
+                                                                                                      "0x46d12c32f7bd7fad"
+                                                                                                  ]
+                                                                                   },
+                                                                   "warmup_capture":  null
+                                                               },
+                                                "meshemu_fallback":  {
+                                                                         "label":  "MeshEmu 0.3.1-beta FALLBACK",
+                                                                         "gpu_us_per_dispatch":  {
+                                                                                                     "n":  5,
+                                                                                                     "median":  133.3876,
+                                                                                                     "mean":  135.3824,
+                                                                                                     "std":  4.4227,
+                                                                                                     "min":  131.9257,
+                                                                                                     "max":  142.9959
+                                                                                                 },
+                                                                         "cpu_us_per_dispatch":  {
+                                                                                                     "n":  5,
+                                                                                                     "median":  1.4343,
+                                                                                                     "mean":  1.4581,
+                                                                                                     "std":  0.0647,
+                                                                                                     "min":  1.4042,
+                                                                                                     "max":  1.5595
+                                                                                                 },
+                                                                         "wall_ms_total":  {
+                                                                                               "n":  5,
+                                                                                               "median":  161.3129,
+                                                                                               "mean":  163.5259,
+                                                                                               "std":  4.2865,
+                                                                                               "min":  160.7724,
+                                                                                               "max":  170.8925
+                                                                                           },
+                                                                         "delta_vs_meshemu_vs_pct":  86.58,
+                                                                         "delta_vs_cpp_fast_pct":  146.58,
+                                                                         "delta_vs_rs_fallback_pct":  -1.18,
+                                                                         "pixel_match":  {
+                                                                                             "pass_all":  true,
+                                                                                             "max_channel_delta":  1,
+                                                                                             "big_pixels_gt2_max":  0,
+                                                                                             "hashes":  [
+                                                                                                            "0x46d12c32f7bd7fad"
+                                                                                                        ]
+                                                                                         },
+                                                                         "warmup_capture":  null
+                                                                     },
+                                                "cpp_fallback":  {
+                                                                     "label":  "mesh-hybrid C++ v0.8.0 FALLBACK",
+                                                                     "gpu_us_per_dispatch":  {
+                                                                                                 "n":  5,
+                                                                                                 "median":  130.3616,
+                                                                                                 "mean":  130.0255,
+                                                                                                 "std":  1.6266,
+                                                                                                 "min":  127.7172,
+                                                                                                 "max":  131.6637
+                                                                                             },
+                                                                     "cpu_us_per_dispatch":  {
+                                                                                                 "n":  5,
+                                                                                                 "median":  1.632,
+                                                                                                 "mean":  1.6342,
+                                                                                                 "std":  0.0217,
+                                                                                                 "min":  1.6143,
+                                                                                                 "max":  1.669
+                                                                                             },
+                                                                     "wall_ms_total":  {
+                                                                                           "n":  5,
+                                                                                           "median":  159.6583,
+                                                                                           "mean":  158.4497,
+                                                                                           "std":  2.2679,
+                                                                                           "min":  155.0251,
+                                                                                           "max":  160.4717
+                                                                                       },
+                                                                     "delta_vs_meshemu_vs_pct":  82.35,
+                                                                     "delta_vs_cpp_fast_pct":  140.99,
+                                                                     "delta_vs_rs_fallback_pct":  -3.42,
+                                                                     "pixel_match":  {
+                                                                                         "pass_all":  true,
+                                                                                         "max_channel_delta":  1,
+                                                                                         "big_pixels_gt2_max":  0,
+                                                                                         "hashes":  [
+                                                                                                        "0x46d12c32f7bd7fad"
+                                                                                                    ]
+                                                                                     },
+                                                                     "warmup_capture":  {
+                                                                                            "exists":  true,
+                                                                                            "variant_fast_count":  0,
+                                                                                            "variant_fallback_count":  1,
+                                                                                            "indirect_fast_count":  0,
+                                                                                            "emulated_dispatches":  1,
+                                                                                            "skipped_dispatches":  0,
+                                                                                            "pso_ok":  1,
+                                                                                            "pso_failed":  0,
+                                                                                            "error_events":  0,
+                                                                                            "loaded_pso_cache":  false,
+                                                                                            "loaded_pipeline_lib":  false,
+                                                                                            "hit_count":  0,
+                                                                                            "hit_pso_cache":  0,
+                                                                                            "hit_pipeline_lib":  0,
+                                                                                            "rejected_count":  0,
+                                                                                            "ignored_count":  0
+                                                                                        }
+                                                                 },
+                                                "cpp_fast":  {
+                                                                 "label":  "mesh-hybrid C++ v0.8.0 FAST_R16",
+                                                                 "gpu_us_per_dispatch":  {
+                                                                                             "n":  5,
+                                                                                             "median":  54.0952,
+                                                                                             "mean":  54.149,
+                                                                                             "std":  0.6776,
+                                                                                             "min":  53.297,
+                                                                                             "max":  55.1871
+                                                                                         },
+                                                                 "cpu_us_per_dispatch":  {
+                                                                                             "n":  5,
+                                                                                             "median":  1.6815,
+                                                                                             "mean":  1.682,
+                                                                                             "std":  0.0274,
+                                                                                             "min":  1.6513,
+                                                                                             "max":  1.7204
+                                                                                         },
+                                                                 "wall_ms_total":  {
+                                                                                       "n":  5,
+                                                                                       "median":  68.847,
+                                                                                       "mean":  69.4702,
+                                                                                       "std":  1.3047,
+                                                                                       "min":  68.5128,
+                                                                                       "max":  71.6937
+                                                                                   },
+                                                                 "delta_vs_meshemu_vs_pct":  -24.33,
+                                                                 "delta_vs_cpp_fast_pct":  0,
+                                                                 "delta_vs_rs_fallback_pct":  -59.92,
+                                                                 "pixel_match":  {
+                                                                                     "pass_all":  true,
+                                                                                     "max_channel_delta":  1,
+                                                                                     "big_pixels_gt2_max":  0,
+                                                                                     "hashes":  [
+                                                                                                    "0x46d12c32f7bd7fad"
+                                                                                                ]
+                                                                                 },
+                                                                 "warmup_capture":  {
+                                                                                        "exists":  true,
+                                                                                        "variant_fast_count":  1,
+                                                                                        "variant_fallback_count":  0,
+                                                                                        "indirect_fast_count":  0,
+                                                                                        "emulated_dispatches":  1,
+                                                                                        "skipped_dispatches":  0,
+                                                                                        "pso_ok":  1,
+                                                                                        "pso_failed":  0,
+                                                                                        "error_events":  0,
+                                                                                        "loaded_pso_cache":  false,
+                                                                                        "loaded_pipeline_lib":  false,
+                                                                                        "hit_count":  0,
+                                                                                        "hit_pso_cache":  0,
+                                                                                        "hit_pipeline_lib":  0,
+                                                                                        "rejected_count":  0,
+                                                                                        "ignored_count":  0
+                                                                                    }
+                                                             },
+                                                "rs_fallback":  {
+                                                                    "label":  "mesh-hybrid-rs Rust FALLBACK",
+                                                                    "gpu_us_per_dispatch":  {
+                                                                                                "n":  5,
+                                                                                                "median":  134.9791,
+                                                                                                "mean":  136.1578,
+                                                                                                "std":  6.9578,
+                                                                                                "min":  129.9052,
+                                                                                                "max":  147.7528
+                                                                                            },
+                                                                    "cpu_us_per_dispatch":  {
+                                                                                                "n":  5,
+                                                                                                "median":  1.4984,
+                                                                                                "mean":  1.5873,
+                                                                                                "std":  0.1469,
+                                                                                                "min":  1.4669,
+                                                                                                "max":  1.7691
+                                                                                            },
+                                                                    "wall_ms_total":  {
+                                                                                          "n":  5,
+                                                                                          "median":  162.5239,
+                                                                                          "mean":  164.5725,
+                                                                                          "std":  7.4766,
+                                                                                          "min":  157.8343,
+                                                                                          "max":  176.7563
+                                                                                      },
+                                                                    "delta_vs_meshemu_vs_pct":  88.81,
+                                                                    "delta_vs_cpp_fast_pct":  149.52,
+                                                                    "delta_vs_rs_fallback_pct":  0,
+                                                                    "pixel_match":  {
+                                                                                        "pass_all":  true,
+                                                                                        "max_channel_delta":  1,
+                                                                                        "big_pixels_gt2_max":  0,
+                                                                                        "hashes":  [
+                                                                                                       "0x46d12c32f7bd7fad"
+                                                                                                   ]
+                                                                                    },
+                                                                    "warmup_capture":  {
+                                                                                           "exists":  true,
+                                                                                           "variant_fast_count":  0,
+                                                                                           "variant_fallback_count":  1,
+                                                                                           "indirect_fast_count":  0,
+                                                                                           "emulated_dispatches":  1,
+                                                                                           "skipped_dispatches":  0,
+                                                                                           "pso_ok":  1,
+                                                                                           "pso_failed":  0,
+                                                                                           "error_events":  0,
+                                                                                           "loaded_pso_cache":  false,
+                                                                                           "loaded_pipeline_lib":  false,
+                                                                                           "hit_count":  0,
+                                                                                           "hit_pso_cache":  0,
+                                                                                           "hit_pipeline_lib":  0,
+                                                                                           "rejected_count":  0,
+                                                                                           "ignored_count":  0
+                                                                                       }
+                                                                },
+                                                "rs_fast":  {
+                                                                "label":  "mesh-hybrid-rs Rust FAST_R16",
+                                                                "gpu_us_per_dispatch":  {
+                                                                                            "n":  5,
+                                                                                            "median":  55.3012,
+                                                                                            "mean":  55.1827,
+                                                                                            "std":  0.5832,
+                                                                                            "min":  54.2817,
+                                                                                            "max":  55.6799
+                                                                                        },
+                                                                "cpu_us_per_dispatch":  {
+                                                                                            "n":  5,
+                                                                                            "median":  1.7047,
+                                                                                            "mean":  1.7774,
+                                                                                            "std":  0.161,
+                                                                                            "min":  1.6584,
+                                                                                            "max":  2.0557
+                                                                                        },
+                                                                "wall_ms_total":  {
+                                                                                      "n":  5,
+                                                                                      "median":  68.01,
+                                                                                      "mean":  67.9211,
+                                                                                      "std":  1.4796,
+                                                                                      "min":  65.6903,
+                                                                                      "max":  69.8313
+                                                                                  },
+                                                                "delta_vs_meshemu_vs_pct":  -22.64,
+                                                                "delta_vs_cpp_fast_pct":  2.23,
+                                                                "delta_vs_rs_fallback_pct":  -59.03,
+                                                                "pixel_match":  {
+                                                                                    "pass_all":  true,
+                                                                                    "max_channel_delta":  1,
+                                                                                    "big_pixels_gt2_max":  0,
+                                                                                    "hashes":  [
+                                                                                                   "0x46d12c32f7bd7fad"
+                                                                                               ]
+                                                                                },
+                                                                "warmup_capture":  {
+                                                                                       "exists":  true,
+                                                                                       "variant_fast_count":  1,
+                                                                                       "variant_fallback_count":  0,
+                                                                                       "indirect_fast_count":  0,
+                                                                                       "emulated_dispatches":  1,
+                                                                                       "skipped_dispatches":  0,
+                                                                                       "pso_ok":  1,
+                                                                                       "pso_failed":  0,
+                                                                                       "error_events":  0,
+                                                                                       "loaded_pso_cache":  false,
+                                                                                       "loaded_pipeline_lib":  false,
+                                                                                       "hit_count":  0,
+                                                                                       "hit_pso_cache":  0,
+                                                                                       "hit_pipeline_lib":  0,
+                                                                                       "rejected_count":  0,
+                                                                                       "ignored_count":  0
+                                                                                   }
+                                                            }
+                                            }
+                            },
+                  "Indirect":  {
+                                   "grid":  "9x9",
+                                   "indirect":  true,
+                                   "frames":  1000,
+                                   "warmup":  200,
+                                   "repeats":  5,
+                                   "configs":  {
+                                                   "cpp_fallback":  {
+                                                                        "label":  "mesh-hybrid C++ v0.8.0 Indirect FALLBACK",
+                                                                        "gpu_us_per_dispatch":  {
+                                                                                                    "n":  5,
+                                                                                                    "median":  14.5963,
+                                                                                                    "mean":  14.6474,
+                                                                                                    "std":  0.4235,
+                                                                                                    "min":  14.1119,
+                                                                                                    "max":  15.258
+                                                                                                },
+                                                                        "cpu_us_per_dispatch":  {
+                                                                                                    "n":  5,
+                                                                                                    "median":  1.8505,
+                                                                                                    "mean":  1.8999,
+                                                                                                    "std":  0.0939,
+                                                                                                    "min":  1.829,
+                                                                                                    "max":  2.0519
+                                                                                                },
+                                                                        "wall_ms_total":  {
+                                                                                              "n":  5,
+                                                                                              "median":  19.433,
+                                                                                              "mean":  19.5055,
+                                                                                              "std":  0.434,
+                                                                                              "min":  18.9509,
+                                                                                              "max":  20.1575
+                                                                                          },
+                                                                        "delta_vs_meshemu_vs_pct":  null,
+                                                                        "delta_vs_cpp_fast_pct":  -2.14,
+                                                                        "delta_vs_rs_fallback_pct":  4.47,
+                                                                        "pixel_match":  {
+                                                                                            "pass_all":  true,
+                                                                                            "max_channel_delta":  1,
+                                                                                            "big_pixels_gt2_max":  0,
+                                                                                            "hashes":  [
+                                                                                                           "0xc8ac65937b9d7649"
+                                                                                                       ]
+                                                                                        },
+                                                                        "warmup_capture":  {
+                                                                                               "exists":  true,
+                                                                                               "variant_fast_count":  0,
+                                                                                               "variant_fallback_count":  1,
+                                                                                               "indirect_fast_count":  0,
+                                                                                               "emulated_dispatches":  1,
+                                                                                               "skipped_dispatches":  0,
+                                                                                               "pso_ok":  1,
+                                                                                               "pso_failed":  0,
+                                                                                               "error_events":  0,
+                                                                                               "loaded_pso_cache":  false,
+                                                                                               "loaded_pipeline_lib":  false,
+                                                                                               "hit_count":  0,
+                                                                                               "hit_pso_cache":  0,
+                                                                                               "hit_pipeline_lib":  0,
+                                                                                               "rejected_count":  0,
+                                                                                               "ignored_count":  0
+                                                                                           }
+                                                                    },
+                                                   "cpp_fast":  {
+                                                                    "label":  "mesh-hybrid C++ v0.8.0 Indirect FAST_R16",
+                                                                    "gpu_us_per_dispatch":  {
+                                                                                                "n":  5,
+                                                                                                "median":  14.916,
+                                                                                                "mean":  15.1244,
+                                                                                                "std":  0.774,
+                                                                                                "min":  14.2663,
+                                                                                                "max":  16.2414
+                                                                                            },
+                                                                    "cpu_us_per_dispatch":  {
+                                                                                                "n":  5,
+                                                                                                "median":  1.8455,
+                                                                                                "mean":  1.8479,
+                                                                                                "std":  0.0105,
+                                                                                                "min":  1.8378,
+                                                                                                "max":  1.8655
+                                                                                            },
+                                                                    "wall_ms_total":  {
+                                                                                          "n":  5,
+                                                                                          "median":  19.9033,
+                                                                                          "mean":  20.0263,
+                                                                                          "std":  0.9285,
+                                                                                          "min":  18.9954,
+                                                                                          "max":  21.286
+                                                                                      },
+                                                                    "delta_vs_meshemu_vs_pct":  null,
+                                                                    "delta_vs_cpp_fast_pct":  0,
+                                                                    "delta_vs_rs_fallback_pct":  6.76,
+                                                                    "pixel_match":  {
+                                                                                        "pass_all":  true,
+                                                                                        "max_channel_delta":  1,
+                                                                                        "big_pixels_gt2_max":  0,
+                                                                                        "hashes":  [
+                                                                                                       "0xc8ac65937b9d7649"
+                                                                                                   ]
+                                                                                    },
+                                                                    "warmup_capture":  {
+                                                                                           "exists":  true,
+                                                                                           "variant_fast_count":  1,
+                                                                                           "variant_fallback_count":  0,
+                                                                                           "indirect_fast_count":  1,
+                                                                                           "emulated_dispatches":  1,
+                                                                                           "skipped_dispatches":  0,
+                                                                                           "pso_ok":  1,
+                                                                                           "pso_failed":  0,
+                                                                                           "error_events":  0,
+                                                                                           "loaded_pso_cache":  false,
+                                                                                           "loaded_pipeline_lib":  false,
+                                                                                           "hit_count":  0,
+                                                                                           "hit_pso_cache":  0,
+                                                                                           "hit_pipeline_lib":  0,
+                                                                                           "rejected_count":  0,
+                                                                                           "ignored_count":  0
+                                                                                       }
+                                                                },
+                                                   "rs_fallback":  {
+                                                                       "label":  "mesh-hybrid-rs Rust Indirect FALLBACK",
+                                                                       "gpu_us_per_dispatch":  {
+                                                                                                   "n":  5,
+                                                                                                   "median":  13.9718,
+                                                                                                   "mean":  13.9901,
+                                                                                                   "std":  0.2628,
+                                                                                                   "min":  13.6328,
+                                                                                                   "max":  14.3017
+                                                                                               },
+                                                                       "cpu_us_per_dispatch":  {
+                                                                                                   "n":  5,
+                                                                                                   "median":  2.1649,
+                                                                                                   "mean":  2.2073,
+                                                                                                   "std":  0.0991,
+                                                                                                   "min":  2.154,
+                                                                                                   "max":  2.3837
+                                                                                               },
+                                                                       "wall_ms_total":  {
+                                                                                             "n":  5,
+                                                                                             "median":  18.1567,
+                                                                                             "mean":  18.1908,
+                                                                                             "std":  0.389,
+                                                                                             "min":  17.768,
+                                                                                             "max":  18.6689
+                                                                                         },
+                                                                       "delta_vs_meshemu_vs_pct":  null,
+                                                                       "delta_vs_cpp_fast_pct":  -6.33,
+                                                                       "delta_vs_rs_fallback_pct":  0,
+                                                                       "pixel_match":  {
+                                                                                           "pass_all":  true,
+                                                                                           "max_channel_delta":  1,
+                                                                                           "big_pixels_gt2_max":  0,
+                                                                                           "hashes":  [
+                                                                                                          "0xc8ac65937b9d7649"
+                                                                                                      ]
+                                                                                       },
+                                                                       "warmup_capture":  {
+                                                                                              "exists":  true,
+                                                                                              "variant_fast_count":  0,
+                                                                                              "variant_fallback_count":  1,
+                                                                                              "indirect_fast_count":  0,
+                                                                                              "emulated_dispatches":  1,
+                                                                                              "skipped_dispatches":  0,
+                                                                                              "pso_ok":  1,
+                                                                                              "pso_failed":  0,
+                                                                                              "error_events":  0,
+                                                                                              "loaded_pso_cache":  false,
+                                                                                              "loaded_pipeline_lib":  false,
+                                                                                              "hit_count":  0,
+                                                                                              "hit_pso_cache":  0,
+                                                                                              "hit_pipeline_lib":  0,
+                                                                                              "rejected_count":  0,
+                                                                                              "ignored_count":  0
+                                                                                          }
+                                                                   },
+                                                   "rs_fast":  {
+                                                                   "label":  "mesh-hybrid-rs Rust Indirect FAST_R16",
+                                                                   "gpu_us_per_dispatch":  {
+                                                                                               "n":  5,
+                                                                                               "median":  13.74,
+                                                                                               "mean":  13.8066,
+                                                                                               "std":  0.3227,
+                                                                                               "min":  13.4842,
+                                                                                               "max":  14.3207
+                                                                                           },
+                                                                   "cpu_us_per_dispatch":  {
+                                                                                               "n":  5,
+                                                                                               "median":  2.2141,
+                                                                                               "mean":  2.2349,
+                                                                                               "std":  0.0695,
+                                                                                               "min":  2.1878,
+                                                                                               "max":  2.3574
+                                                                                           },
+                                                                   "wall_ms_total":  {
+                                                                                         "n":  5,
+                                                                                         "median":  18.1617,
+                                                                                         "mean":  18.0482,
+                                                                                         "std":  0.4938,
+                                                                                         "min":  17.3029,
+                                                                                         "max":  18.5307
+                                                                                     },
+                                                                   "delta_vs_meshemu_vs_pct":  null,
+                                                                   "delta_vs_cpp_fast_pct":  -7.88,
+                                                                   "delta_vs_rs_fallback_pct":  -1.66,
+                                                                   "pixel_match":  {
+                                                                                       "pass_all":  true,
+                                                                                       "max_channel_delta":  1,
+                                                                                       "big_pixels_gt2_max":  0,
+                                                                                       "hashes":  [
+                                                                                                      "0xc8ac65937b9d7649"
+                                                                                                  ]
+                                                                                   },
+                                                                   "warmup_capture":  {
+                                                                                          "exists":  true,
+                                                                                          "variant_fast_count":  1,
+                                                                                          "variant_fallback_count":  0,
+                                                                                          "indirect_fast_count":  1,
+                                                                                          "emulated_dispatches":  1,
+                                                                                          "skipped_dispatches":  0,
+                                                                                          "pso_ok":  1,
+                                                                                          "pso_failed":  0,
+                                                                                          "error_events":  0,
+                                                                                          "loaded_pso_cache":  false,
+                                                                                          "loaded_pipeline_lib":  false,
+                                                                                          "hit_count":  0,
+                                                                                          "hit_pso_cache":  0,
+                                                                                          "hit_pipeline_lib":  0,
+                                                                                          "rejected_count":  0,
+                                                                                          "ignored_count":  0
+                                                                                      }
+                                                               }
+                                               }
+                               },
+                  "IndirectLarge":  {
+                                        "grid":  "27x30",
+                                        "indirect":  true,
+                                        "frames":  1000,
+                                        "warmup":  200,
+                                        "repeats":  5,
+                                        "configs":  {
+                                                        "cpp_fallback":  {
+                                                                             "label":  "mesh-hybrid C++ v0.8.0 Indirect FALLBACK",
+                                                                             "gpu_us_per_dispatch":  {
+                                                                                                         "n":  5,
+                                                                                                         "median":  138.5582,
+                                                                                                         "mean":  142.0779,
+                                                                                                         "std":  11.5595,
+                                                                                                         "min":  128.4412,
+                                                                                                         "max":  158.3238
+                                                                                                     },
+                                                                             "cpu_us_per_dispatch":  {
+                                                                                                         "n":  5,
+                                                                                                         "median":  1.8994,
+                                                                                                         "mean":  1.9239,
+                                                                                                         "std":  0.0779,
+                                                                                                         "min":  1.8435,
+                                                                                                         "max":  2.0237
+                                                                                                     },
+                                                                             "wall_ms_total":  {
+                                                                                                   "n":  5,
+                                                                                                   "median":  166.8481,
+                                                                                                   "mean":  171.1472,
+                                                                                                   "std":  11.9255,
+                                                                                                   "min":  157.2889,
+                                                                                                   "max":  186.5095
+                                                                                               },
+                                                                             "delta_vs_meshemu_vs_pct":  null,
+                                                                             "delta_vs_cpp_fast_pct":  147.33,
+                                                                             "delta_vs_rs_fallback_pct":  2.32,
+                                                                             "pixel_match":  {
+                                                                                                 "pass_all":  true,
+                                                                                                 "max_channel_delta":  1,
+                                                                                                 "big_pixels_gt2_max":  0,
+                                                                                                 "hashes":  [
+                                                                                                                "0x46d12c32f7bd7fad"
+                                                                                                            ]
+                                                                                             },
+                                                                             "warmup_capture":  {
+                                                                                                    "exists":  true,
+                                                                                                    "variant_fast_count":  0,
+                                                                                                    "variant_fallback_count":  1,
+                                                                                                    "indirect_fast_count":  0,
+                                                                                                    "emulated_dispatches":  1,
+                                                                                                    "skipped_dispatches":  0,
+                                                                                                    "pso_ok":  1,
+                                                                                                    "pso_failed":  0,
+                                                                                                    "error_events":  0,
+                                                                                                    "loaded_pso_cache":  false,
+                                                                                                    "loaded_pipeline_lib":  false,
+                                                                                                    "hit_count":  0,
+                                                                                                    "hit_pso_cache":  0,
+                                                                                                    "hit_pipeline_lib":  0,
+                                                                                                    "rejected_count":  0,
+                                                                                                    "ignored_count":  0
+                                                                                                }
+                                                                         },
+                                                        "cpp_fast":  {
+                                                                         "label":  "mesh-hybrid C++ v0.8.0 Indirect FAST_R16",
+                                                                         "gpu_us_per_dispatch":  {
+                                                                                                     "n":  5,
+                                                                                                     "median":  56.0208,
+                                                                                                     "mean":  56.4438,
+                                                                                                     "std":  1.2218,
+                                                                                                     "min":  55.3208,
+                                                                                                     "max":  58.061
+                                                                                                 },
+                                                                         "cpu_us_per_dispatch":  {
+                                                                                                     "n":  5,
+                                                                                                     "median":  1.8618,
+                                                                                                     "mean":  1.8793,
+                                                                                                     "std":  0.0654,
+                                                                                                     "min":  1.8184,
+                                                                                                     "max":  1.9837
+                                                                                                 },
+                                                                         "wall_ms_total":  {
+                                                                                               "n":  5,
+                                                                                               "median":  70.3902,
+                                                                                               "mean":  71.3297,
+                                                                                               "std":  2.3248,
+                                                                                               "min":  69.3616,
+                                                                                               "max":  74.7588
+                                                                                           },
+                                                                         "delta_vs_meshemu_vs_pct":  null,
+                                                                         "delta_vs_cpp_fast_pct":  0,
+                                                                         "delta_vs_rs_fallback_pct":  -58.63,
+                                                                         "pixel_match":  {
+                                                                                             "pass_all":  true,
+                                                                                             "max_channel_delta":  1,
+                                                                                             "big_pixels_gt2_max":  0,
+                                                                                             "hashes":  [
+                                                                                                            "0x46d12c32f7bd7fad"
+                                                                                                        ]
+                                                                                         },
+                                                                         "warmup_capture":  {
+                                                                                                "exists":  true,
+                                                                                                "variant_fast_count":  1,
+                                                                                                "variant_fallback_count":  0,
+                                                                                                "indirect_fast_count":  1,
+                                                                                                "emulated_dispatches":  1,
+                                                                                                "skipped_dispatches":  0,
+                                                                                                "pso_ok":  1,
+                                                                                                "pso_failed":  0,
+                                                                                                "error_events":  0,
+                                                                                                "loaded_pso_cache":  false,
+                                                                                                "loaded_pipeline_lib":  false,
+                                                                                                "hit_count":  0,
+                                                                                                "hit_pso_cache":  0,
+                                                                                                "hit_pipeline_lib":  0,
+                                                                                                "rejected_count":  0,
+                                                                                                "ignored_count":  0
+                                                                                            }
+                                                                     },
+                                                        "rs_fallback":  {
+                                                                            "label":  "mesh-hybrid-rs Rust Indirect FALLBACK",
+                                                                            "gpu_us_per_dispatch":  {
+                                                                                                        "n":  5,
+                                                                                                        "median":  135.415,
+                                                                                                        "mean":  148.5747,
+                                                                                                        "std":  20.5869,
+                                                                                                        "min":  132.1957,
+                                                                                                        "max":  171.6203
+                                                                                                    },
+                                                                            "cpu_us_per_dispatch":  {
+                                                                                                        "n":  5,
+                                                                                                        "median":  2.1879,
+                                                                                                        "mean":  2.4079,
+                                                                                                        "std":  0.4809,
+                                                                                                        "min":  2.1596,
+                                                                                                        "max":  3.266
+                                                                                                    },
+                                                                            "wall_ms_total":  {
+                                                                                                  "n":  5,
+                                                                                                  "median":  165.3738,
+                                                                                                  "mean":  185.5057,
+                                                                                                  "std":  34.7566,
+                                                                                                  "min":  160.1374,
+                                                                                                  "max":  239.4144
+                                                                                              },
+                                                                            "delta_vs_meshemu_vs_pct":  null,
+                                                                            "delta_vs_cpp_fast_pct":  141.72,
+                                                                            "delta_vs_rs_fallback_pct":  0,
+                                                                            "pixel_match":  {
+                                                                                                "pass_all":  true,
+                                                                                                "max_channel_delta":  1,
+                                                                                                "big_pixels_gt2_max":  0,
+                                                                                                "hashes":  [
+                                                                                                               "0x46d12c32f7bd7fad"
+                                                                                                           ]
+                                                                                            },
+                                                                            "warmup_capture":  {
+                                                                                                   "exists":  true,
+                                                                                                   "variant_fast_count":  0,
+                                                                                                   "variant_fallback_count":  1,
+                                                                                                   "indirect_fast_count":  0,
+                                                                                                   "emulated_dispatches":  1,
+                                                                                                   "skipped_dispatches":  0,
+                                                                                                   "pso_ok":  1,
+                                                                                                   "pso_failed":  0,
+                                                                                                   "error_events":  0,
+                                                                                                   "loaded_pso_cache":  false,
+                                                                                                   "loaded_pipeline_lib":  false,
+                                                                                                   "hit_count":  0,
+                                                                                                   "hit_pso_cache":  0,
+                                                                                                   "hit_pipeline_lib":  0,
+                                                                                                   "rejected_count":  0,
+                                                                                                   "ignored_count":  0
+                                                                                               }
+                                                                        },
+                                                        "rs_fast":  {
+                                                                        "label":  "mesh-hybrid-rs Rust Indirect FAST_R16",
+                                                                        "gpu_us_per_dispatch":  {
+                                                                                                    "n":  5,
+                                                                                                    "median":  55.5204,
+                                                                                                    "mean":  58.279,
+                                                                                                    "std":  7.8463,
+                                                                                                    "min":  53.8478,
+                                                                                                    "max":  72.2192
+                                                                                                },
+                                                                        "cpu_us_per_dispatch":  {
+                                                                                                    "n":  5,
+                                                                                                    "median":  2.2243,
+                                                                                                    "mean":  2.2538,
+                                                                                                    "std":  0.058,
+                                                                                                    "min":  2.2044,
+                                                                                                    "max":  2.348
+                                                                                                },
+                                                                        "wall_ms_total":  {
+                                                                                              "n":  5,
+                                                                                              "median":  68.2015,
+                                                                                              "mean":  71.2676,
+                                                                                              "std":  7.8226,
+                                                                                              "min":  66.1172,
+                                                                                              "max":  84.9611
+                                                                                          },
+                                                                        "delta_vs_meshemu_vs_pct":  null,
+                                                                        "delta_vs_cpp_fast_pct":  -0.89,
+                                                                        "delta_vs_rs_fallback_pct":  -59,
+                                                                        "pixel_match":  {
+                                                                                            "pass_all":  true,
+                                                                                            "max_channel_delta":  1,
+                                                                                            "big_pixels_gt2_max":  0,
+                                                                                            "hashes":  [
+                                                                                                           "0x46d12c32f7bd7fad"
+                                                                                                       ]
+                                                                                        },
+                                                                        "warmup_capture":  {
+                                                                                               "exists":  true,
+                                                                                               "variant_fast_count":  1,
+                                                                                               "variant_fallback_count":  0,
+                                                                                               "indirect_fast_count":  1,
+                                                                                               "emulated_dispatches":  1,
+                                                                                               "skipped_dispatches":  0,
+                                                                                               "pso_ok":  1,
+                                                                                               "pso_failed":  0,
+                                                                                               "error_events":  0,
+                                                                                               "loaded_pso_cache":  false,
+                                                                                               "loaded_pipeline_lib":  false,
+                                                                                               "hit_count":  0,
+                                                                                               "hit_pso_cache":  0,
+                                                                                               "hit_pipeline_lib":  0,
+                                                                                               "rejected_count":  0,
+                                                                                               "ignored_count":  0
+                                                                                           }
+                                                                    }
+                                                    }
+                                    },
+                  "AsMs":  {
+                               "grid":  "9x9",
+                               "frames":  500,
+                               "warmup":  100,
+                               "repeats":  3,
+                               "configs":  {
+                                               "cpp_asms":  {
+                                                                "label":  "mesh-hybrid C++ v0.8.0 AS+MS",
+                                                                "gpu_us_per_dispatch":  {
+                                                                                            "n":  3,
+                                                                                            "median":  15.6219,
+                                                                                            "mean":  23.2601,
+                                                                                            "std":  16.106,
+                                                                                            "min":  12.3943,
+                                                                                            "max":  41.7641
+                                                                                        },
+                                                                "cpu_us_per_dispatch":  {
+                                                                                            "n":  3,
+                                                                                            "median":  3.42,
+                                                                                            "mean":  3.8511,
+                                                                                            "std":  0.7853,
+                                                                                            "min":  3.3758,
+                                                                                            "max":  4.7576
+                                                                                        },
+                                                                "delta_vs_cpp_asms_pct":  0,
+                                                                "covered_pixels":  25976,
+                                                                "full_uncull_pixels":  51044,
+                                                                "cull_pct":  49.11,
+                                                                "pixel_hash":  "0x02441de45ad058c5"
+                                                            },
+                                               "rs_asms":  {
+                                                               "label":  "mesh-hybrid-rs Rust AS+MS",
+                                                               "gpu_us_per_dispatch":  {
+                                                                                           "n":  3,
+                                                                                           "median":  11.4387,
+                                                                                           "mean":  11.2981,
+                                                                                           "std":  0.5573,
+                                                                                           "min":  10.6839,
+                                                                                           "max":  11.7716
+                                                                                       },
+                                                               "cpu_us_per_dispatch":  {
+                                                                                           "n":  3,
+                                                                                           "median":  3.3028,
+                                                                                           "mean":  3.3965,
+                                                                                           "std":  0.178,
+                                                                                           "min":  3.285,
+                                                                                           "max":  3.6018
+                                                                                       },
+                                                               "delta_vs_cpp_asms_pct":  -26.78,
+                                                               "covered_pixels":  25976,
+                                                               "full_uncull_pixels":  51044,
+                                                               "cull_pct":  49.11,
+                                                               "pixel_hash":  "0x02441de45ad058c5"
+                                                           }
+                                           }
+                           },
+                  "ColdStart":  {
+                                    "pso_count":  1,
+                                    "repeats":  5,
+                                    "configs":  {
+                                                    "meshemu_cold":  {
+                                                                         "label":  "MeshEmu 0.3.1-beta VS-mode",
+                                                                         "pso_create_ms":  {
+                                                                                               "n":  5,
+                                                                                               "median":  0.9244,
+                                                                                               "mean":  1.4532,
+                                                                                               "std":  1.2373,
+                                                                                               "min":  0.8474,
+                                                                                               "max":  3.6652
+                                                                                           },
+                                                                         "pso_create_ms_per_pso":  {
+                                                                                                       "n":  5,
+                                                                                                       "median":  0.9244,
+                                                                                                       "mean":  1.4532,
+                                                                                                       "std":  1.2373,
+                                                                                                       "min":  0.8474,
+                                                                                                       "max":  3.6652
+                                                                                                   },
+                                                                         "rep1_pso_create_ms":  3.6652,
+                                                                         "first_frame_ms":  {
+                                                                                                "n":  5,
+                                                                                                "median":  0.4807,
+                                                                                                "mean":  0.415,
+                                                                                                "std":  0.1232,
+                                                                                                "min":  0.2088,
+                                                                                                "max":  0.5071
+                                                                                            },
+                                                                         "first_dispatch_gpu_ms":  {
+                                                                                                       "n":  5,
+                                                                                                       "median":  0.0972,
+                                                                                                       "mean":  0.0811,
+                                                                                                       "std":  0.0339,
+                                                                                                       "min":  0.0206,
+                                                                                                       "max":  0.0986
+                                                                                                   },
+                                                                         "record_ms":  {
+                                                                                           "n":  5,
+                                                                                           "median":  10.9705,
+                                                                                           "mean":  11.0464,
+                                                                                           "std":  0.7363,
+                                                                                           "min":  10.1946,
+                                                                                           "max":  11.7973
+                                                                                       },
+                                                                         "delta_vs_meshemu_cold_pct":  0,
+                                                                         "delta_vs_cpp_prewarmed_pct":  -23.81,
+                                                                         "delta_vs_rs_cold_pct":  -14.31,
+                                                                         "cache":  {
+                                                                                       "total_hits":  0,
+                                                                                       "total_rejected":  0,
+                                                                                       "total_ignored":  0
+                                                                                   },
+                                                                         "pixel_match":  {
+                                                                                             "pass_all":  true,
+                                                                                             "max_channel_delta":  1,
+                                                                                             "big_pixels_gt2_max":  0,
+                                                                                             "hashes":  [
+                                                                                                            "0xc8ac65937b9d7649"
+                                                                                                        ]
+                                                                                         }
+                                                                     },
+                                                    "cpp_cold":  {
+                                                                     "label":  "mesh-hybrid C++ v0.8.0 (sin cache)",
+                                                                     "pso_create_ms":  {
+                                                                                           "n":  5,
+                                                                                           "median":  1.2263,
+                                                                                           "mean":  2.025,
+                                                                                           "std":  1.7086,
+                                                                                           "min":  1.2095,
+                                                                                           "max":  5.0783
+                                                                                       },
+                                                                     "pso_create_ms_per_pso":  {
+                                                                                                   "n":  5,
+                                                                                                   "median":  1.2263,
+                                                                                                   "mean":  2.025,
+                                                                                                   "std":  1.7086,
+                                                                                                   "min":  1.2095,
+                                                                                                   "max":  5.0783
+                                                                                               },
+                                                                     "rep1_pso_create_ms":  5.0783,
+                                                                     "first_frame_ms":  {
+                                                                                            "n":  5,
+                                                                                            "median":  0.4859,
+                                                                                            "mean":  0.5343,
+                                                                                            "std":  0.4226,
+                                                                                            "min":  0.2036,
+                                                                                            "max":  1.2423
+                                                                                        },
+                                                                     "first_dispatch_gpu_ms":  {
+                                                                                                   "n":  5,
+                                                                                                   "median":  0.0958,
+                                                                                                   "mean":  0.0659,
+                                                                                                   "std":  0.0418,
+                                                                                                   "min":  0.0197,
+                                                                                                   "max":  0.0968
+                                                                                               },
+                                                                     "record_ms":  {
+                                                                                       "n":  5,
+                                                                                       "median":  12.1757,
+                                                                                       "mean":  12.2667,
+                                                                                       "std":  0.2697,
+                                                                                       "min":  12.0324,
+                                                                                       "max":  12.6554
+                                                                                   },
+                                                                     "delta_vs_meshemu_cold_pct":  32.66,
+                                                                     "delta_vs_cpp_prewarmed_pct":  1.07,
+                                                                     "delta_vs_rs_cold_pct":  13.67,
+                                                                     "cache":  {
+                                                                                   "total_hits":  0,
+                                                                                   "total_rejected":  0,
+                                                                                   "total_ignored":  0
+                                                                               },
+                                                                     "pixel_match":  {
+                                                                                         "pass_all":  true,
+                                                                                         "max_channel_delta":  1,
+                                                                                         "big_pixels_gt2_max":  0,
+                                                                                         "hashes":  [
+                                                                                                        "0xc8ac65937b9d7649"
+                                                                                                    ]
+                                                                                     }
+                                                                 },
+                                                    "cpp_prewarmed":  {
+                                                                          "label":  "mesh-hybrid C++ v0.8.0 (cache C++)",
+                                                                          "pso_create_ms":  {
+                                                                                                "n":  5,
+                                                                                                "median":  1.2133,
+                                                                                                "mean":  1.8207,
+                                                                                                "std":  1.3544,
+                                                                                                "min":  1.1673,
+                                                                                                "max":  4.2417
+                                                                                            },
+                                                                          "pso_create_ms_per_pso":  {
+                                                                                                        "n":  5,
+                                                                                                        "median":  1.2133,
+                                                                                                        "mean":  1.8207,
+                                                                                                        "std":  1.3544,
+                                                                                                        "min":  1.1673,
+                                                                                                        "max":  4.2417
+                                                                                                    },
+                                                                          "rep1_pso_create_ms":  4.2417,
+                                                                          "first_frame_ms":  {
+                                                                                                 "n":  5,
+                                                                                                 "median":  0.9195,
+                                                                                                 "mean":  0.7859,
+                                                                                                 "std":  0.2069,
+                                                                                                 "min":  0.4904,
+                                                                                                 "max":  0.9428
+                                                                                             },
+                                                                          "first_dispatch_gpu_ms":  {
+                                                                                                        "n":  5,
+                                                                                                        "median":  0.097,
+                                                                                                        "mean":  0.0961,
+                                                                                                        "std":  0.0021,
+                                                                                                        "min":  0.0924,
+                                                                                                        "max":  0.0974
+                                                                                                    },
+                                                                          "record_ms":  {
+                                                                                            "n":  5,
+                                                                                            "median":  12.2058,
+                                                                                            "mean":  12.6055,
+                                                                                            "std":  1.1193,
+                                                                                            "min":  11.9314,
+                                                                                            "max":  14.5845
+                                                                                        },
+                                                                          "delta_vs_meshemu_cold_pct":  31.25,
+                                                                          "delta_vs_cpp_prewarmed_pct":  0,
+                                                                          "delta_vs_rs_cold_pct":  12.47,
+                                                                          "cache":  {
+                                                                                        "total_hits":  10,
+                                                                                        "total_rejected":  0,
+                                                                                        "total_ignored":  0
+                                                                                    },
+                                                                          "pixel_match":  {
+                                                                                              "pass_all":  true,
+                                                                                              "max_channel_delta":  1,
+                                                                                              "big_pixels_gt2_max":  0,
+                                                                                              "hashes":  [
+                                                                                                             "0xc8ac65937b9d7649"
+                                                                                                         ]
+                                                                                          }
+                                                                      },
+                                                    "rs_cold":  {
+                                                                    "label":  "mesh-hybrid-rs Rust (sin cache)",
+                                                                    "pso_create_ms":  {
+                                                                                          "n":  5,
+                                                                                          "median":  1.0788,
+                                                                                          "mean":  1.5756,
+                                                                                          "std":  1.1597,
+                                                                                          "min":  1.0059,
+                                                                                          "max":  3.6489
+                                                                                      },
+                                                                    "pso_create_ms_per_pso":  {
+                                                                                                  "n":  5,
+                                                                                                  "median":  1.0788,
+                                                                                                  "mean":  1.5756,
+                                                                                                  "std":  1.1597,
+                                                                                                  "min":  1.0059,
+                                                                                                  "max":  3.6489
+                                                                                              },
+                                                                    "rep1_pso_create_ms":  3.6489,
+                                                                    "first_frame_ms":  {
+                                                                                           "n":  5,
+                                                                                           "median":  0.2203,
+                                                                                           "mean":  0.5017,
+                                                                                           "std":  0.3942,
+                                                                                           "min":  0.2075,
+                                                                                           "max":  0.9637
+                                                                                       },
+                                                                    "first_dispatch_gpu_ms":  {
+                                                                                                  "n":  5,
+                                                                                                  "median":  0.0219,
+                                                                                                  "mean":  0.0509,
+                                                                                                  "std":  0.0404,
+                                                                                                  "min":  0.021,
+                                                                                                  "max":  0.0976
+                                                                                              },
+                                                                    "record_ms":  {
+                                                                                      "n":  5,
+                                                                                      "median":  12.6478,
+                                                                                      "mean":  12.7188,
+                                                                                      "std":  0.455,
+                                                                                      "min":  12.0669,
+                                                                                      "max":  13.3017
+                                                                                  },
+                                                                    "delta_vs_meshemu_cold_pct":  16.7,
+                                                                    "delta_vs_cpp_prewarmed_pct":  -11.09,
+                                                                    "delta_vs_rs_cold_pct":  0,
+                                                                    "cache":  {
+                                                                                  "total_hits":  0,
+                                                                                  "total_rejected":  0,
+                                                                                  "total_ignored":  0
+                                                                              },
+                                                                    "pixel_match":  {
+                                                                                        "pass_all":  true,
+                                                                                        "max_channel_delta":  1,
+                                                                                        "big_pixels_gt2_max":  0,
+                                                                                        "hashes":  [
+                                                                                                       "0xc8ac65937b9d7649"
+                                                                                                   ]
+                                                                                    }
+                                                                },
+                                                    "rs_prewarmed":  {
+                                                                         "label":  "mesh-hybrid-rs Rust (100% Rust stack)",
+                                                                         "pso_create_ms":  {
+                                                                                               "n":  5,
+                                                                                               "median":  1.0955,
+                                                                                               "mean":  1.6223,
+                                                                                               "std":  1.1729,
+                                                                                               "min":  1.0641,
+                                                                                               "max":  3.7194
+                                                                                           },
+                                                                         "pso_create_ms_per_pso":  {
+                                                                                                       "n":  5,
+                                                                                                       "median":  1.0955,
+                                                                                                       "mean":  1.6223,
+                                                                                                       "std":  1.1729,
+                                                                                                       "min":  1.0641,
+                                                                                                       "max":  3.7194
+                                                                                                   },
+                                                                         "rep1_pso_create_ms":  3.7194,
+                                                                         "first_frame_ms":  {
+                                                                                                "n":  5,
+                                                                                                "median":  0.4923,
+                                                                                                "mean":  0.6199,
+                                                                                                "std":  0.4211,
+                                                                                                "min":  0.2446,
+                                                                                                "max":  1.1872
+                                                                                            },
+                                                                         "first_dispatch_gpu_ms":  {
+                                                                                                       "n":  5,
+                                                                                                       "median":  0.0965,
+                                                                                                       "mean":  0.0668,
+                                                                                                       "std":  0.0415,
+                                                                                                       "min":  0.0213,
+                                                                                                       "max":  0.0978
+                                                                                                   },
+                                                                         "record_ms":  {
+                                                                                           "n":  5,
+                                                                                           "median":  12.229,
+                                                                                           "mean":  12.1547,
+                                                                                           "std":  0.4647,
+                                                                                           "min":  11.688,
+                                                                                           "max":  12.8161
+                                                                                       },
+                                                                         "delta_vs_meshemu_cold_pct":  18.51,
+                                                                         "delta_vs_cpp_prewarmed_pct":  -9.71,
+                                                                         "delta_vs_rs_cold_pct":  1.55,
+                                                                         "cache":  {
+                                                                                       "total_hits":  0,
+                                                                                       "total_rejected":  0,
+                                                                                       "total_ignored":  0
+                                                                                   },
+                                                                         "pixel_match":  {
+                                                                                             "pass_all":  true,
+                                                                                             "max_channel_delta":  1,
+                                                                                             "big_pixels_gt2_max":  0,
+                                                                                             "hashes":  [
+                                                                                                            "0xc8ac65937b9d7649"
+                                                                                                        ]
+                                                                                         }
+                                                                     }
+                                                }
+                                },
+                  "ColdStartHeavy":  {
+                                         "pso_count":  16,
+                                         "repeats":  3,
+                                         "configs":  {
+                                                         "meshemu_cold":  {
+                                                                              "label":  "MeshEmu 0.3.1-beta VS-mode",
+                                                                              "pso_create_ms":  {
+                                                                                                    "n":  3,
+                                                                                                    "median":  9.528,
+                                                                                                    "mean":  22.133,
+                                                                                                    "std":  21.8723,
+                                                                                                    "min":  9.4821,
+                                                                                                    "max":  47.389
+                                                                                                },
+                                                                              "pso_create_ms_per_pso":  {
+                                                                                                            "n":  3,
+                                                                                                            "median":  0.5955,
+                                                                                                            "mean":  1.3833,
+                                                                                                            "std":  1.367,
+                                                                                                            "min":  0.5926,
+                                                                                                            "max":  2.9618
+                                                                                                        },
+                                                                              "rep1_pso_create_ms":  47.389,
+                                                                              "first_frame_ms":  {
+                                                                                                     "n":  3,
+                                                                                                     "median":  0.9397,
+                                                                                                     "mean":  0.7178,
+                                                                                                     "std":  0.4163,
+                                                                                                     "min":  0.2375,
+                                                                                                     "max":  0.9761
+                                                                                                 },
+                                                                              "first_dispatch_gpu_ms":  {
+                                                                                                            "n":  3,
+                                                                                                            "median":  0.0942,
+                                                                                                            "mean":  0.0707,
+                                                                                                            "std":  0.0431,
+                                                                                                            "min":  0.0209,
+                                                                                                            "max":  0.0969
+                                                                                                        },
+                                                                              "record_ms":  {
+                                                                                                "n":  3,
+                                                                                                "median":  12.0364,
+                                                                                                "mean":  11.8442,
+                                                                                                "std":  0.4551,
+                                                                                                "min":  11.3246,
+                                                                                                "max":  12.1717
+                                                                                            },
+                                                                              "delta_vs_meshemu_cold_pct":  0,
+                                                                              "delta_vs_cpp_prewarmed_pct":  -35.34,
+                                                                              "delta_vs_rs_cold_pct":  -20.68,
+                                                                              "cache":  {
+                                                                                            "total_hits":  0,
+                                                                                            "total_rejected":  0,
+                                                                                            "total_ignored":  0
+                                                                                        },
+                                                                              "pixel_match":  {
+                                                                                                  "pass_all":  true,
+                                                                                                  "max_channel_delta":  1,
+                                                                                                  "big_pixels_gt2_max":  0,
+                                                                                                  "hashes":  [
+                                                                                                                 "0xc8ac65937b9d7649"
+                                                                                                             ]
+                                                                                              }
+                                                                          },
+                                                         "cpp_cold":  {
+                                                                          "label":  "mesh-hybrid C++ v0.8.0 (sin cache)",
+                                                                          "pso_create_ms":  {
+                                                                                                "n":  3,
+                                                                                                "median":  13.4588,
+                                                                                                "mean":  32.6971,
+                                                                                                "std":  33.5218,
+                                                                                                "min":  13.228,
+                                                                                                "max":  71.4046
+                                                                                            },
+                                                                          "pso_create_ms_per_pso":  {
+                                                                                                        "n":  3,
+                                                                                                        "median":  0.8412,
+                                                                                                        "mean":  2.0436,
+                                                                                                        "std":  2.0951,
+                                                                                                        "min":  0.8268,
+                                                                                                        "max":  4.4628
+                                                                                                    },
+                                                                          "rep1_pso_create_ms":  71.4046,
+                                                                          "first_frame_ms":  {
+                                                                                                 "n":  3,
+                                                                                                 "median":  0.536,
+                                                                                                 "mean":  0.5634,
+                                                                                                 "std":  0.3544,
+                                                                                                 "min":  0.2235,
+                                                                                                 "max":  0.9308
+                                                                                             },
+                                                                          "first_dispatch_gpu_ms":  {
+                                                                                                        "n":  3,
+                                                                                                        "median":  0.0967,
+                                                                                                        "mean":  0.0717,
+                                                                                                        "std":  0.0436,
+                                                                                                        "min":  0.0213,
+                                                                                                        "max":  0.0971
+                                                                                                    },
+                                                                          "record_ms":  {
+                                                                                            "n":  3,
+                                                                                            "median":  12.5667,
+                                                                                            "mean":  12.4419,
+                                                                                            "std":  0.3331,
+                                                                                            "min":  12.0644,
+                                                                                            "max":  12.6946
+                                                                                        },
+                                                                          "delta_vs_meshemu_cold_pct":  41.26,
+                                                                          "delta_vs_cpp_prewarmed_pct":  -8.67,
+                                                                          "delta_vs_rs_cold_pct":  12.05,
+                                                                          "cache":  {
+                                                                                        "total_hits":  0,
+                                                                                        "total_rejected":  0,
+                                                                                        "total_ignored":  0
+                                                                                    },
+                                                                          "pixel_match":  {
+                                                                                              "pass_all":  true,
+                                                                                              "max_channel_delta":  1,
+                                                                                              "big_pixels_gt2_max":  0,
+                                                                                              "hashes":  [
+                                                                                                             "0xc8ac65937b9d7649"
+                                                                                                         ]
+                                                                                          }
+                                                                      },
+                                                         "cpp_prewarmed":  {
+                                                                               "label":  "mesh-hybrid C++ v0.8.0 (cache C++)",
+                                                                               "pso_create_ms":  {
+                                                                                                     "n":  3,
+                                                                                                     "median":  14.7364,
+                                                                                                     "mean":  30.208,
+                                                                                                     "std":  27.5289,
+                                                                                                     "min":  13.8956,
+                                                                                                     "max":  61.9919
+                                                                                                 },
+                                                                               "pso_create_ms_per_pso":  {
+                                                                                                             "n":  3,
+                                                                                                             "median":  0.921,
+                                                                                                             "mean":  1.888,
+                                                                                                             "std":  1.7206,
+                                                                                                             "min":  0.8685,
+                                                                                                             "max":  3.8745
+                                                                                                         },
+                                                                               "rep1_pso_create_ms":  61.9919,
+                                                                               "first_frame_ms":  {
+                                                                                                      "n":  3,
+                                                                                                      "median":  0.9072,
+                                                                                                      "mean":  0.7703,
+                                                                                                      "std":  0.2539,
+                                                                                                      "min":  0.4774,
+                                                                                                      "max":  0.9264
+                                                                                                  },
+                                                                               "first_dispatch_gpu_ms":  {
+                                                                                                             "n":  3,
+                                                                                                             "median":  0.0969,
+                                                                                                             "mean":  0.0969,
+                                                                                                             "std":  0.0003,
+                                                                                                             "min":  0.0966,
+                                                                                                             "max":  0.0972
+                                                                                                         },
+                                                                               "record_ms":  {
+                                                                                                 "n":  3,
+                                                                                                 "median":  12.6467,
+                                                                                                 "mean":  12.8382,
+                                                                                                 "std":  0.3632,
+                                                                                                 "min":  12.6108,
+                                                                                                 "max":  13.257
+                                                                                             },
+                                                                               "delta_vs_meshemu_cold_pct":  54.66,
+                                                                               "delta_vs_cpp_prewarmed_pct":  0,
+                                                                               "delta_vs_rs_cold_pct":  22.69,
+                                                                               "cache":  {
+                                                                                             "total_hits":  96,
+                                                                                             "total_rejected":  0,
+                                                                                             "total_ignored":  0
+                                                                                         },
+                                                                               "pixel_match":  {
+                                                                                                   "pass_all":  true,
+                                                                                                   "max_channel_delta":  1,
+                                                                                                   "big_pixels_gt2_max":  0,
+                                                                                                   "hashes":  [
+                                                                                                                  "0xc8ac65937b9d7649"
+                                                                                                              ]
+                                                                                               }
+                                                                           },
+                                                         "rs_cold":  {
+                                                                         "label":  "mesh-hybrid-rs Rust (sin cache)",
+                                                                         "pso_create_ms":  {
+                                                                                               "n":  3,
+                                                                                               "median":  12.0115,
+                                                                                               "mean":  53.0587,
+                                                                                               "std":  71.4304,
+                                                                                               "min":  11.6255,
+                                                                                               "max":  135.5392
+                                                                                           },
+                                                                         "pso_create_ms_per_pso":  {
+                                                                                                       "n":  3,
+                                                                                                       "median":  0.7507,
+                                                                                                       "mean":  3.3162,
+                                                                                                       "std":  4.4644,
+                                                                                                       "min":  0.7266,
+                                                                                                       "max":  8.4712
+                                                                                                   },
+                                                                         "rep1_pso_create_ms":  135.5392,
+                                                                         "first_frame_ms":  {
+                                                                                                "n":  3,
+                                                                                                "median":  0.212,
+                                                                                                "mean":  0.2189,
+                                                                                                "std":  0.0217,
+                                                                                                "min":  0.2014,
+                                                                                                "max":  0.2432
+                                                                                            },
+                                                                         "first_dispatch_gpu_ms":  {
+                                                                                                       "n":  3,
+                                                                                                       "median":  0.0213,
+                                                                                                       "mean":  0.0215,
+                                                                                                       "std":  0.0008,
+                                                                                                       "min":  0.0207,
+                                                                                                       "max":  0.0224
+                                                                                                   },
+                                                                         "record_ms":  {
+                                                                                           "n":  3,
+                                                                                           "median":  12.4381,
+                                                                                           "mean":  12.4049,
+                                                                                           "std":  0.2339,
+                                                                                           "min":  12.1562,
+                                                                                           "max":  12.6204
+                                                                                       },
+                                                                         "delta_vs_meshemu_cold_pct":  26.07,
+                                                                         "delta_vs_cpp_prewarmed_pct":  -18.49,
+                                                                         "delta_vs_rs_cold_pct":  0,
+                                                                         "cache":  {
+                                                                                       "total_hits":  0,
+                                                                                       "total_rejected":  0,
+                                                                                       "total_ignored":  0
+                                                                                   },
+                                                                         "pixel_match":  {
+                                                                                             "pass_all":  true,
+                                                                                             "max_channel_delta":  1,
+                                                                                             "big_pixels_gt2_max":  0,
+                                                                                             "hashes":  [
+                                                                                                            "0xc8ac65937b9d7649"
+                                                                                                        ]
+                                                                                         }
+                                                                     },
+                                                         "rs_prewarmed":  {
+                                                                              "label":  "mesh-hybrid-rs Rust (100% Rust stack)",
+                                                                              "pso_create_ms":  {
+                                                                                                    "n":  3,
+                                                                                                    "median":  13.2376,
+                                                                                                    "mean":  25.6784,
+                                                                                                    "std":  22.1138,
+                                                                                                    "min":  12.5871,
+                                                                                                    "max":  51.2104
+                                                                                                },
+                                                                              "pso_create_ms_per_pso":  {
+                                                                                                            "n":  3,
+                                                                                                            "median":  0.8274,
+                                                                                                            "mean":  1.6049,
+                                                                                                            "std":  1.3821,
+                                                                                                            "min":  0.7867,
+                                                                                                            "max":  3.2006
+                                                                                                        },
+                                                                              "rep1_pso_create_ms":  51.2104,
+                                                                              "first_frame_ms":  {
+                                                                                                     "n":  3,
+                                                                                                     "median":  0.4811,
+                                                                                                     "mean":  0.4795,
+                                                                                                     "std":  0.0071,
+                                                                                                     "min":  0.4717,
+                                                                                                     "max":  0.4856
+                                                                                                 },
+                                                                              "first_dispatch_gpu_ms":  {
+                                                                                                            "n":  3,
+                                                                                                            "median":  0.0975,
+                                                                                                            "mean":  0.0977,
+                                                                                                            "std":  0.0005,
+                                                                                                            "min":  0.0973,
+                                                                                                            "max":  0.0983
+                                                                                                        },
+                                                                              "record_ms":  {
+                                                                                                "n":  3,
+                                                                                                "median":  12.1024,
+                                                                                                "mean":  12.139099999999999,
+                                                                                                "std":  0.4283,
+                                                                                                "min":  11.7304,
+                                                                                                "max":  12.5846
+                                                                                            },
+                                                                              "delta_vs_meshemu_cold_pct":  38.93,
+                                                                              "delta_vs_cpp_prewarmed_pct":  -10.17,
+                                                                              "delta_vs_rs_cold_pct":  10.21,
+                                                                              "cache":  {
+                                                                                            "total_hits":  0,
+                                                                                            "total_rejected":  0,
+                                                                                            "total_ignored":  0
+                                                                                        },
+                                                                              "pixel_match":  {
+                                                                                                  "pass_all":  true,
+                                                                                                  "max_channel_delta":  1,
+                                                                                                  "big_pixels_gt2_max":  0,
+                                                                                                  "hashes":  [
+                                                                                                                 "0xc8ac65937b9d7649"
+                                                                                                             ]
+                                                                                              }
+                                                                          }
+                                                     }
+                                     }
+              }
+}

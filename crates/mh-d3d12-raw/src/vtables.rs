@@ -13,11 +13,15 @@ use windows_sys::core::{GUID, HRESULT};
 
 use crate::com::ComInterface;
 use crate::types::{
-    D3D12BackgroundProcessingMode, D3D12CommandListType, D3D12CommandQueueDesc,
-    D3D12CpuDescriptorHandle, D3D12Feature, D3D12GpuDescriptorHandle, D3D12GpuVirtualAddress,
-    D3D12HeapFlags, D3D12IndexBufferView, D3D12MeasurementsAction, D3D12PipelineStateStreamDesc,
-    D3D12PrimitiveTopology, D3D12Rect, D3D12ResourceStates, D3D12VertexBufferView,
-    D3DFeatureLevel, DxgiAdapterDesc, Luid,
+    D3D12BackgroundProcessingMode, D3D12CommandListFlags, D3D12CommandListType,
+    D3D12CommandQueueDesc, D3D12CommandSignatureDesc, D3D12CpuDescriptorHandle,
+    D3D12DescriptorHeapDesc, D3D12DescriptorHeapType, D3D12Feature, D3D12FenceFlags,
+    D3D12GpuDescriptorHandle, D3D12GpuVirtualAddress, D3D12HeapDesc, D3D12HeapFlags,
+    D3D12HeapProperties, D3D12IndexBufferView, D3D12MeasurementsAction,
+    D3D12PipelineStateStreamDesc, D3D12PrimitiveTopology, D3D12Range, D3D12Rect,
+    D3D12ResourceDesc, D3D12ResourceDesc1, D3D12ResourceStates, D3D12VertexBufferView,
+    D3D12VersionedRootSignatureDesc, D3DFeatureLevel, D3DRootSignatureVersion, DxgiAdapterDesc,
+    Luid,
 };
 
 // ---------------------------------------------------------------------------
@@ -41,6 +45,15 @@ com_iface!(ID3D12DeviceChild, ID3D12DeviceChildVtbl);
 com_iface!(ID3D12Pageable, ID3D12PageableVtbl);
 com_iface!(ID3D12RootSignature, ID3D12RootSignatureVtbl);
 com_iface!(ID3D12PipelineState, ID3D12PipelineStateVtbl);
+com_iface!(ID3D12Resource, ID3D12ResourceVtbl);
+com_iface!(ID3D12Heap, ID3D12HeapVtbl);
+com_iface!(ID3D12DescriptorHeap, ID3D12DescriptorHeapVtbl);
+com_iface!(ID3D12CommandSignature, ID3D12CommandSignatureVtbl);
+com_iface!(ID3D12Fence, ID3D12FenceVtbl);
+com_iface!(
+    ID3D12VersionedRootSignatureDeserializer,
+    ID3D12VersionedRootSignatureDeserializerVtbl
+);
 com_iface!(ID3D12Device, ID3D12DeviceVtbl);
 com_iface!(ID3D12Device1, ID3D12Device1Vtbl);
 com_iface!(ID3D12Device2, ID3D12Device2Vtbl);
@@ -48,6 +61,9 @@ com_iface!(ID3D12Device3, ID3D12Device3Vtbl);
 com_iface!(ID3D12Device4, ID3D12Device4Vtbl);
 com_iface!(ID3D12Device5, ID3D12Device5Vtbl);
 com_iface!(ID3D12Device6, ID3D12Device6Vtbl);
+com_iface!(ID3D12Device7, ID3D12Device7Vtbl);
+com_iface!(ID3D12Device8, ID3D12Device8Vtbl);
+com_iface!(ID3D12Device9, ID3D12Device9Vtbl);
 com_iface!(ID3D12CommandList, ID3D12CommandListVtbl);
 com_iface!(ID3D12GraphicsCommandList, ID3D12GraphicsCommandListVtbl);
 com_iface!(ID3D12GraphicsCommandList1, ID3D12GraphicsCommandList1Vtbl);
@@ -148,6 +164,101 @@ pub struct ID3D12PipelineStateVtbl {
 }
 
 // ---------------------------------------------------------------------------
+// ID3D12Resource (15), ID3D12Heap (9), ID3D12DescriptorHeap (11),
+// ID3D12CommandSignature (8), ID3D12Fence (11),
+// ID3D12VersionedRootSignatureDeserializer (5)
+// ---------------------------------------------------------------------------
+#[repr(C)]
+pub struct ID3D12ResourceVtbl {
+    pub base: ID3D12PageableVtbl, // 0..7
+    pub map: unsafe extern "system" fn(
+        this: *mut ID3D12Resource,
+        subresource: u32,
+        p_read_range: *const D3D12Range,
+        pp_data: *mut *mut c_void,
+    ) -> HRESULT, // 8
+    pub unmap: unsafe extern "system" fn(
+        this: *mut ID3D12Resource,
+        subresource: u32,
+        p_written_range: *const D3D12Range,
+    ), // 9
+    /// MSVC x64 returns `D3D12_RESOURCE_DESC` via hidden out-pointer (1 vtable slot).
+    pub get_desc: unsafe extern "system" fn(
+        this: *mut ID3D12Resource,
+        out_desc: *mut D3D12ResourceDesc,
+    ) -> *mut D3D12ResourceDesc, // 10
+    pub get_gpu_virtual_address:
+        unsafe extern "system" fn(this: *mut ID3D12Resource) -> D3D12GpuVirtualAddress, // 11
+    pub write_to_subresource: OpaqueSlot, // 12
+    pub read_from_subresource: OpaqueSlot, // 13
+    pub get_heap_properties: unsafe extern "system" fn(
+        this: *mut ID3D12Resource,
+        p_heap_properties: *mut D3D12HeapProperties,
+        p_heap_flags: *mut D3D12HeapFlags,
+    ) -> HRESULT, // 14
+}
+
+#[repr(C)]
+pub struct ID3D12HeapVtbl {
+    pub base: ID3D12PageableVtbl, // 0..7
+    /// MSVC x64 returns `D3D12_HEAP_DESC` via hidden out-pointer (1 vtable slot).
+    pub get_desc: unsafe extern "system" fn(
+        this: *mut ID3D12Heap,
+        out_desc: *mut D3D12HeapDesc,
+    ) -> *mut D3D12HeapDesc, // 8
+}
+
+#[repr(C)]
+pub struct ID3D12DescriptorHeapVtbl {
+    pub base: ID3D12PageableVtbl, // 0..7
+    /// MSVC x64 returns `D3D12_DESCRIPTOR_HEAP_DESC` via hidden out-pointer (1 vtable slot).
+    pub get_desc: unsafe extern "system" fn(
+        this: *mut ID3D12DescriptorHeap,
+        out_desc: *mut D3D12DescriptorHeapDesc,
+    ) -> *mut D3D12DescriptorHeapDesc, // 8
+    /// MSVC x64 returns `D3D12_CPU_DESCRIPTOR_HANDLE` via hidden out-pointer (1 vtable slot).
+    pub get_cpu_descriptor_handle_for_heap_start: unsafe extern "system" fn(
+        this: *mut ID3D12DescriptorHeap,
+        out_handle: *mut D3D12CpuDescriptorHandle,
+    ) -> *mut D3D12CpuDescriptorHandle, // 9
+    /// MSVC x64 returns `D3D12_GPU_DESCRIPTOR_HANDLE` via hidden out-pointer (1 vtable slot).
+    pub get_gpu_descriptor_handle_for_heap_start: unsafe extern "system" fn(
+        this: *mut ID3D12DescriptorHeap,
+        out_handle: *mut D3D12GpuDescriptorHandle,
+    ) -> *mut D3D12GpuDescriptorHandle, // 10
+}
+
+#[repr(C)]
+pub struct ID3D12CommandSignatureVtbl {
+    pub base: ID3D12PageableVtbl, // 0..7
+}
+
+#[repr(C)]
+pub struct ID3D12FenceVtbl {
+    pub base: ID3D12PageableVtbl, // 0..7
+    pub get_completed_value: unsafe extern "system" fn(this: *mut ID3D12Fence) -> u64, // 8
+    pub set_event_on_completion: unsafe extern "system" fn(
+        this: *mut ID3D12Fence,
+        value: u64,
+        h_event: *mut c_void,
+    ) -> HRESULT, // 9
+    pub signal: unsafe extern "system" fn(this: *mut ID3D12Fence, value: u64) -> HRESULT, // 10
+}
+
+#[repr(C)]
+pub struct ID3D12VersionedRootSignatureDeserializerVtbl {
+    pub base: IUnknownVtbl, // 0..2
+    pub get_root_signature_desc_at_version: unsafe extern "system" fn(
+        this: *mut ID3D12VersionedRootSignatureDeserializer,
+        convert_to_version: D3DRootSignatureVersion,
+        pp_desc: *mut *const D3D12VersionedRootSignatureDesc,
+    ) -> HRESULT, // 3
+    pub get_unconverted_root_signature_desc: unsafe extern "system" fn(
+        this: *mut ID3D12VersionedRootSignatureDeserializer,
+    ) -> *const D3D12VersionedRootSignatureDesc, // 4
+}
+
+// ---------------------------------------------------------------------------
 // ID3D12Device (44), ID3D12Device1 (47), ID3D12Device2 (48)
 // ---------------------------------------------------------------------------
 #[repr(C)]
@@ -190,11 +301,14 @@ pub struct ID3D12DeviceVtbl {
     ) -> HRESULT, // 13
     pub create_descriptor_heap: unsafe extern "system" fn(
         this: *mut ID3D12Device,
-        p_descriptor_heap_desc: *const c_void,
+        p_descriptor_heap_desc: *const D3D12DescriptorHeapDesc,
         riid: *const GUID,
         ppv_heap: *mut *mut c_void,
     ) -> HRESULT, // 14
-    pub get_descriptor_handle_increment_size: OpaqueSlot, // 15
+    pub get_descriptor_handle_increment_size: unsafe extern "system" fn(
+        this: *mut ID3D12Device,
+        descriptor_heap_type: D3D12DescriptorHeapType,
+    ) -> u32, // 15
     pub create_root_signature: unsafe extern "system" fn(
         this: *mut ID3D12Device,
         node_mask: u32,
@@ -215,9 +329,9 @@ pub struct ID3D12DeviceVtbl {
     pub get_custom_heap_properties: OpaqueSlot, // 26
     pub create_committed_resource: unsafe extern "system" fn(
         this: *mut ID3D12Device,
-        p_heap_properties: *const c_void,
+        p_heap_properties: *const D3D12HeapProperties,
         heap_flags: D3D12HeapFlags,
-        p_desc: *const c_void,
+        p_desc: *const D3D12ResourceDesc,
         initial_resource_state: D3D12ResourceStates,
         p_optimized_clear_value: *const c_void,
         riid_resource: *const GUID,
@@ -231,14 +345,20 @@ pub struct ID3D12DeviceVtbl {
     pub open_shared_handle_by_name: OpaqueSlot, // 33
     pub make_resident: OpaqueSlot, // 34
     pub evict: OpaqueSlot, // 35
-    pub create_fence: OpaqueSlot, // 36
+    pub create_fence: unsafe extern "system" fn(
+        this: *mut ID3D12Device,
+        initial_value: u64,
+        flags: D3D12FenceFlags,
+        riid: *const GUID,
+        pp_fence: *mut *mut c_void,
+    ) -> HRESULT, // 36
     pub get_device_removed_reason: OpaqueSlot, // 37
     pub get_copyable_footprints: OpaqueSlot, // 38
     pub create_query_heap: OpaqueSlot, // 39
     pub set_stable_power_state: OpaqueSlot, // 40
     pub create_command_signature: unsafe extern "system" fn(
         this: *mut ID3D12Device,
-        p_desc: *const c_void,
+        p_desc: *const D3D12CommandSignatureDesc,
         p_root_signature: *mut c_void,
         riid: *const GUID,
         ppv_command_signature: *mut *mut c_void,
@@ -285,9 +405,26 @@ pub struct ID3D12Device3Vtbl {
 #[repr(C)]
 pub struct ID3D12Device4Vtbl {
     pub base: ID3D12Device3Vtbl, // slots 0..50
-    pub create_command_list1: OpaqueSlot, // 51
+    pub create_command_list1: unsafe extern "system" fn(
+        this: *mut ID3D12Device4,
+        node_mask: u32,
+        typ: D3D12CommandListType,
+        flags: D3D12CommandListFlags,
+        riid: *const GUID,
+        pp_command_list: *mut *mut c_void,
+    ) -> HRESULT, // 51
     pub create_protected_resource_session: OpaqueSlot, // 52
-    pub create_committed_resource1: OpaqueSlot, // 53
+    pub create_committed_resource1: unsafe extern "system" fn(
+        this: *mut ID3D12Device4,
+        p_heap_properties: *const D3D12HeapProperties,
+        heap_flags: D3D12HeapFlags,
+        p_desc: *const D3D12ResourceDesc,
+        initial_resource_state: D3D12ResourceStates,
+        p_optimized_clear_value: *const c_void,
+        p_protected_session: *mut c_void,
+        riid_resource: *const GUID,
+        ppv_resource: *mut *mut c_void,
+    ) -> HRESULT, // 53
     pub create_heap1: OpaqueSlot, // 54
     pub create_reserved_resource1: OpaqueSlot, // 55
     /// Single vtable slot on Win32 MSVC x64 (returns struct via hidden out-pointer).
@@ -317,6 +454,57 @@ pub struct ID3D12Device6Vtbl {
         h_event_to_signal_upon_completion: *mut c_void,
         pb_further_measurements_desired: *mut i32,
     ) -> HRESULT, // 65
+}
+
+#[repr(C)]
+pub struct ID3D12Device7Vtbl {
+    pub base: ID3D12Device6Vtbl, // slots 0..65
+    pub add_to_state_object: OpaqueSlot, // 66
+    pub create_protected_resource_session1: OpaqueSlot, // 67
+}
+
+#[repr(C)]
+pub struct ID3D12Device8Vtbl {
+    pub base: ID3D12Device7Vtbl, // slots 0..67
+    /// Single vtable slot on Win32 MSVC x64 (returns struct via hidden out-pointer).
+    pub get_resource_allocation_info2: OpaqueSlot, // 68
+    pub create_committed_resource2: unsafe extern "system" fn(
+        this: *mut ID3D12Device8,
+        p_heap_properties: *const D3D12HeapProperties,
+        heap_flags: D3D12HeapFlags,
+        p_desc: *const D3D12ResourceDesc1,
+        initial_resource_state: D3D12ResourceStates,
+        p_optimized_clear_value: *const c_void,
+        p_protected_session: *mut c_void,
+        riid_resource: *const GUID,
+        ppv_resource: *mut *mut c_void,
+    ) -> HRESULT, // 69
+    pub create_placed_resource1: unsafe extern "system" fn(
+        this: *mut ID3D12Device8,
+        p_heap: *mut ID3D12Heap,
+        heap_offset: u64,
+        p_desc: *const D3D12ResourceDesc1,
+        initial_state: D3D12ResourceStates,
+        p_optimized_clear_value: *const c_void,
+        riid: *const GUID,
+        ppv_resource: *mut *mut c_void,
+    ) -> HRESULT, // 70
+    pub create_sampler_feedback_unordered_access_view: OpaqueSlot, // 71
+    pub get_copyable_footprints1: OpaqueSlot, // 72
+}
+
+#[repr(C)]
+pub struct ID3D12Device9Vtbl {
+    pub base: ID3D12Device8Vtbl, // slots 0..72
+    pub create_shader_cache_session: OpaqueSlot, // 73
+    pub shader_cache_control: OpaqueSlot, // 74
+    pub create_command_queue1: unsafe extern "system" fn(
+        this: *mut ID3D12Device9,
+        p_desc: *const D3D12CommandQueueDesc,
+        creator_id: *const GUID,
+        riid: *const GUID,
+        pp_command_queue: *mut *mut c_void,
+    ) -> HRESULT, // 75
 }
 
 // ---------------------------------------------------------------------------
@@ -885,6 +1073,12 @@ mod tests {
         assert_eq!(size_of::<ID3D12PageableVtbl>(), 8 * PTR);
         assert_eq!(size_of::<ID3D12RootSignatureVtbl>(), 8 * PTR);
         assert_eq!(size_of::<ID3D12PipelineStateVtbl>(), 9 * PTR);
+        assert_eq!(size_of::<ID3D12ResourceVtbl>(), 15 * PTR);
+        assert_eq!(size_of::<ID3D12HeapVtbl>(), 9 * PTR);
+        assert_eq!(size_of::<ID3D12DescriptorHeapVtbl>(), 11 * PTR);
+        assert_eq!(size_of::<ID3D12CommandSignatureVtbl>(), 8 * PTR);
+        assert_eq!(size_of::<ID3D12FenceVtbl>(), 11 * PTR);
+        assert_eq!(size_of::<ID3D12VersionedRootSignatureDeserializerVtbl>(), 5 * PTR);
         assert_eq!(size_of::<ID3D12DeviceVtbl>(), 44 * PTR);
         assert_eq!(size_of::<ID3D12Device1Vtbl>(), 47 * PTR);
         assert_eq!(size_of::<ID3D12Device2Vtbl>(), 48 * PTR);
@@ -892,6 +1086,9 @@ mod tests {
         assert_eq!(size_of::<ID3D12Device4Vtbl>(), 57 * PTR);
         assert_eq!(size_of::<ID3D12Device5Vtbl>(), 65 * PTR);
         assert_eq!(size_of::<ID3D12Device6Vtbl>(), 66 * PTR);
+        assert_eq!(size_of::<ID3D12Device7Vtbl>(), 68 * PTR);
+        assert_eq!(size_of::<ID3D12Device8Vtbl>(), 73 * PTR);
+        assert_eq!(size_of::<ID3D12Device9Vtbl>(), 76 * PTR);
         assert_eq!(size_of::<ID3D12CommandListVtbl>(), 9 * PTR);
         assert_eq!(size_of::<ID3D12GraphicsCommandListVtbl>(), 60 * PTR);
         assert_eq!(size_of::<ID3D12GraphicsCommandList1Vtbl>(), 66 * PTR);
@@ -985,6 +1182,64 @@ mod tests {
         assert_eq!(
             offset_of!(ID3D12Device6Vtbl, set_background_processing_mode) / PTR,
             slots::DEV_SET_BACKGROUND_PROCESSING_MODE
+        );
+        assert_eq!(
+            offset_of!(ID3D12Device4Vtbl, create_command_list1) / PTR,
+            slots::DEV_CREATE_COMMAND_LIST1
+        );
+        assert_eq!(
+            offset_of!(ID3D12Device4Vtbl, create_committed_resource1) / PTR,
+            slots::DEV_CREATE_COMMITTED_RESOURCE1
+        );
+        assert_eq!(
+            offset_of!(ID3D12Device8Vtbl, create_committed_resource2) / PTR,
+            slots::DEV_CREATE_COMMITTED_RESOURCE2
+        );
+        assert_eq!(
+            offset_of!(ID3D12Device8Vtbl, create_placed_resource1) / PTR,
+            slots::DEV_CREATE_PLACED_RESOURCE1
+        );
+        assert_eq!(
+            offset_of!(ID3D12Device9Vtbl, create_command_queue1) / PTR,
+            slots::DEV_CREATE_COMMAND_QUEUE1
+        );
+        assert_eq!(offset_of!(ID3D12ResourceVtbl, map) / PTR, 8);
+        assert_eq!(offset_of!(ID3D12ResourceVtbl, unmap) / PTR, 9);
+        assert_eq!(offset_of!(ID3D12ResourceVtbl, get_desc) / PTR, 10);
+        assert_eq!(offset_of!(ID3D12ResourceVtbl, get_gpu_virtual_address) / PTR, 11);
+        assert_eq!(offset_of!(ID3D12ResourceVtbl, get_heap_properties) / PTR, 14);
+        assert_eq!(offset_of!(ID3D12HeapVtbl, get_desc) / PTR, 8);
+        assert_eq!(offset_of!(ID3D12DescriptorHeapVtbl, get_desc) / PTR, 8);
+        assert_eq!(
+            offset_of!(
+                ID3D12DescriptorHeapVtbl,
+                get_cpu_descriptor_handle_for_heap_start
+            ) / PTR,
+            9
+        );
+        assert_eq!(
+            offset_of!(
+                ID3D12DescriptorHeapVtbl,
+                get_gpu_descriptor_handle_for_heap_start
+            ) / PTR,
+            10
+        );
+        assert_eq!(offset_of!(ID3D12FenceVtbl, get_completed_value) / PTR, 8);
+        assert_eq!(offset_of!(ID3D12FenceVtbl, set_event_on_completion) / PTR, 9);
+        assert_eq!(offset_of!(ID3D12FenceVtbl, signal) / PTR, 10);
+        assert_eq!(
+            offset_of!(
+                ID3D12VersionedRootSignatureDeserializerVtbl,
+                get_root_signature_desc_at_version
+            ) / PTR,
+            3
+        );
+        assert_eq!(
+            offset_of!(
+                ID3D12VersionedRootSignatureDeserializerVtbl,
+                get_unconverted_root_signature_desc
+            ) / PTR,
+            4
         );
         assert_eq!(
             offset_of!(ID3D12PipelineStateVtbl, get_cached_blob) / PTR,

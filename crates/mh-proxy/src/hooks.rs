@@ -1,0 +1,2288 @@
+//! COM vtable hooks for `ID3D12Device*`, `ID3D12GraphicsCommandList*`,
+//! `ID3D12CommandQueue`, `ID3D12PipelineLibrary*`, `ID3D12DeviceFactory`, and
+//! `ID3D12SDKConfiguration1`.
+//!
+//! Fase 3A runs in passthrough mode (plus `CheckFeatureSupport` Mesh Shader
+//! Tier 1 / SM 6.5 / FL 12_2 capability reporting and `12_2 -> 12_1` fallback)
+//! so `mh-emu` can be wired cleanly in Fase 3B without changing the hook table.
+
+use core::ffi::c_void;
+use core::mem::size_of;
+use core::ptr;
+use core::sync::atomic::{AtomicBool, Ordering};
+
+use mh_d3d12_raw::guids::{
+    IID_ID3D12_COMMAND_QUEUE, IID_ID3D12_DEVICE, IID_ID3D12_DEVICE1, IID_ID3D12_DEVICE2,
+    IID_ID3D12_DEVICE4, IID_ID3D12_DEVICE8, IID_ID3D12_DEVICE9, IID_ID3D12_DEVICE_FACTORY,
+    IID_ID3D12_GRAPHICS_COMMAND_LIST, IID_ID3D12_GRAPHICS_COMMAND_LIST6,
+    IID_ID3D12_PIPELINE_LIBRARY, IID_ID3D12_PIPELINE_LIBRARY1, IID_ID3D12_RESOURCE,
+    IID_ID3D12_ROOT_SIGNATURE, IID_ID3D12_SDK_CONFIGURATION1,
+};
+use mh_d3d12_raw::types::{
+    D3D12CommandListFlags, D3D12CommandListType, D3D12CommandQueueDesc, D3D12CommandSignatureDesc,
+    D3D12ComputePipelineStateDesc, D3D12CpuDescriptorHandle, D3D12DescriptorHeapDesc,
+    D3D12Feature, D3D12FeatureDataD3D12Options4, D3D12FeatureDataD3D12Options7,
+    D3D12FeatureDataFeatureLevels, D3D12FeatureDataShaderModel, D3D12GpuDescriptorHandle,
+    D3D12GpuVirtualAddress, D3D12HeapFlags, D3D12HeapProperties, D3D12HeapType,
+    D3D12IndexBufferView, D3D12MeshShaderTier, D3D12PipelineStateStreamDesc,
+    D3D12PrimitiveTopology, D3D12Rect, D3D12ResourceBarrier, D3D12ResourceDesc,
+    D3D12ResourceDesc1, D3D12ResourceFlags, D3D12ResourceStates, D3D12VertexBufferView,
+    D3DFeatureLevel, D3D12_COMMAND_LIST_TYPE_BUNDLE, D3D12_COMMAND_LIST_TYPE_COMPUTE,
+    D3D12_COMMAND_LIST_TYPE_DIRECT, D3D12_FEATURE_D3D12_OPTIONS4, D3D12_FEATURE_D3D12_OPTIONS7,
+    D3D12_FEATURE_FEATURE_LEVELS, D3D12_FEATURE_MESH_SHADER_TIER_SENTINEL,
+    D3D12_FEATURE_SHADER_MODEL, D3D12_HEAP_FLAG_NONE, D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH_MESH,
+    D3D12_MESH_SHADER_TIER_1, D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_MS,
+    D3D12_RESOURCE_DIMENSION_BUFFER, D3D12_TEXTURE_LAYOUT_ROW_MAJOR, D3D_FEATURE_LEVEL_12_1,
+    D3D_FEATURE_LEVEL_12_2, D3D_SHADER_MODEL_6_5, E_FAIL,
+};
+use mh_d3d12_raw::vtables::{
+    slots, ID3D12CommandList, ID3D12CommandQueue, ID3D12Device, ID3D12Device1, ID3D12Device2,
+    ID3D12Device4, ID3D12Device8, ID3D12Device9, ID3D12DeviceFactory, ID3D12GraphicsCommandList,
+    ID3D12GraphicsCommandList6, ID3D12PipelineLibrary, ID3D12PipelineLibrary1, ID3D12Resource,
+    ID3D12RootSignature, ID3D12SDKConfiguration1, IUnknown,
+};
+use mh_d3d12_raw::{GUID, HRESULT};
+use mh_emu::{track, EmuClOps, EmuDeviceOps, RootSigRewrite, StreamView};
+
+use crate::slottab::{pin_self, SlotTab};
+
+/// Tracks whether `12_2 -> 12_1` fallback occurred on device creation.
+static SPOOF_12_2: AtomicBool = AtomicBool::new(false);
+/// Tracks whether the real adapter reported `Native16BitShaderOpsSupported`.
+static NATIVE_16BIT_OPS: AtomicBool = AtomicBool::new(false);
+
+pub fn set_spoof_12_2(enabled: bool) {
+    SPOOF_12_2.store(enabled, Ordering::Release);
+}
+
+#[allow(dead_code)]
+pub fn spoof_12_2() -> bool {
+    SPOOF_12_2.load(Ordering::Acquire)
+}
+
+#[allow(dead_code)]
+pub fn native_16bit_ops() -> bool {
+    NATIVE_16BIT_OPS.load(Ordering::Acquire)
+}
+
+// ---------------------------------------------------------------------------
+// SlotTab tables (mirroring refs/mesh-hybrid-cpp/src/proxy/proxy.cpp:625-640)
+// ---------------------------------------------------------------------------
+static T_DEV_CREATE_COMMAND_QUEUE: SlotTab = SlotTab::new();
+static T_DEV_CREATE_GRAPHICS_PSO: SlotTab = SlotTab::new();
+static T_DEV_CREATE_COMPUTE_PSO: SlotTab = SlotTab::new();
+static T_DEV_CREATE_COMMAND_LIST: SlotTab = SlotTab::new();
+static T_DEV_CHECK_FEATURE_SUPPORT: SlotTab = SlotTab::new();
+static T_DEV_CREATE_DESCRIPTOR_HEAP: SlotTab = SlotTab::new();
+static T_DEV_CREATE_ROOT_SIGNATURE: SlotTab = SlotTab::new();
+static T_DEV_CREATE_SRV: SlotTab = SlotTab::new();
+static T_DEV_CREATE_UAV: SlotTab = SlotTab::new();
+static T_DEV_CREATE_COMMITTED_RESOURCE: SlotTab = SlotTab::new();
+static T_DEV_CREATE_PLACED_RESOURCE: SlotTab = SlotTab::new();
+static T_DEV_CREATE_RESERVED_RESOURCE: SlotTab = SlotTab::new();
+static T_DEV_CREATE_COMMAND_SIGNATURE: SlotTab = SlotTab::new();
+static T_DEV_CREATE_PIPELINE_LIBRARY: SlotTab = SlotTab::new();
+static T_DEV_CREATE_PIPELINE_STATE: SlotTab = SlotTab::new();
+static T_DEV_CREATE_COMMAND_LIST1: SlotTab = SlotTab::new();
+static T_DEV_CREATE_COMMITTED_RESOURCE1: SlotTab = SlotTab::new();
+static T_DEV_CREATE_COMMITTED_RESOURCE2: SlotTab = SlotTab::new();
+static T_DEV_CREATE_PLACED_RESOURCE1: SlotTab = SlotTab::new();
+static T_DEV_CREATE_COMMAND_QUEUE1: SlotTab = SlotTab::new();
+
+static T_Q_EXECUTE_COMMAND_LISTS: SlotTab = SlotTab::new();
+
+static T_PL_STORE_PIPELINE: SlotTab = SlotTab::new();
+static T_PL_LOAD_GRAPHICS_PIPELINE: SlotTab = SlotTab::new();
+static T_PL_LOAD_COMPUTE_PIPELINE: SlotTab = SlotTab::new();
+static T_PL_LOAD_PIPELINE: SlotTab = SlotTab::new();
+
+static T_CL_CLOSE: SlotTab = SlotTab::new();
+static T_CL_RESET: SlotTab = SlotTab::new();
+static T_CL_CLEAR_STATE: SlotTab = SlotTab::new();
+static T_CL_DRAW_INSTANCED: SlotTab = SlotTab::new();
+static T_CL_DRAW_INDEXED_INSTANCED: SlotTab = SlotTab::new();
+static T_CL_DISPATCH: SlotTab = SlotTab::new();
+static T_CL_COPY_BUFFER_REGION: SlotTab = SlotTab::new();
+static T_CL_COPY_TEXTURE_REGION: SlotTab = SlotTab::new();
+static T_CL_COPY_RESOURCE: SlotTab = SlotTab::new();
+static T_CL_IA_SET_PRIMITIVE_TOPOLOGY: SlotTab = SlotTab::new();
+static T_CL_SET_PIPELINE_STATE: SlotTab = SlotTab::new();
+static T_CL_RESOURCE_BARRIER: SlotTab = SlotTab::new();
+static T_CL_SET_COMPUTE_RS: SlotTab = SlotTab::new();
+static T_CL_SET_GRAPHICS_RS: SlotTab = SlotTab::new();
+static T_CL_SET_ROOT: [SlotTab; 12] = [const { SlotTab::new() }; 12];
+static T_CL_IA_SET_INDEX_BUFFER: SlotTab = SlotTab::new();
+static T_CL_IA_SET_VERTEX_BUFFERS: SlotTab = SlotTab::new();
+static T_CL_CLEAR_UAV_UINT: SlotTab = SlotTab::new();
+static T_CL_CLEAR_UAV_FLOAT: SlotTab = SlotTab::new();
+static T_CL_EXECUTE_INDIRECT: SlotTab = SlotTab::new();
+static T_CL_DISPATCH_MESH: SlotTab = SlotTab::new();
+
+static T_FAC_CREATE_DEVICE: SlotTab = SlotTab::new();
+static T_SDK_CREATE_DEVICE_FACTORY: SlotTab = SlotTab::new();
+
+// ---------------------------------------------------------------------------
+// Helpers
+// ---------------------------------------------------------------------------
+#[inline]
+unsafe fn orig_fn<T: Copy>(tab: &SlotTab, obj: *mut c_void) -> Option<T> {
+    // SAFETY: Caller guarantees `obj` is a valid COM object matching `tab`.
+    let raw = unsafe { tab.orig_for(obj) };
+    if raw.is_null() {
+        return None;
+    }
+    // SAFETY: `raw` was saved from the exact vtable slot matching function pointer type `T`.
+    let f: T = unsafe { core::mem::transmute_copy(&raw) };
+    Some(f)
+}
+
+#[inline]
+unsafe fn qi_raw(obj: *mut c_void, iid: &GUID) -> *mut c_void {
+    if obj.is_null() {
+        return ptr::null_mut();
+    }
+    let unk = obj as *mut IUnknown;
+    // SAFETY: Caller guarantees `obj` is a live COM interface pointer.
+    let vtbl = unsafe { (*unk).vtbl };
+    if vtbl.is_null() {
+        return ptr::null_mut();
+    }
+    let mut out: *mut c_void = ptr::null_mut();
+    // SAFETY: `vtbl` is a valid `IUnknownVtbl`; `out` is writable.
+    let hr = unsafe { ((*vtbl).query_interface)(unk, iid, &mut out) };
+    if hr >= 0 && !out.is_null() {
+        out
+    } else {
+        ptr::null_mut()
+    }
+}
+
+#[inline]
+unsafe fn release_raw(obj: *mut c_void) {
+    if obj.is_null() {
+        return;
+    }
+    let unk = obj as *mut IUnknown;
+    // SAFETY: Caller owns one COM reference on `obj`.
+    let vtbl = unsafe { (*unk).vtbl };
+    if !vtbl.is_null() {
+        // SAFETY: `vtbl` is a valid `IUnknownVtbl` and `unk` is live.
+        unsafe { ((*vtbl).release)(unk) };
+    }
+}
+
+#[inline]
+fn is_graphics_list_type(t: D3D12CommandListType) -> bool {
+    t == D3D12_COMMAND_LIST_TYPE_DIRECT
+        || t == D3D12_COMMAND_LIST_TYPE_BUNDLE
+        || t == D3D12_COMMAND_LIST_TYPE_COMPUTE
+}
+
+// ---------------------------------------------------------------------------
+// Unhooked COM callbacks passed to `mh-emu`
+// ---------------------------------------------------------------------------
+unsafe extern "system" fn orig_emu_create_compute_pso(
+    dev: *mut ID3D12Device,
+    desc: *const D3D12ComputePipelineStateDesc,
+    riid: *const GUID,
+    out: *mut *mut c_void,
+) -> HRESULT {
+    // SAFETY: Caller passes a valid hooked `ID3D12Device*`.
+    let Some(o) = (unsafe { orig_fn::<FnDevCreatePsoLegacy>(&T_DEV_CREATE_COMPUTE_PSO, dev as *mut _) }) else {
+        return E_FAIL;
+    };
+    // SAFETY: Forwards to the unhooked original method.
+    unsafe { o(dev, desc as *const c_void, riid, out) }
+}
+
+unsafe extern "system" fn orig_emu_create_gfx_pso(
+    dev2: *mut ID3D12Device2,
+    desc: *const D3D12PipelineStateStreamDesc,
+    riid: *const GUID,
+    out: *mut *mut c_void,
+) -> HRESULT {
+    // SAFETY: Caller passes a valid hooked `ID3D12Device2*`.
+    let Some(o) = (unsafe { orig_fn::<FnDevCreatePipelineState>(&T_DEV_CREATE_PIPELINE_STATE, dev2 as *mut _) }) else {
+        return E_FAIL;
+    };
+    // SAFETY: Forwards to the unhooked original method.
+    unsafe { o(dev2, desc, riid, out) }
+}
+
+unsafe extern "system" fn orig_emu_create_buffer(
+    dev: *mut ID3D12Device,
+    heap_type: D3D12HeapType,
+    size: u64,
+    flags: D3D12ResourceFlags,
+    initial_state: D3D12ResourceStates,
+    out: *mut *mut ID3D12Resource,
+) -> HRESULT {
+    // SAFETY: Caller passes a valid hooked `ID3D12Device*`.
+    let Some(o) =
+        (unsafe { orig_fn::<FnDevCreateCommittedResource>(&T_DEV_CREATE_COMMITTED_RESOURCE, dev as *mut _) })
+    else {
+        return E_FAIL;
+    };
+    let hp = D3D12HeapProperties {
+        typ: heap_type,
+        ..Default::default()
+    };
+    let rd = D3D12ResourceDesc {
+        dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+        width: size,
+        height: 1,
+        depth_or_array_size: 1,
+        mip_levels: 1,
+        sample_desc: mh_d3d12_raw::types::DxgiSampleDesc {
+            count: 1,
+            quality: 0,
+        },
+        layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+        flags,
+        ..Default::default()
+    };
+    // SAFETY: `hp` and `rd` are initialized stack structs; forwards to unhooked original.
+    unsafe {
+        o(
+            dev,
+            &hp,
+            D3D12_HEAP_FLAG_NONE,
+            &rd,
+            initial_state,
+            ptr::null(),
+            &IID_ID3D12_RESOURCE,
+            out as *mut *mut c_void,
+        )
+    }
+}
+
+unsafe extern "system" fn orig_emu_create_root_signature(
+    dev: *mut ID3D12Device,
+    node_mask: u32,
+    blob: *const c_void,
+    len: usize,
+    riid: *const GUID,
+    out: *mut *mut c_void,
+) -> HRESULT {
+    // SAFETY: Caller passes a valid hooked `ID3D12Device*`.
+    let Some(o) = (unsafe { orig_fn::<FnDevCreateRootSignature>(&T_DEV_CREATE_ROOT_SIGNATURE, dev as *mut _) }) else {
+        return E_FAIL;
+    };
+    // SAFETY: Forwards to the unhooked original method.
+    unsafe { o(dev, node_mask, blob, len, riid, out) }
+}
+
+unsafe extern "system" fn orig_emu_create_command_signature(
+    dev: *mut ID3D12Device,
+    desc: *const D3D12CommandSignatureDesc,
+    root_sig: *mut ID3D12RootSignature,
+    riid: *const GUID,
+    out: *mut *mut c_void,
+) -> HRESULT {
+    // SAFETY: Caller passes a valid hooked `ID3D12Device*`.
+    let Some(o) = (unsafe { orig_fn::<FnDevCreateCommandSignature>(&T_DEV_CREATE_COMMAND_SIGNATURE, dev as *mut _) }) else {
+        return E_FAIL;
+    };
+    // SAFETY: Forwards to the unhooked original method.
+    unsafe { o(dev, desc, root_sig as *mut c_void, riid, out) }
+}
+
+#[inline]
+fn make_emu_device_ops() -> EmuDeviceOps {
+    EmuDeviceOps {
+        create_compute_pso: Some(orig_emu_create_compute_pso),
+        create_gfx_pso: Some(orig_emu_create_gfx_pso),
+        create_buffer: Some(orig_emu_create_buffer),
+        create_root_signature: Some(orig_emu_create_root_signature),
+        create_command_signature: Some(orig_emu_create_command_signature),
+    }
+}
+
+/// Builds an `EmuClOps` table of unhooked original command-list and device callbacks.
+///
+/// # Safety
+/// `cl` must be a live hooked `ID3D12GraphicsCommandList*`.
+unsafe fn make_emu_cl_ops(cl: *mut c_void) -> EmuClOps {
+    // SAFETY: `cl` is a live command list whose vtable slots were recorded in `SlotTab`.
+    unsafe {
+        EmuClOps {
+            resource_barrier: orig_fn(&T_CL_RESOURCE_BARRIER, cl),
+            set_pipeline_state: orig_fn(&T_CL_SET_PIPELINE_STATE, cl),
+            set_compute_rs: orig_fn(&T_CL_SET_COMPUTE_RS, cl),
+            set_graphics_rs: orig_fn(&T_CL_SET_GRAPHICS_RS, cl),
+            set_compute_table: orig_fn(&T_CL_SET_ROOT[0], cl),
+            set_graphics_table: orig_fn(&T_CL_SET_ROOT[1], cl),
+            set_compute_consts: orig_fn(&T_CL_SET_ROOT[4], cl),
+            set_graphics_consts: orig_fn(&T_CL_SET_ROOT[5], cl),
+            set_compute_cbv: orig_fn(&T_CL_SET_ROOT[6], cl),
+            set_graphics_cbv: orig_fn(&T_CL_SET_ROOT[7], cl),
+            set_compute_srv: orig_fn(&T_CL_SET_ROOT[8], cl),
+            set_graphics_srv: orig_fn(&T_CL_SET_ROOT[9], cl),
+            set_compute_uav: orig_fn(&T_CL_SET_ROOT[10], cl),
+            set_graphics_uav: orig_fn(&T_CL_SET_ROOT[11], cl),
+            ia_set_index_buffer: orig_fn(&T_CL_IA_SET_INDEX_BUFFER, cl),
+            ia_set_primitive_topology: orig_fn(&T_CL_IA_SET_PRIMITIVE_TOPOLOGY, cl),
+            dispatch: orig_fn(&T_CL_DISPATCH, cl),
+            draw_indexed_instanced: orig_fn(&T_CL_DRAW_INDEXED_INSTANCED, cl),
+            execute_indirect: orig_fn(&T_CL_EXECUTE_INDIRECT, cl),
+            copy_buffer_region: orig_fn(&T_CL_COPY_BUFFER_REGION, cl),
+            create_buffer: Some(orig_emu_create_buffer),
+            create_command_signature: Some(orig_emu_create_command_signature),
+            create_compute_pso: Some(orig_emu_create_compute_pso),
+            create_gfx_pso: Some(orig_emu_create_gfx_pso),
+            create_root_signature: Some(orig_emu_create_root_signature),
+        }
+    }
+}
+
+fn desc_has_dispatch_mesh(desc: *const D3D12CommandSignatureDesc) -> bool {
+    if desc.is_null() {
+        return false;
+    }
+    // SAFETY: Caller passes a valid `D3D12CommandSignatureDesc*`.
+    let d = unsafe { &*desc };
+    if d.p_argument_descs.is_null() || d.num_argument_descs == 0 {
+        return false;
+    }
+    let count = d.num_argument_descs as usize;
+    // SAFETY: D3D12 guarantees `num_argument_descs` readable entries.
+    let args = unsafe { core::slice::from_raw_parts(d.p_argument_descs, count) };
+    args.iter()
+        .any(|a| a.typ == D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH_MESH)
+}
+
+// ---------------------------------------------------------------------------
+// Public hook installers
+// ---------------------------------------------------------------------------
+
+/// Hooks COM vtable slots on a newly created `ID3D12Device*` hierarchy.
+///
+/// # Safety
+/// `obj` must be null or a live COM interface pointer.
+pub unsafe fn hook_device(obj: *mut c_void) {
+    if obj.is_null() {
+        return;
+    }
+    let _ = std::panic::catch_unwind(|| {
+        // SAFETY: Caller guarantees `obj` is a live COM pointer.
+        let dev = unsafe { qi_raw(obj, &IID_ID3D12_DEVICE) };
+        if dev.is_null() {
+            return;
+        }
+        pin_self();
+
+        // SAFETY: `dev` is a live `ID3D12Device` with verified vtable slot indices.
+        unsafe {
+            T_DEV_CREATE_COMMAND_QUEUE.hook_slot(
+                dev,
+                slots::DEV_CREATE_COMMAND_QUEUE,
+                hk_dev_create_command_queue as *const () as *mut c_void,
+            );
+            T_DEV_CREATE_GRAPHICS_PSO.hook_slot(
+                dev,
+                slots::DEV_CREATE_GRAPHICS_PIPELINE_STATE,
+                hk_dev_create_graphics_pso as *const () as *mut c_void,
+            );
+            T_DEV_CREATE_COMPUTE_PSO.hook_slot(
+                dev,
+                slots::DEV_CREATE_COMPUTE_PIPELINE_STATE,
+                hk_dev_create_compute_pso as *const () as *mut c_void,
+            );
+            T_DEV_CREATE_COMMAND_LIST.hook_slot(
+                dev,
+                slots::DEV_CREATE_COMMAND_LIST,
+                hk_dev_create_command_list as *const () as *mut c_void,
+            );
+            T_DEV_CHECK_FEATURE_SUPPORT.hook_slot(
+                dev,
+                slots::DEV_CHECK_FEATURE_SUPPORT,
+                hk_dev_check_feature_support as *const () as *mut c_void,
+            );
+            T_DEV_CREATE_DESCRIPTOR_HEAP.hook_slot(
+                dev,
+                slots::DEV_CREATE_DESCRIPTOR_HEAP,
+                hk_dev_create_descriptor_heap as *const () as *mut c_void,
+            );
+            T_DEV_CREATE_ROOT_SIGNATURE.hook_slot(
+                dev,
+                slots::DEV_CREATE_ROOT_SIGNATURE,
+                hk_dev_create_root_signature as *const () as *mut c_void,
+            );
+            T_DEV_CREATE_SRV.hook_slot(
+                dev,
+                slots::DEV_CREATE_SHADER_RESOURCE_VIEW,
+                hk_dev_create_srv as *const () as *mut c_void,
+            );
+            T_DEV_CREATE_UAV.hook_slot(
+                dev,
+                slots::DEV_CREATE_UNORDERED_ACCESS_VIEW,
+                hk_dev_create_uav as *const () as *mut c_void,
+            );
+            T_DEV_CREATE_COMMITTED_RESOURCE.hook_slot(
+                dev,
+                slots::DEV_CREATE_COMMITTED_RESOURCE,
+                hk_dev_create_committed_resource as *const () as *mut c_void,
+            );
+            T_DEV_CREATE_PLACED_RESOURCE.hook_slot(
+                dev,
+                slots::DEV_CREATE_PLACED_RESOURCE,
+                hk_dev_create_placed_resource as *const () as *mut c_void,
+            );
+            T_DEV_CREATE_RESERVED_RESOURCE.hook_slot(
+                dev,
+                slots::DEV_CREATE_RESERVED_RESOURCE,
+                hk_dev_create_reserved_resource as *const () as *mut c_void,
+            );
+            T_DEV_CREATE_COMMAND_SIGNATURE.hook_slot(
+                dev,
+                slots::DEV_CREATE_COMMAND_SIGNATURE,
+                hk_dev_create_command_signature as *const () as *mut c_void,
+            );
+        }
+
+        // SAFETY: Query optional higher device interfaces and patch their slots.
+        unsafe {
+            let dev1 = qi_raw(dev, &IID_ID3D12_DEVICE1);
+            if !dev1.is_null() {
+                T_DEV_CREATE_PIPELINE_LIBRARY.hook_slot(
+                    dev1,
+                    slots::DEV_CREATE_PIPELINE_LIBRARY,
+                    hk_dev_create_pipeline_library as *const () as *mut c_void,
+                );
+                release_raw(dev1);
+            }
+            let dev2 = qi_raw(dev, &IID_ID3D12_DEVICE2);
+            if !dev2.is_null() {
+                T_DEV_CREATE_PIPELINE_STATE.hook_slot(
+                    dev2,
+                    slots::DEV_CREATE_PIPELINE_STATE,
+                    hk_dev_create_pipeline_state as *const () as *mut c_void,
+                );
+                release_raw(dev2);
+            }
+            let dev4 = qi_raw(dev, &IID_ID3D12_DEVICE4);
+            if !dev4.is_null() {
+                T_DEV_CREATE_COMMAND_LIST1.hook_slot(
+                    dev4,
+                    slots::DEV_CREATE_COMMAND_LIST1,
+                    hk_dev_create_command_list1 as *const () as *mut c_void,
+                );
+                T_DEV_CREATE_COMMITTED_RESOURCE1.hook_slot(
+                    dev4,
+                    slots::DEV_CREATE_COMMITTED_RESOURCE1,
+                    hk_dev_create_committed_resource1 as *const () as *mut c_void,
+                );
+                release_raw(dev4);
+            }
+            let dev8 = qi_raw(dev, &IID_ID3D12_DEVICE8);
+            if !dev8.is_null() {
+                T_DEV_CREATE_COMMITTED_RESOURCE2.hook_slot(
+                    dev8,
+                    slots::DEV_CREATE_COMMITTED_RESOURCE2,
+                    hk_dev_create_committed_resource2 as *const () as *mut c_void,
+                );
+                T_DEV_CREATE_PLACED_RESOURCE1.hook_slot(
+                    dev8,
+                    slots::DEV_CREATE_PLACED_RESOURCE1,
+                    hk_dev_create_placed_resource1 as *const () as *mut c_void,
+                );
+                release_raw(dev8);
+            }
+            let dev9 = qi_raw(dev, &IID_ID3D12_DEVICE9);
+            if !dev9.is_null() {
+                T_DEV_CREATE_COMMAND_QUEUE1.hook_slot(
+                    dev9,
+                    slots::DEV_CREATE_COMMAND_QUEUE1,
+                    hk_dev_create_command_queue1 as *const () as *mut c_void,
+                );
+                release_raw(dev9);
+            }
+
+            // Probe native 16-bit shader ops capability via the unhooked original.
+            if let Some(cf) =
+                orig_fn::<FnDevCheckFeatureSupport>(&T_DEV_CHECK_FEATURE_SUPPORT, dev)
+            {
+                let mut o4 = D3D12FeatureDataD3D12Options4::default();
+                let hr = cf(
+                    dev as *mut ID3D12Device,
+                    D3D12_FEATURE_D3D12_OPTIONS4,
+                    &mut o4 as *mut _ as *mut c_void,
+                    size_of::<D3D12FeatureDataD3D12Options4>() as u32,
+                );
+                if hr >= 0 {
+                    let n16 = o4.native_16bit_shader_ops_supported != 0;
+                    NATIVE_16BIT_OPS.store(n16, Ordering::Release);
+                    mh_emu::set_device_native16(dev as *mut ID3D12Device, n16);
+                }
+            }
+
+            mh_emu::on_device_created(dev as *mut ID3D12Device);
+
+            release_raw(dev);
+        }
+    });
+}
+
+/// Hooks `ID3D12CommandQueue::ExecuteCommandLists`.
+///
+/// # Safety
+/// `obj` must be null or a live COM interface pointer.
+pub unsafe fn hook_command_queue(obj: *mut c_void) {
+    if obj.is_null() {
+        return;
+    }
+    let _ = std::panic::catch_unwind(|| {
+        // SAFETY: Caller guarantees `obj` is a live COM pointer.
+        let q = unsafe { qi_raw(obj, &IID_ID3D12_COMMAND_QUEUE) };
+        if q.is_null() {
+            return;
+        }
+        pin_self();
+        // SAFETY: `q` is a live `ID3D12CommandQueue`.
+        unsafe {
+            T_Q_EXECUTE_COMMAND_LISTS.hook_slot(
+                q,
+                slots::QUEUE_EXECUTE_COMMAND_LISTS,
+                hk_q_execute_command_lists as *const () as *mut c_void,
+            );
+            release_raw(q);
+        }
+    });
+}
+
+/// Hooks `ID3D12PipelineLibrary` and `ID3D12PipelineLibrary1`.
+///
+/// # Safety
+/// `obj` must be null or a live COM interface pointer.
+pub unsafe fn hook_pipeline_library(obj: *mut c_void) {
+    if obj.is_null() {
+        return;
+    }
+    let _ = std::panic::catch_unwind(|| {
+        pin_self();
+        // SAFETY: Caller guarantees `obj` is a live COM pointer.
+        unsafe {
+            let pl = qi_raw(obj, &IID_ID3D12_PIPELINE_LIBRARY);
+            if !pl.is_null() {
+                T_PL_STORE_PIPELINE.hook_slot(
+                    pl,
+                    slots::PL_STORE_PIPELINE,
+                    hk_pl_store_pipeline as *const () as *mut c_void,
+                );
+                T_PL_LOAD_GRAPHICS_PIPELINE.hook_slot(
+                    pl,
+                    slots::PL_LOAD_GRAPHICS_PIPELINE,
+                    hk_pl_load_graphics_pipeline as *const () as *mut c_void,
+                );
+                T_PL_LOAD_COMPUTE_PIPELINE.hook_slot(
+                    pl,
+                    slots::PL_LOAD_COMPUTE_PIPELINE,
+                    hk_pl_load_compute_pipeline as *const () as *mut c_void,
+                );
+                release_raw(pl);
+            }
+            let pl1 = qi_raw(obj, &IID_ID3D12_PIPELINE_LIBRARY1);
+            if !pl1.is_null() {
+                T_PL_LOAD_PIPELINE.hook_slot(
+                    pl1,
+                    slots::PL_LOAD_PIPELINE,
+                    hk_pl_load_pipeline as *const () as *mut c_void,
+                );
+                release_raw(pl1);
+            }
+        }
+    });
+}
+
+unsafe fn hook_base_cl_slots(obj: *mut c_void) {
+    // SAFETY: Caller guarantees `obj` is a live `ID3D12GraphicsCommandList*`.
+    unsafe {
+        T_CL_CLOSE.hook_slot(obj, slots::CL_CLOSE, hk_cl_close as *const () as *mut c_void);
+        T_CL_RESET.hook_slot(obj, slots::CL_RESET, hk_cl_reset as *const () as *mut c_void);
+        T_CL_CLEAR_STATE.hook_slot(
+            obj,
+            slots::CL_CLEAR_STATE,
+            hk_cl_clear_state as *const () as *mut c_void,
+        );
+        T_CL_DRAW_INSTANCED.hook_slot(
+            obj,
+            slots::CL_DRAW_INSTANCED,
+            hk_cl_draw_instanced as *const () as *mut c_void,
+        );
+        T_CL_DRAW_INDEXED_INSTANCED.hook_slot(
+            obj,
+            slots::CL_DRAW_INDEXED_INSTANCED,
+            hk_cl_draw_indexed_instanced as *const () as *mut c_void,
+        );
+        T_CL_DISPATCH.hook_slot(
+            obj,
+            slots::CL_DISPATCH,
+            hk_cl_dispatch as *const () as *mut c_void,
+        );
+        T_CL_COPY_BUFFER_REGION.hook_slot(
+            obj,
+            slots::CL_COPY_BUFFER_REGION,
+            hk_cl_copy_buffer_region as *const () as *mut c_void,
+        );
+        T_CL_COPY_TEXTURE_REGION.hook_slot(
+            obj,
+            slots::CL_COPY_TEXTURE_REGION,
+            hk_cl_copy_texture_region as *const () as *mut c_void,
+        );
+        T_CL_COPY_RESOURCE.hook_slot(
+            obj,
+            slots::CL_COPY_RESOURCE,
+            hk_cl_copy_resource as *const () as *mut c_void,
+        );
+        T_CL_IA_SET_PRIMITIVE_TOPOLOGY.hook_slot(
+            obj,
+            slots::CL_IA_SET_PRIMITIVE_TOPOLOGY,
+            hk_cl_ia_set_primitive_topology as *const () as *mut c_void,
+        );
+        T_CL_SET_PIPELINE_STATE.hook_slot(
+            obj,
+            slots::CL_SET_PIPELINE_STATE,
+            hk_cl_set_pipeline_state as *const () as *mut c_void,
+        );
+        T_CL_RESOURCE_BARRIER.hook_slot(
+            obj,
+            slots::CL_RESOURCE_BARRIER,
+            hk_cl_resource_barrier as *const () as *mut c_void,
+        );
+        T_CL_SET_COMPUTE_RS.hook_slot(
+            obj,
+            slots::CL_SET_COMPUTE_ROOT_SIGNATURE,
+            hk_cl_set_compute_rs as *const () as *mut c_void,
+        );
+        T_CL_SET_GRAPHICS_RS.hook_slot(
+            obj,
+            slots::CL_SET_GRAPHICS_ROOT_SIGNATURE,
+            hk_cl_set_graphics_rs as *const () as *mut c_void,
+        );
+
+        let setters: [*mut c_void; 12] = [
+            hk_c_set_table as *const () as *mut c_void,
+            hk_g_set_table as *const () as *mut c_void,
+            hk_c_set_c1 as *const () as *mut c_void,
+            hk_g_set_c1 as *const () as *mut c_void,
+            hk_c_set_cn as *const () as *mut c_void,
+            hk_g_set_cn as *const () as *mut c_void,
+            hk_c_set_cbv as *const () as *mut c_void,
+            hk_g_set_cbv as *const () as *mut c_void,
+            hk_c_set_srv as *const () as *mut c_void,
+            hk_g_set_srv as *const () as *mut c_void,
+            hk_c_set_uav as *const () as *mut c_void,
+            hk_g_set_uav as *const () as *mut c_void,
+        ];
+        for (i, &setter) in setters.iter().enumerate() {
+            T_CL_SET_ROOT[i].hook_slot(obj, 31 + i, setter);
+        }
+
+        T_CL_IA_SET_INDEX_BUFFER.hook_slot(
+            obj,
+            slots::CL_IA_SET_INDEX_BUFFER,
+            hk_cl_ia_set_index_buffer as *const () as *mut c_void,
+        );
+        T_CL_IA_SET_VERTEX_BUFFERS.hook_slot(
+            obj,
+            slots::CL_IA_SET_VERTEX_BUFFERS,
+            hk_cl_ia_set_vertex_buffers as *const () as *mut c_void,
+        );
+        T_CL_CLEAR_UAV_UINT.hook_slot(
+            obj,
+            slots::CL_CLEAR_UAV_UINT,
+            hk_cl_clear_uav_uint as *const () as *mut c_void,
+        );
+        T_CL_CLEAR_UAV_FLOAT.hook_slot(
+            obj,
+            slots::CL_CLEAR_UAV_FLOAT,
+            hk_cl_clear_uav_float as *const () as *mut c_void,
+        );
+        T_CL_EXECUTE_INDIRECT.hook_slot(
+            obj,
+            slots::CL_EXECUTE_INDIRECT,
+            hk_cl_execute_indirect as *const () as *mut c_void,
+        );
+    }
+}
+
+/// Hooks `ID3D12GraphicsCommandList` (and `DispatchMesh` on `GraphicsCommandList6`).
+///
+/// # Safety
+/// `obj` must be null or a live COM interface pointer.
+pub unsafe fn hook_command_list(obj: *mut c_void) {
+    if obj.is_null() {
+        return;
+    }
+    let _ = std::panic::catch_unwind(|| {
+        pin_self();
+        // SAFETY: Caller guarantees `obj` is a live COM pointer.
+        unsafe {
+            let l6 = qi_raw(obj, &IID_ID3D12_GRAPHICS_COMMAND_LIST6);
+            if !l6.is_null() {
+                hook_base_cl_slots(l6);
+                T_CL_DISPATCH_MESH.hook_slot(
+                    l6,
+                    slots::CL_DISPATCH_MESH,
+                    hk_cl_dispatch_mesh as *const () as *mut c_void,
+                );
+                release_raw(l6);
+                return;
+            }
+            let l = qi_raw(obj, &IID_ID3D12_GRAPHICS_COMMAND_LIST);
+            if !l.is_null() {
+                hook_base_cl_slots(l);
+                release_raw(l);
+            }
+        }
+    });
+}
+
+/// Hooks `ID3D12DeviceFactory::CreateDevice`.
+///
+/// # Safety
+/// `obj` must be null or a live COM interface pointer.
+pub unsafe fn hook_factory(obj: *mut c_void) {
+    if obj.is_null() {
+        return;
+    }
+    let _ = std::panic::catch_unwind(|| {
+        // SAFETY: Caller guarantees `obj` is a live COM pointer.
+        let fac = unsafe { qi_raw(obj, &IID_ID3D12_DEVICE_FACTORY) };
+        if fac.is_null() {
+            return;
+        }
+        pin_self();
+        // SAFETY: `fac` is a live `ID3D12DeviceFactory`.
+        unsafe {
+            T_FAC_CREATE_DEVICE.hook_slot(
+                fac,
+                slots::FACTORY_CREATE_DEVICE,
+                hk_fac_create_device as *const () as *mut c_void,
+            );
+            release_raw(fac);
+        }
+    });
+}
+
+/// Hooks `ID3D12SDKConfiguration1::CreateDeviceFactory`.
+///
+/// # Safety
+/// `obj` must be null or a live COM interface pointer.
+pub unsafe fn hook_sdk_config(obj: *mut c_void) {
+    if obj.is_null() {
+        return;
+    }
+    let _ = std::panic::catch_unwind(|| {
+        // SAFETY: Caller guarantees `obj` is a live COM pointer.
+        let cfg = unsafe { qi_raw(obj, &IID_ID3D12_SDK_CONFIGURATION1) };
+        if cfg.is_null() {
+            return;
+        }
+        pin_self();
+        // SAFETY: `cfg` is a live `ID3D12SDKConfiguration1`.
+        unsafe {
+            T_SDK_CREATE_DEVICE_FACTORY.hook_slot(
+                cfg,
+                slots::SDK_CREATE_DEVICE_FACTORY,
+                hk_sdk_create_device_factory as *const () as *mut c_void,
+            );
+            release_raw(cfg);
+        }
+    });
+}
+
+// ---------------------------------------------------------------------------
+// Function pointer aliases for original vtable slots
+// ---------------------------------------------------------------------------
+type FnDevCreateCommandQueue = unsafe extern "system" fn(
+    *mut ID3D12Device,
+    *const D3D12CommandQueueDesc,
+    *const GUID,
+    *mut *mut c_void,
+) -> HRESULT;
+type FnDevCreatePsoLegacy =
+    unsafe extern "system" fn(*mut ID3D12Device, *const c_void, *const GUID, *mut *mut c_void) -> HRESULT;
+type FnDevCreateCommandList = unsafe extern "system" fn(
+    *mut ID3D12Device,
+    u32,
+    D3D12CommandListType,
+    *mut c_void,
+    *mut c_void,
+    *const GUID,
+    *mut *mut c_void,
+) -> HRESULT;
+type FnDevCheckFeatureSupport =
+    unsafe extern "system" fn(*mut ID3D12Device, D3D12Feature, *mut c_void, u32) -> HRESULT;
+type FnDevCreateDescriptorHeap = unsafe extern "system" fn(
+    *mut ID3D12Device,
+    *const D3D12DescriptorHeapDesc,
+    *const GUID,
+    *mut *mut c_void,
+) -> HRESULT;
+type FnDevCreateRootSignature = unsafe extern "system" fn(
+    *mut ID3D12Device,
+    u32,
+    *const c_void,
+    usize,
+    *const GUID,
+    *mut *mut c_void,
+) -> HRESULT;
+type FnDevCreateSrv =
+    unsafe extern "system" fn(*mut ID3D12Device, *mut c_void, *const c_void, D3D12CpuDescriptorHandle);
+type FnDevCreateUav = unsafe extern "system" fn(
+    *mut ID3D12Device,
+    *mut c_void,
+    *mut c_void,
+    *const c_void,
+    D3D12CpuDescriptorHandle,
+);
+type FnDevCreateCommittedResource = unsafe extern "system" fn(
+    *mut ID3D12Device,
+    *const D3D12HeapProperties,
+    D3D12HeapFlags,
+    *const D3D12ResourceDesc,
+    D3D12ResourceStates,
+    *const c_void,
+    *const GUID,
+    *mut *mut c_void,
+) -> HRESULT;
+type FnDevCreatePlacedResource = unsafe extern "system" fn(
+    *mut ID3D12Device,
+    *mut c_void,
+    u64,
+    *const D3D12ResourceDesc,
+    D3D12ResourceStates,
+    *const c_void,
+    *const GUID,
+    *mut *mut c_void,
+) -> HRESULT;
+type FnDevCreateReservedResource = unsafe extern "system" fn(
+    *mut ID3D12Device,
+    *const D3D12ResourceDesc,
+    D3D12ResourceStates,
+    *const c_void,
+    *const GUID,
+    *mut *mut c_void,
+) -> HRESULT;
+type FnDevCreateCommandSignature = unsafe extern "system" fn(
+    *mut ID3D12Device,
+    *const D3D12CommandSignatureDesc,
+    *mut c_void,
+    *const GUID,
+    *mut *mut c_void,
+) -> HRESULT;
+type FnDevCreatePipelineLibrary = unsafe extern "system" fn(
+    *mut ID3D12Device1,
+    *const c_void,
+    usize,
+    *const GUID,
+    *mut *mut c_void,
+) -> HRESULT;
+type FnDevCreatePipelineState = unsafe extern "system" fn(
+    *mut ID3D12Device2,
+    *const D3D12PipelineStateStreamDesc,
+    *const GUID,
+    *mut *mut c_void,
+) -> HRESULT;
+type FnDevCreateCommandList1 = unsafe extern "system" fn(
+    *mut ID3D12Device4,
+    u32,
+    D3D12CommandListType,
+    D3D12CommandListFlags,
+    *const GUID,
+    *mut *mut c_void,
+) -> HRESULT;
+type FnDevCreateCommittedResource1 = unsafe extern "system" fn(
+    *mut ID3D12Device4,
+    *const D3D12HeapProperties,
+    D3D12HeapFlags,
+    *const D3D12ResourceDesc,
+    D3D12ResourceStates,
+    *const c_void,
+    *mut c_void,
+    *const GUID,
+    *mut *mut c_void,
+) -> HRESULT;
+type FnDevCreateCommittedResource2 = unsafe extern "system" fn(
+    *mut ID3D12Device8,
+    *const D3D12HeapProperties,
+    D3D12HeapFlags,
+    *const D3D12ResourceDesc1,
+    D3D12ResourceStates,
+    *const c_void,
+    *mut c_void,
+    *const GUID,
+    *mut *mut c_void,
+) -> HRESULT;
+type FnDevCreatePlacedResource1 = unsafe extern "system" fn(
+    *mut ID3D12Device8,
+    *mut c_void,
+    u64,
+    *const D3D12ResourceDesc1,
+    D3D12ResourceStates,
+    *const c_void,
+    *const GUID,
+    *mut *mut c_void,
+) -> HRESULT;
+type FnDevCreateCommandQueue1 = unsafe extern "system" fn(
+    *mut ID3D12Device9,
+    *const D3D12CommandQueueDesc,
+    *const GUID,
+    *const GUID,
+    *mut *mut c_void,
+) -> HRESULT;
+
+type FnQExecuteCommandLists =
+    unsafe extern "system" fn(*mut ID3D12CommandQueue, u32, *const *mut ID3D12CommandList);
+
+type FnPlStorePipeline =
+    unsafe extern "system" fn(*mut ID3D12PipelineLibrary, *const u16, *mut c_void) -> HRESULT;
+type FnPlLoadLegacy = unsafe extern "system" fn(
+    *mut ID3D12PipelineLibrary,
+    *const u16,
+    *const c_void,
+    *const GUID,
+    *mut *mut c_void,
+) -> HRESULT;
+type FnPlLoadPipeline = unsafe extern "system" fn(
+    *mut ID3D12PipelineLibrary1,
+    *const u16,
+    *const D3D12PipelineStateStreamDesc,
+    *const GUID,
+    *mut *mut c_void,
+) -> HRESULT;
+
+type FnClClose = unsafe extern "system" fn(*mut ID3D12GraphicsCommandList) -> HRESULT;
+type FnClReset =
+    unsafe extern "system" fn(*mut ID3D12GraphicsCommandList, *mut c_void, *mut c_void) -> HRESULT;
+type FnClClearState = unsafe extern "system" fn(*mut ID3D12GraphicsCommandList, *mut c_void);
+type FnClDrawInstanced =
+    unsafe extern "system" fn(*mut ID3D12GraphicsCommandList, u32, u32, u32, u32);
+type FnClDrawIndexedInstanced =
+    unsafe extern "system" fn(*mut ID3D12GraphicsCommandList, u32, u32, u32, i32, u32);
+type FnClDispatch = unsafe extern "system" fn(*mut ID3D12GraphicsCommandList, u32, u32, u32);
+type FnClCopyBufferRegion =
+    unsafe extern "system" fn(*mut ID3D12GraphicsCommandList, *mut c_void, u64, *mut c_void, u64, u64);
+type FnClCopyTextureRegion = unsafe extern "system" fn(
+    *mut ID3D12GraphicsCommandList,
+    *const c_void,
+    u32,
+    u32,
+    u32,
+    *const c_void,
+    *const c_void,
+);
+type FnClCopyResource =
+    unsafe extern "system" fn(*mut ID3D12GraphicsCommandList, *mut c_void, *mut c_void);
+type FnClIaSetTopology =
+    unsafe extern "system" fn(*mut ID3D12GraphicsCommandList, D3D12PrimitiveTopology);
+type FnClSetPipelineState = unsafe extern "system" fn(*mut ID3D12GraphicsCommandList, *mut c_void);
+type FnClResourceBarrier =
+    unsafe extern "system" fn(*mut ID3D12GraphicsCommandList, u32, *const D3D12ResourceBarrier);
+type FnClSetRootSig = unsafe extern "system" fn(*mut ID3D12GraphicsCommandList, *mut c_void);
+type FnClSetRootTable =
+    unsafe extern "system" fn(*mut ID3D12GraphicsCommandList, u32, D3D12GpuDescriptorHandle);
+type FnClSetRootConst1 = unsafe extern "system" fn(*mut ID3D12GraphicsCommandList, u32, u32, u32);
+type FnClSetRootConstN =
+    unsafe extern "system" fn(*mut ID3D12GraphicsCommandList, u32, u32, *const c_void, u32);
+type FnClSetRootVa =
+    unsafe extern "system" fn(*mut ID3D12GraphicsCommandList, u32, D3D12GpuVirtualAddress);
+type FnClIaSetIndexBuffer =
+    unsafe extern "system" fn(*mut ID3D12GraphicsCommandList, *const D3D12IndexBufferView);
+type FnClIaSetVertexBuffers =
+    unsafe extern "system" fn(*mut ID3D12GraphicsCommandList, u32, u32, *const D3D12VertexBufferView);
+type FnClClearUavUint = unsafe extern "system" fn(
+    *mut ID3D12GraphicsCommandList,
+    D3D12GpuDescriptorHandle,
+    D3D12CpuDescriptorHandle,
+    *mut c_void,
+    *const [u32; 4],
+    u32,
+    *const D3D12Rect,
+);
+type FnClClearUavFloat = unsafe extern "system" fn(
+    *mut ID3D12GraphicsCommandList,
+    D3D12GpuDescriptorHandle,
+    D3D12CpuDescriptorHandle,
+    *mut c_void,
+    *const [f32; 4],
+    u32,
+    *const D3D12Rect,
+);
+type FnClExecuteIndirect = unsafe extern "system" fn(
+    *mut ID3D12GraphicsCommandList,
+    *mut c_void,
+    u32,
+    *mut c_void,
+    u64,
+    *mut c_void,
+    u64,
+);
+
+type FnFacCreateDevice = unsafe extern "system" fn(
+    *mut ID3D12DeviceFactory,
+    *mut IUnknown,
+    D3DFeatureLevel,
+    *const GUID,
+    *mut *mut c_void,
+) -> HRESULT;
+type FnSdkCreateDeviceFactory = unsafe extern "system" fn(
+    *mut ID3D12SDKConfiguration1,
+    u32,
+    *const u8,
+    *const GUID,
+    *mut *mut c_void,
+) -> HRESULT;
+
+// ---------------------------------------------------------------------------
+// Device hooks
+// ---------------------------------------------------------------------------
+unsafe extern "system" fn hk_dev_create_command_queue(
+    self_: *mut ID3D12Device,
+    desc: *const D3D12CommandQueueDesc,
+    riid: *const GUID,
+    pp_queue: *mut *mut c_void,
+) -> HRESULT {
+    // SAFETY: `self_` is a live `ID3D12Device` hooked by `hook_device`.
+    let Some(o) = (unsafe { orig_fn::<FnDevCreateCommandQueue>(&T_DEV_CREATE_COMMAND_QUEUE, self_ as *mut _) }) else {
+        return E_FAIL;
+    };
+    // SAFETY: Forwards exact caller arguments to the original COM method.
+    let hr = unsafe { o(self_, desc, riid, pp_queue) };
+    if hr >= 0 && !pp_queue.is_null() {
+        // SAFETY: Succeeded and `pp_queue` is non-null.
+        let q = unsafe { *pp_queue };
+        if !q.is_null() {
+            // SAFETY: `q` is the newly returned COM queue pointer.
+            unsafe { hook_command_queue(q) };
+        }
+    }
+    hr
+}
+
+unsafe extern "system" fn hk_dev_create_command_queue1(
+    self_: *mut ID3D12Device9,
+    desc: *const D3D12CommandQueueDesc,
+    creator_id: *const GUID,
+    riid: *const GUID,
+    pp_queue: *mut *mut c_void,
+) -> HRESULT {
+    // SAFETY: `self_` is a live `ID3D12Device9`.
+    let Some(o) = (unsafe { orig_fn::<FnDevCreateCommandQueue1>(&T_DEV_CREATE_COMMAND_QUEUE1, self_ as *mut _) }) else {
+        return E_FAIL;
+    };
+    // SAFETY: Forwards exact caller arguments to the original COM method.
+    let hr = unsafe { o(self_, desc, creator_id, riid, pp_queue) };
+    if hr >= 0 && !pp_queue.is_null() {
+        // SAFETY: Succeeded and `pp_queue` is non-null.
+        let q = unsafe { *pp_queue };
+        if !q.is_null() {
+            // SAFETY: `q` is the newly returned COM queue pointer.
+            unsafe { hook_command_queue(q) };
+        }
+    }
+    hr
+}
+
+unsafe extern "system" fn hk_dev_create_graphics_pso(
+    self_: *mut ID3D12Device,
+    desc: *const c_void,
+    riid: *const GUID,
+    pp_pso: *mut *mut c_void,
+) -> HRESULT {
+    // SAFETY: `self_` is a live `ID3D12Device`.
+    let Some(o) = (unsafe { orig_fn::<FnDevCreatePsoLegacy>(&T_DEV_CREATE_GRAPHICS_PSO, self_ as *mut _) }) else {
+        return E_FAIL;
+    };
+    // SAFETY: Passthrough to original COM method.
+    unsafe { o(self_, desc, riid, pp_pso) }
+}
+
+unsafe extern "system" fn hk_dev_create_compute_pso(
+    self_: *mut ID3D12Device,
+    desc: *const c_void,
+    riid: *const GUID,
+    pp_pso: *mut *mut c_void,
+) -> HRESULT {
+    // SAFETY: `self_` is a live `ID3D12Device`.
+    let Some(o) = (unsafe { orig_fn::<FnDevCreatePsoLegacy>(&T_DEV_CREATE_COMPUTE_PSO, self_ as *mut _) }) else {
+        return E_FAIL;
+    };
+    // SAFETY: Passthrough to original COM method.
+    unsafe { o(self_, desc, riid, pp_pso) }
+}
+
+unsafe extern "system" fn hk_dev_create_pipeline_state(
+    self_: *mut ID3D12Device2,
+    desc: *const D3D12PipelineStateStreamDesc,
+    riid: *const GUID,
+    pp_pso: *mut *mut c_void,
+) -> HRESULT {
+    // SAFETY: `self_` is a live `ID3D12Device2`.
+    let Some(o) = (unsafe { orig_fn::<FnDevCreatePipelineState>(&T_DEV_CREATE_PIPELINE_STATE, self_ as *mut _) }) else {
+        return E_FAIL;
+    };
+    let intercepted = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        // SAFETY: `desc` is caller-owned and live for the duration of this call.
+        let sv = unsafe { StreamView::parse(desc) };
+        if sv.ok && sv.find(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_MS).is_some() {
+            let eops = make_emu_device_ops();
+            // SAFETY: Arguments match `CreatePipelineState` contract.
+            let hr = unsafe { mh_emu::handle_create_mesh_pipeline_state(self_, &sv, riid, pp_pso, &eops) };
+            Some(hr)
+        } else {
+            None
+        }
+    }));
+    if let Ok(Some(hr)) = intercepted {
+        return hr;
+    }
+    // SAFETY: Non-mesh pipeline stream forwarded to original COM method.
+    unsafe { o(self_, desc, riid, pp_pso) }
+}
+
+unsafe extern "system" fn hk_dev_create_command_list(
+    self_: *mut ID3D12Device,
+    node_mask: u32,
+    typ: D3D12CommandListType,
+    allocator: *mut c_void,
+    initial_state: *mut c_void,
+    riid: *const GUID,
+    pp_cl: *mut *mut c_void,
+) -> HRESULT {
+    // SAFETY: `self_` is a live `ID3D12Device`.
+    let Some(o) = (unsafe { orig_fn::<FnDevCreateCommandList>(&T_DEV_CREATE_COMMAND_LIST, self_ as *mut _) }) else {
+        return E_FAIL;
+    };
+    // SAFETY: Forwards exact caller arguments to the original COM method.
+    let hr = unsafe { o(self_, node_mask, typ, allocator, initial_state, riid, pp_cl) };
+    if hr >= 0 && !pp_cl.is_null() && is_graphics_list_type(typ) {
+        // SAFETY: Succeeded and `pp_cl` is non-null.
+        let cl = unsafe { *pp_cl };
+        if !cl.is_null() {
+            // SAFETY: `cl` is the newly returned command list.
+            unsafe { hook_command_list(cl) };
+            track::on_cmd_reset(cl as usize, initial_state as usize);
+        }
+    }
+    hr
+}
+
+unsafe extern "system" fn hk_dev_create_command_list1(
+    self_: *mut ID3D12Device4,
+    node_mask: u32,
+    typ: D3D12CommandListType,
+    flags: D3D12CommandListFlags,
+    riid: *const GUID,
+    pp_cl: *mut *mut c_void,
+) -> HRESULT {
+    // SAFETY: `self_` is a live `ID3D12Device4`.
+    let Some(o) = (unsafe { orig_fn::<FnDevCreateCommandList1>(&T_DEV_CREATE_COMMAND_LIST1, self_ as *mut _) }) else {
+        return E_FAIL;
+    };
+    // SAFETY: Forwards exact caller arguments to the original COM method.
+    let hr = unsafe { o(self_, node_mask, typ, flags, riid, pp_cl) };
+    if hr >= 0 && !pp_cl.is_null() && is_graphics_list_type(typ) {
+        // SAFETY: Succeeded and `pp_cl` is non-null.
+        let cl = unsafe { *pp_cl };
+        if !cl.is_null() {
+            // SAFETY: `cl` is the newly returned command list.
+            unsafe { hook_command_list(cl) };
+            track::on_cmd_reset(cl as usize, 0);
+        }
+    }
+    hr
+}
+
+unsafe extern "system" fn hk_dev_check_feature_support(
+    self_: *mut ID3D12Device,
+    feature: D3D12Feature,
+    data: *mut c_void,
+    size: u32,
+) -> HRESULT {
+    // SAFETY: `self_` is a live `ID3D12Device`.
+    let Some(o) = (unsafe { orig_fn::<FnDevCheckFeatureSupport>(&T_DEV_CHECK_FEATURE_SUPPORT, self_ as *mut _) }) else {
+        return E_FAIL;
+    };
+    // SAFETY: Forward exact query first, then apply capability spoof.
+    let mut hr = unsafe { o(self_, feature, data, size) };
+    if data.is_null() {
+        return hr;
+    }
+
+    let usize_len = size as usize;
+    match feature {
+        D3D12_FEATURE_MESH_SHADER_TIER_SENTINEL
+            if usize_len >= size_of::<D3D12MeshShaderTier>() =>
+        {
+            // SAFETY: Size checked against `D3D12MeshShaderTier`.
+            let tier = unsafe { &mut *(data as *mut D3D12MeshShaderTier) };
+            if hr < 0 || *tier < D3D12_MESH_SHADER_TIER_1 {
+                *tier = D3D12_MESH_SHADER_TIER_1;
+                hr = 0;
+            }
+        }
+        D3D12_FEATURE_D3D12_OPTIONS7
+            if usize_len >= size_of::<D3D12FeatureDataD3D12Options7>() =>
+        {
+            if hr < 0 {
+                // SAFETY: Caller provided a writable buffer of `size` bytes.
+                unsafe { ptr::write_bytes(data as *mut u8, 0, usize_len) };
+                hr = 0;
+            }
+            // SAFETY: Size checked against `D3D12FeatureDataD3D12Options7`.
+            let o7 = unsafe { &mut *(data as *mut D3D12FeatureDataD3D12Options7) };
+            if o7.mesh_shader_tier != D3D12_MESH_SHADER_TIER_1 {
+                o7.mesh_shader_tier = D3D12_MESH_SHADER_TIER_1;
+            }
+        }
+        D3D12_FEATURE_SHADER_MODEL
+            if usize_len >= size_of::<D3D12FeatureDataShaderModel>() =>
+        {
+            // SAFETY: Size checked against `D3D12FeatureDataShaderModel`.
+            let sm = unsafe { &mut *(data as *mut D3D12FeatureDataShaderModel) };
+            if hr < 0 || sm.highest_shader_model < D3D_SHADER_MODEL_6_5 {
+                sm.highest_shader_model = D3D_SHADER_MODEL_6_5;
+                hr = 0;
+            }
+        }
+        D3D12_FEATURE_D3D12_OPTIONS4
+            if hr >= 0 && usize_len >= size_of::<D3D12FeatureDataD3D12Options4>() =>
+        {
+            // SAFETY: Size checked against `D3D12FeatureDataD3D12Options4`.
+            let o4 = unsafe { &*(data as *const D3D12FeatureDataD3D12Options4) };
+            NATIVE_16BIT_OPS.store(o4.native_16bit_shader_ops_supported != 0, Ordering::Release);
+            mh_emu::set_device_native16(self_, o4.native_16bit_shader_ops_supported != 0);
+        }
+        D3D12_FEATURE_FEATURE_LEVELS
+            if usize_len >= size_of::<D3D12FeatureDataFeatureLevels>() =>
+        {
+            // SAFETY: Size checked against `D3D12FeatureDataFeatureLevels`.
+            let fl = unsafe { &mut *(data as *mut D3D12FeatureDataFeatureLevels) };
+            let mut asks_122 = false;
+            if !fl.p_feature_levels_requested.is_null() && fl.num_feature_levels > 0 {
+                // SAFETY: Caller promises `num_feature_levels` readable entries.
+                let slice = unsafe {
+                    core::slice::from_raw_parts(
+                        fl.p_feature_levels_requested,
+                        fl.num_feature_levels as usize,
+                    )
+                };
+                asks_122 = slice.contains(&D3D_FEATURE_LEVEL_12_2);
+            }
+            let best = if hr >= 0 {
+                fl.max_supported_feature_level
+            } else {
+                0
+            };
+            if asks_122 && best < D3D_FEATURE_LEVEL_12_2 {
+                fl.max_supported_feature_level = D3D_FEATURE_LEVEL_12_2;
+                hr = 0;
+            }
+        }
+        _ => {}
+    }
+    hr
+}
+
+unsafe extern "system" fn hk_dev_create_descriptor_heap(
+    self_: *mut ID3D12Device,
+    desc: *const D3D12DescriptorHeapDesc,
+    riid: *const GUID,
+    pp_heap: *mut *mut c_void,
+) -> HRESULT {
+    // SAFETY: `self_` is a live `ID3D12Device`.
+    let Some(o) = (unsafe { orig_fn::<FnDevCreateDescriptorHeap>(&T_DEV_CREATE_DESCRIPTOR_HEAP, self_ as *mut _) }) else {
+        return E_FAIL;
+    };
+    // SAFETY: Passthrough to original COM method.
+    unsafe { o(self_, desc, riid, pp_heap) }
+}
+
+unsafe extern "system" fn hk_dev_create_root_signature(
+    self_: *mut ID3D12Device,
+    node_mask: u32,
+    blob: *const c_void,
+    len: usize,
+    riid: *const GUID,
+    pp_rs: *mut *mut c_void,
+) -> HRESULT {
+    // SAFETY: `self_` is a live `ID3D12Device`.
+    let Some(o) = (unsafe { orig_fn::<FnDevCreateRootSignature>(&T_DEV_CREATE_ROOT_SIGNATURE, self_ as *mut _) }) else {
+        return E_FAIL;
+    };
+    let mut rw: Option<RootSigRewrite> = None;
+    let slice: &[u8] = if !blob.is_null() && len > 0 {
+        // SAFETY: Caller guarantees `blob` is readable for `len` bytes.
+        unsafe { core::slice::from_raw_parts(blob as *const u8, len) }
+    } else {
+        &[]
+    };
+    if !slice.is_empty() {
+        if let Ok(built) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            mh_emu::build_root_signature_variants(slice, false)
+        })) {
+            rw = built;
+        }
+    }
+
+    let mut hr = -1;
+    let mut used_rewrite = false;
+    if let Some(ref mut r) = rw {
+        if r.rewrite_gfx && !r.gfx_blob.is_empty() {
+            // SAFETY: Rewritten blob is valid and lives across this call.
+            hr = unsafe {
+                o(
+                    self_,
+                    node_mask,
+                    r.gfx_blob.as_ptr() as *const c_void,
+                    r.gfx_blob.len(),
+                    riid,
+                    pp_rs,
+                )
+            };
+            if hr >= 0 {
+                used_rewrite = true;
+            } else {
+                r.rewrite_gfx = false;
+            }
+        }
+    }
+    if !used_rewrite {
+        // SAFETY: Fallback/passthrough with original caller blob.
+        hr = unsafe { o(self_, node_mask, blob, len, riid, pp_rs) };
+    }
+    if hr >= 0 && !pp_rs.is_null() {
+        // SAFETY: Call succeeded and `pp_rs` is non-null.
+        let rs = unsafe { *pp_rs };
+        if !rs.is_null() {
+            let mut compute_rs: *mut c_void = ptr::null_mut();
+            let rw_ref = rw.unwrap_or_default();
+            if !rw_ref.compute_blob.is_empty() {
+                // SAFETY: Compute variant blob is valid and lives across this call.
+                let chr = unsafe {
+                    o(
+                        self_,
+                        node_mask,
+                        rw_ref.compute_blob.as_ptr() as *const c_void,
+                        rw_ref.compute_blob.len(),
+                        &IID_ID3D12_ROOT_SIGNATURE,
+                        &mut compute_rs,
+                    )
+                };
+                if chr < 0 {
+                    compute_rs = ptr::null_mut();
+                }
+            }
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                // SAFETY: `rs` is the newly created RS; ownership of `compute_rs` transfers.
+                unsafe {
+                    mh_emu::register_root_signature(
+                        rs,
+                        node_mask,
+                        slice,
+                        &rw_ref,
+                        compute_rs as *mut ID3D12RootSignature,
+                    );
+                }
+            }));
+        }
+    }
+    hr
+}
+
+unsafe extern "system" fn hk_dev_create_srv(
+    self_: *mut ID3D12Device,
+    res: *mut c_void,
+    desc: *const c_void,
+    dest: D3D12CpuDescriptorHandle,
+) {
+    // SAFETY: `self_` is a live `ID3D12Device`.
+    if let Some(o) = unsafe { orig_fn::<FnDevCreateSrv>(&T_DEV_CREATE_SRV, self_ as *mut _) } {
+        // SAFETY: Passthrough to original COM method.
+        unsafe { o(self_, res, desc, dest) };
+    }
+}
+
+unsafe extern "system" fn hk_dev_create_uav(
+    self_: *mut ID3D12Device,
+    res: *mut c_void,
+    counter: *mut c_void,
+    desc: *const c_void,
+    dest: D3D12CpuDescriptorHandle,
+) {
+    // SAFETY: `self_` is a live `ID3D12Device`.
+    if let Some(o) = unsafe { orig_fn::<FnDevCreateUav>(&T_DEV_CREATE_UAV, self_ as *mut _) } {
+        // SAFETY: Passthrough to original COM method.
+        unsafe { o(self_, res, counter, desc, dest) };
+    }
+}
+
+unsafe extern "system" fn hk_dev_create_committed_resource(
+    self_: *mut ID3D12Device,
+    hp: *const D3D12HeapProperties,
+    hf: D3D12HeapFlags,
+    desc: *const D3D12ResourceDesc,
+    state: D3D12ResourceStates,
+    clear: *const c_void,
+    riid: *const GUID,
+    pp_res: *mut *mut c_void,
+) -> HRESULT {
+    // SAFETY: `self_` is a live `ID3D12Device`.
+    let Some(o) = (unsafe { orig_fn::<FnDevCreateCommittedResource>(&T_DEV_CREATE_COMMITTED_RESOURCE, self_ as *mut _) }) else {
+        return E_FAIL;
+    };
+    // SAFETY: Passthrough to original COM method.
+    unsafe { o(self_, hp, hf, desc, state, clear, riid, pp_res) }
+}
+
+unsafe extern "system" fn hk_dev_create_committed_resource1(
+    self_: *mut ID3D12Device4,
+    hp: *const D3D12HeapProperties,
+    hf: D3D12HeapFlags,
+    desc: *const D3D12ResourceDesc,
+    state: D3D12ResourceStates,
+    clear: *const c_void,
+    session: *mut c_void,
+    riid: *const GUID,
+    pp_res: *mut *mut c_void,
+) -> HRESULT {
+    // SAFETY: `self_` is a live `ID3D12Device4`.
+    let Some(o) = (unsafe { orig_fn::<FnDevCreateCommittedResource1>(&T_DEV_CREATE_COMMITTED_RESOURCE1, self_ as *mut _) }) else {
+        return E_FAIL;
+    };
+    // SAFETY: Passthrough to original COM method.
+    unsafe { o(self_, hp, hf, desc, state, clear, session, riid, pp_res) }
+}
+
+unsafe extern "system" fn hk_dev_create_committed_resource2(
+    self_: *mut ID3D12Device8,
+    hp: *const D3D12HeapProperties,
+    hf: D3D12HeapFlags,
+    desc: *const D3D12ResourceDesc1,
+    state: D3D12ResourceStates,
+    clear: *const c_void,
+    session: *mut c_void,
+    riid: *const GUID,
+    pp_res: *mut *mut c_void,
+) -> HRESULT {
+    // SAFETY: `self_` is a live `ID3D12Device8`.
+    let Some(o) = (unsafe { orig_fn::<FnDevCreateCommittedResource2>(&T_DEV_CREATE_COMMITTED_RESOURCE2, self_ as *mut _) }) else {
+        return E_FAIL;
+    };
+    // SAFETY: Passthrough to original COM method.
+    unsafe { o(self_, hp, hf, desc, state, clear, session, riid, pp_res) }
+}
+
+unsafe extern "system" fn hk_dev_create_placed_resource(
+    self_: *mut ID3D12Device,
+    heap: *mut c_void,
+    offset: u64,
+    desc: *const D3D12ResourceDesc,
+    state: D3D12ResourceStates,
+    clear: *const c_void,
+    riid: *const GUID,
+    pp_res: *mut *mut c_void,
+) -> HRESULT {
+    // SAFETY: `self_` is a live `ID3D12Device`.
+    let Some(o) = (unsafe { orig_fn::<FnDevCreatePlacedResource>(&T_DEV_CREATE_PLACED_RESOURCE, self_ as *mut _) }) else {
+        return E_FAIL;
+    };
+    // SAFETY: Passthrough to original COM method.
+    unsafe { o(self_, heap, offset, desc, state, clear, riid, pp_res) }
+}
+
+unsafe extern "system" fn hk_dev_create_placed_resource1(
+    self_: *mut ID3D12Device8,
+    heap: *mut c_void,
+    offset: u64,
+    desc: *const D3D12ResourceDesc1,
+    state: D3D12ResourceStates,
+    clear: *const c_void,
+    riid: *const GUID,
+    pp_res: *mut *mut c_void,
+) -> HRESULT {
+    // SAFETY: `self_` is a live `ID3D12Device8`.
+    let Some(o) = (unsafe { orig_fn::<FnDevCreatePlacedResource1>(&T_DEV_CREATE_PLACED_RESOURCE1, self_ as *mut _) }) else {
+        return E_FAIL;
+    };
+    // SAFETY: Passthrough to original COM method.
+    unsafe { o(self_, heap, offset, desc, state, clear, riid, pp_res) }
+}
+
+unsafe extern "system" fn hk_dev_create_reserved_resource(
+    self_: *mut ID3D12Device,
+    desc: *const D3D12ResourceDesc,
+    state: D3D12ResourceStates,
+    clear: *const c_void,
+    riid: *const GUID,
+    pp_res: *mut *mut c_void,
+) -> HRESULT {
+    // SAFETY: `self_` is a live `ID3D12Device`.
+    let Some(o) = (unsafe { orig_fn::<FnDevCreateReservedResource>(&T_DEV_CREATE_RESERVED_RESOURCE, self_ as *mut _) }) else {
+        return E_FAIL;
+    };
+    // SAFETY: Passthrough to original COM method.
+    unsafe { o(self_, desc, state, clear, riid, pp_res) }
+}
+
+unsafe extern "system" fn hk_dev_create_command_signature(
+    self_: *mut ID3D12Device,
+    desc: *const D3D12CommandSignatureDesc,
+    root_sig: *mut c_void,
+    riid: *const GUID,
+    pp_sig: *mut *mut c_void,
+) -> HRESULT {
+    // SAFETY: `self_` is a live `ID3D12Device`.
+    let Some(o) = (unsafe { orig_fn::<FnDevCreateCommandSignature>(&T_DEV_CREATE_COMMAND_SIGNATURE, self_ as *mut _) }) else {
+        return E_FAIL;
+    };
+    let has_mesh = desc_has_dispatch_mesh(desc);
+    // SAFETY: Forwards exact caller arguments to original COM method.
+    let hr = unsafe { o(self_, desc, root_sig, riid, pp_sig) };
+    if hr >= 0 && !pp_sig.is_null() {
+        // SAFETY: Succeeded and `pp_sig` is non-null.
+        let sig = unsafe { *pp_sig };
+        if !sig.is_null() {
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                // SAFETY: `sig` and `desc` are valid per caller contract.
+                unsafe { mh_emu::register_command_signature(sig, desc, root_sig, has_mesh) };
+            }));
+        }
+    }
+    hr
+}
+
+unsafe extern "system" fn hk_dev_create_pipeline_library(
+    self_: *mut ID3D12Device1,
+    blob: *const c_void,
+    len: usize,
+    riid: *const GUID,
+    pp_lib: *mut *mut c_void,
+) -> HRESULT {
+    // SAFETY: `self_` is a live `ID3D12Device1`.
+    let Some(o) = (unsafe { orig_fn::<FnDevCreatePipelineLibrary>(&T_DEV_CREATE_PIPELINE_LIBRARY, self_ as *mut _) }) else {
+        return E_FAIL;
+    };
+    // SAFETY: Forwards exact caller arguments to original method.
+    let hr = unsafe { o(self_, blob, len, riid, pp_lib) };
+    if hr >= 0 && !pp_lib.is_null() {
+        // SAFETY: Succeeded and `pp_lib` is non-null.
+        let lib = unsafe { *pp_lib };
+        if !lib.is_null() {
+            // SAFETY: `lib` is the newly created pipeline library.
+            unsafe { hook_pipeline_library(lib) };
+        }
+    }
+    hr
+}
+
+// ---------------------------------------------------------------------------
+// PipelineLibrary / PipelineLibrary1 hooks
+// ---------------------------------------------------------------------------
+unsafe extern "system" fn hk_pl_store_pipeline(
+    self_: *mut ID3D12PipelineLibrary,
+    name: *const u16,
+    pso: *mut c_void,
+) -> HRESULT {
+    // SAFETY: `self_` is a live `ID3D12PipelineLibrary`.
+    let Some(o) = (unsafe { orig_fn::<FnPlStorePipeline>(&T_PL_STORE_PIPELINE, self_ as *mut _) }) else {
+        return E_FAIL;
+    };
+    if !pso.is_null() && mh_emu::is_emu_pso(pso) {
+        return 0; // S_OK: omit stand-in PSOs from real pipeline libraries.
+    }
+    // SAFETY: Non-emulated PSO forwarded to original COM method.
+    unsafe { o(self_, name, pso) }
+}
+
+unsafe extern "system" fn hk_pl_load_graphics_pipeline(
+    self_: *mut ID3D12PipelineLibrary,
+    name: *const u16,
+    desc: *const c_void,
+    riid: *const GUID,
+    pp_pso: *mut *mut c_void,
+) -> HRESULT {
+    // SAFETY: `self_` is a live `ID3D12PipelineLibrary`.
+    let Some(o) = (unsafe { orig_fn::<FnPlLoadLegacy>(&T_PL_LOAD_GRAPHICS_PIPELINE, self_ as *mut _) }) else {
+        return E_FAIL;
+    };
+    // SAFETY: Passthrough to original COM method.
+    unsafe { o(self_, name, desc, riid, pp_pso) }
+}
+
+unsafe extern "system" fn hk_pl_load_compute_pipeline(
+    self_: *mut ID3D12PipelineLibrary,
+    name: *const u16,
+    desc: *const c_void,
+    riid: *const GUID,
+    pp_pso: *mut *mut c_void,
+) -> HRESULT {
+    // SAFETY: `self_` is a live `ID3D12PipelineLibrary`.
+    let Some(o) = (unsafe { orig_fn::<FnPlLoadLegacy>(&T_PL_LOAD_COMPUTE_PIPELINE, self_ as *mut _) }) else {
+        return E_FAIL;
+    };
+    // SAFETY: Passthrough to original COM method.
+    unsafe { o(self_, name, desc, riid, pp_pso) }
+}
+
+unsafe extern "system" fn hk_pl_load_pipeline(
+    self_: *mut ID3D12PipelineLibrary1,
+    name: *const u16,
+    desc: *const D3D12PipelineStateStreamDesc,
+    riid: *const GUID,
+    pp_pso: *mut *mut c_void,
+) -> HRESULT {
+    // SAFETY: `self_` is a live `ID3D12PipelineLibrary1`.
+    let Some(o) = (unsafe { orig_fn::<FnPlLoadPipeline>(&T_PL_LOAD_PIPELINE, self_ as *mut _) }) else {
+        return E_FAIL;
+    };
+    let intercepted = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        // SAFETY: `desc` is readable per caller contract.
+        let sv = unsafe { StreamView::parse(desc) };
+        if !sv.ok || sv.find(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_MS).is_none() {
+            return None;
+        }
+        let mut dev2_raw: *mut c_void = ptr::null_mut();
+        // SAFETY: `self_` inherits `ID3D12DeviceChild::GetDevice` as `base.base.get_device`.
+        let ghr = unsafe {
+            let vtbl = (*self_).vtbl;
+            if vtbl.is_null() {
+                E_FAIL
+            } else {
+                ((*vtbl).base.base.get_device)(
+                    self_ as *mut c_void,
+                    &IID_ID3D12_DEVICE2,
+                    &mut dev2_raw,
+                )
+            }
+        };
+        if ghr < 0 || dev2_raw.is_null() {
+            return Some(E_FAIL);
+        }
+        let eops = make_emu_device_ops();
+        // SAFETY: `dev2_raw` is a live `ID3D12Device2*` obtained via `GetDevice`.
+        let hr = unsafe {
+            mh_emu::handle_create_mesh_pipeline_state(
+                dev2_raw as *mut ID3D12Device2,
+                &sv,
+                riid,
+                pp_pso,
+                &eops,
+            )
+        };
+        // SAFETY: Release our temporary reference from `GetDevice`.
+        unsafe { release_raw(dev2_raw) };
+        Some(hr)
+    }));
+    if let Ok(Some(hr)) = intercepted {
+        return hr;
+    }
+    // SAFETY: Non-mesh stream forwarded to original COM method.
+    unsafe { o(self_, name, desc, riid, pp_pso) }
+}
+
+// ---------------------------------------------------------------------------
+// CommandQueue hooks
+// ---------------------------------------------------------------------------
+unsafe extern "system" fn hk_q_execute_command_lists(
+    self_: *mut ID3D12CommandQueue,
+    num: u32,
+    lists: *const *mut ID3D12CommandList,
+) {
+    // SAFETY: `self_` is a live `ID3D12CommandQueue`.
+    if let Some(o) = unsafe { orig_fn::<FnQExecuteCommandLists>(&T_Q_EXECUTE_COMMAND_LISTS, self_ as *mut _) } {
+        let handled = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            // SAFETY: Forwards exact caller arguments with unhooked `o`.
+            unsafe { mh_emu::handle_execute_command_lists(self_, num, lists, o) };
+        }));
+        if handled.is_err() {
+            // SAFETY: Fallback passthrough if unwind occurred.
+            unsafe { o(self_, num, lists) };
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// CommandList hooks (passthrough in Fase 3A; `DispatchMesh` safely skipped)
+// ---------------------------------------------------------------------------
+unsafe extern "system" fn hk_cl_close(self_: *mut ID3D12GraphicsCommandList) -> HRESULT {
+    // SAFETY: `self_` is a live command list.
+    let Some(o) = (unsafe { orig_fn::<FnClClose>(&T_CL_CLOSE, self_ as *mut _) }) else {
+        return E_FAIL;
+    };
+    // SAFETY: Passthrough to original COM method.
+    unsafe { o(self_) }
+}
+
+unsafe extern "system" fn hk_cl_reset(
+    self_: *mut ID3D12GraphicsCommandList,
+    alloc: *mut c_void,
+    init_pso: *mut c_void,
+) -> HRESULT {
+    // SAFETY: `self_` is a live command list.
+    let Some(o) = (unsafe { orig_fn::<FnClReset>(&T_CL_RESET, self_ as *mut _) }) else {
+        return E_FAIL;
+    };
+    // SAFETY: Forwards to original COM method.
+    let hr = unsafe { o(self_, alloc, init_pso) };
+    if hr >= 0 {
+        mh_emu::on_cl_reset(self_ as *mut c_void);
+        track::on_cmd_reset(self_ as usize, init_pso as usize);
+    }
+    hr
+}
+
+unsafe extern "system" fn hk_cl_clear_state(
+    self_: *mut ID3D12GraphicsCommandList,
+    init_pso: *mut c_void,
+) {
+    // SAFETY: `self_` is a live command list.
+    if let Some(o) = unsafe { orig_fn::<FnClClearState>(&T_CL_CLEAR_STATE, self_ as *mut _) } {
+        // SAFETY: Forwards to original COM method.
+        unsafe { o(self_, init_pso) };
+        track::on_cmd_clear_state(self_ as usize, init_pso as usize);
+    }
+}
+
+unsafe extern "system" fn hk_cl_draw_instanced(
+    self_: *mut ID3D12GraphicsCommandList,
+    verts: u32,
+    insts: u32,
+    start_v: u32,
+    start_i: u32,
+) {
+    if track::any_emu_active() {
+        // SAFETY: `self_` is a live hooked command list.
+        let ops = unsafe { make_emu_cl_ops(self_ as *mut c_void) };
+        // SAFETY: Restores game state if an emulated dispatch left emu state active.
+        unsafe { mh_emu::flush_emu_state_if_active(self_, &ops) };
+    }
+    // SAFETY: `self_` is a live command list.
+    if let Some(o) = unsafe { orig_fn::<FnClDrawInstanced>(&T_CL_DRAW_INSTANCED, self_ as *mut _) } {
+        // SAFETY: Forwards to original COM method.
+        unsafe { o(self_, verts, insts, start_v, start_i) };
+    }
+}
+
+unsafe extern "system" fn hk_cl_draw_indexed_instanced(
+    self_: *mut ID3D12GraphicsCommandList,
+    indices: u32,
+    insts: u32,
+    start_idx: u32,
+    base_v: i32,
+    start_inst: u32,
+) {
+    if track::any_emu_active() {
+        // SAFETY: `self_` is a live hooked command list.
+        let ops = unsafe { make_emu_cl_ops(self_ as *mut c_void) };
+        // SAFETY: Restores game state if an emulated dispatch left emu state active.
+        unsafe { mh_emu::flush_emu_state_if_active(self_, &ops) };
+    }
+    // SAFETY: `self_` is a live command list.
+    if let Some(o) =
+        unsafe { orig_fn::<FnClDrawIndexedInstanced>(&T_CL_DRAW_INDEXED_INSTANCED, self_ as *mut _) }
+    {
+        // SAFETY: Forwards to original COM method.
+        unsafe { o(self_, indices, insts, start_idx, base_v, start_inst) };
+    }
+}
+
+unsafe extern "system" fn hk_cl_dispatch(
+    self_: *mut ID3D12GraphicsCommandList,
+    x: u32,
+    y: u32,
+    z: u32,
+) {
+    if track::any_emu_active() {
+        // SAFETY: `self_` is a live hooked command list.
+        let ops = unsafe { make_emu_cl_ops(self_ as *mut c_void) };
+        // SAFETY: Restores game state if an emulated dispatch left emu state active.
+        unsafe { mh_emu::flush_emu_state_if_active(self_, &ops) };
+    }
+    // SAFETY: `self_` is a live command list.
+    if let Some(o) = unsafe { orig_fn::<FnClDispatch>(&T_CL_DISPATCH, self_ as *mut _) } {
+        // SAFETY: Forwards to original COM method.
+        unsafe { o(self_, x, y, z) };
+    }
+}
+
+unsafe extern "system" fn hk_cl_copy_buffer_region(
+    self_: *mut ID3D12GraphicsCommandList,
+    dst: *mut c_void,
+    dst_off: u64,
+    src: *mut c_void,
+    src_off: u64,
+    num_bytes: u64,
+) {
+    // SAFETY: `self_` is a live command list.
+    if let Some(o) =
+        unsafe { orig_fn::<FnClCopyBufferRegion>(&T_CL_COPY_BUFFER_REGION, self_ as *mut _) }
+    {
+        // SAFETY: Passthrough to original COM method.
+        unsafe { o(self_, dst, dst_off, src, src_off, num_bytes) };
+    }
+}
+
+unsafe extern "system" fn hk_cl_copy_texture_region(
+    self_: *mut ID3D12GraphicsCommandList,
+    dst: *const c_void,
+    dx: u32,
+    dy: u32,
+    dz: u32,
+    src: *const c_void,
+    src_box: *const c_void,
+) {
+    // SAFETY: `self_` is a live command list.
+    if let Some(o) =
+        unsafe { orig_fn::<FnClCopyTextureRegion>(&T_CL_COPY_TEXTURE_REGION, self_ as *mut _) }
+    {
+        // SAFETY: Passthrough to original COM method.
+        unsafe { o(self_, dst, dx, dy, dz, src, src_box) };
+    }
+}
+
+unsafe extern "system" fn hk_cl_copy_resource(
+    self_: *mut ID3D12GraphicsCommandList,
+    dst: *mut c_void,
+    src: *mut c_void,
+) {
+    // SAFETY: `self_` is a live command list.
+    if let Some(o) = unsafe { orig_fn::<FnClCopyResource>(&T_CL_COPY_RESOURCE, self_ as *mut _) } {
+        // SAFETY: Passthrough to original COM method.
+        unsafe { o(self_, dst, src) };
+    }
+}
+
+unsafe extern "system" fn hk_cl_ia_set_primitive_topology(
+    self_: *mut ID3D12GraphicsCommandList,
+    topo: D3D12PrimitiveTopology,
+) {
+    track::on_cmd_topology(self_ as usize, topo);
+    // SAFETY: `self_` is a live command list.
+    if let Some(o) = unsafe {
+        orig_fn::<FnClIaSetTopology>(&T_CL_IA_SET_PRIMITIVE_TOPOLOGY, self_ as *mut _)
+    } {
+        // SAFETY: Forwards to original COM method.
+        unsafe { o(self_, topo) };
+    }
+}
+
+unsafe extern "system" fn hk_cl_set_pipeline_state(
+    self_: *mut ID3D12GraphicsCommandList,
+    pso: *mut c_void,
+) {
+    track::on_cmd_set_pso(self_ as usize, pso as usize);
+    if !pso.is_null() && mh_emu::is_emu_pso(pso) {
+        return; // Stand-in PSOs are never bound directly on GPU.
+    }
+    // SAFETY: `self_` is a live command list.
+    if let Some(o) =
+        unsafe { orig_fn::<FnClSetPipelineState>(&T_CL_SET_PIPELINE_STATE, self_ as *mut _) }
+    {
+        // SAFETY: Forwards to original COM method.
+        unsafe { o(self_, pso) };
+    }
+}
+
+unsafe extern "system" fn hk_cl_resource_barrier(
+    self_: *mut ID3D12GraphicsCommandList,
+    num: u32,
+    barriers: *const D3D12ResourceBarrier,
+) {
+    // SAFETY: `self_` is a live command list.
+    if let Some(o) =
+        unsafe { orig_fn::<FnClResourceBarrier>(&T_CL_RESOURCE_BARRIER, self_ as *mut _) }
+    {
+        // SAFETY: Passthrough to original COM method.
+        unsafe { o(self_, num, barriers) };
+    }
+}
+
+unsafe extern "system" fn hk_cl_set_compute_rs(
+    self_: *mut ID3D12GraphicsCommandList,
+    rs: *mut c_void,
+) {
+    track::on_cmd_set_root_signature(self_ as usize, false, rs as usize);
+    // SAFETY: `self_` is a live command list.
+    if let Some(o) = unsafe { orig_fn::<FnClSetRootSig>(&T_CL_SET_COMPUTE_RS, self_ as *mut _) } {
+        // SAFETY: Forwards to original COM method.
+        unsafe { o(self_, rs) };
+    }
+}
+
+unsafe extern "system" fn hk_cl_set_graphics_rs(
+    self_: *mut ID3D12GraphicsCommandList,
+    rs: *mut c_void,
+) {
+    track::on_cmd_set_root_signature(self_ as usize, true, rs as usize);
+    // SAFETY: `self_` is a live command list.
+    if let Some(o) = unsafe { orig_fn::<FnClSetRootSig>(&T_CL_SET_GRAPHICS_RS, self_ as *mut _) } {
+        // SAFETY: Forwards to original COM method.
+        unsafe { o(self_, rs) };
+    }
+}
+
+unsafe extern "system" fn hk_c_set_table(
+    self_: *mut ID3D12GraphicsCommandList,
+    idx: u32,
+    desc: D3D12GpuDescriptorHandle,
+) {
+    track::on_cmd_root_table(self_ as usize, false, idx, desc.ptr);
+    // SAFETY: `self_` is a live command list.
+    if let Some(o) = unsafe { orig_fn::<FnClSetRootTable>(&T_CL_SET_ROOT[0], self_ as *mut _) } {
+        // SAFETY: Forwards to original COM method.
+        unsafe { o(self_, idx, desc) };
+    }
+}
+unsafe extern "system" fn hk_g_set_table(
+    self_: *mut ID3D12GraphicsCommandList,
+    idx: u32,
+    desc: D3D12GpuDescriptorHandle,
+) {
+    track::on_cmd_root_table(self_ as usize, true, idx, desc.ptr);
+    // SAFETY: `self_` is a live command list.
+    if let Some(o) = unsafe { orig_fn::<FnClSetRootTable>(&T_CL_SET_ROOT[1], self_ as *mut _) } {
+        // SAFETY: Forwards to original COM method.
+        unsafe { o(self_, idx, desc) };
+    }
+}
+unsafe extern "system" fn hk_c_set_c1(
+    self_: *mut ID3D12GraphicsCommandList,
+    idx: u32,
+    src: u32,
+    off: u32,
+) {
+    track::on_cmd_root_const1(self_ as usize, false, idx, src, off);
+    // SAFETY: `self_` is a live command list.
+    if let Some(o) = unsafe { orig_fn::<FnClSetRootConst1>(&T_CL_SET_ROOT[2], self_ as *mut _) } {
+        // SAFETY: Forwards to original COM method.
+        unsafe { o(self_, idx, src, off) };
+    }
+}
+unsafe extern "system" fn hk_g_set_c1(
+    self_: *mut ID3D12GraphicsCommandList,
+    idx: u32,
+    src: u32,
+    off: u32,
+) {
+    track::on_cmd_root_const1(self_ as usize, true, idx, src, off);
+    // SAFETY: `self_` is a live command list.
+    if let Some(o) = unsafe { orig_fn::<FnClSetRootConst1>(&T_CL_SET_ROOT[3], self_ as *mut _) } {
+        // SAFETY: Forwards to original COM method.
+        unsafe { o(self_, idx, src, off) };
+    }
+}
+unsafe extern "system" fn hk_c_set_cn(
+    self_: *mut ID3D12GraphicsCommandList,
+    idx: u32,
+    num: u32,
+    src: *const c_void,
+    off: u32,
+) {
+    if !src.is_null() && num > 0 {
+        // SAFETY: Caller guarantees `num` readable `u32` constants at `src`.
+        let vals = unsafe { core::slice::from_raw_parts(src as *const u32, num as usize) };
+        track::on_cmd_root_const_n(self_ as usize, false, idx, vals, off);
+    }
+    // SAFETY: `self_` is a live command list.
+    if let Some(o) = unsafe { orig_fn::<FnClSetRootConstN>(&T_CL_SET_ROOT[4], self_ as *mut _) } {
+        // SAFETY: Forwards to original COM method.
+        unsafe { o(self_, idx, num, src, off) };
+    }
+}
+unsafe extern "system" fn hk_g_set_cn(
+    self_: *mut ID3D12GraphicsCommandList,
+    idx: u32,
+    num: u32,
+    src: *const c_void,
+    off: u32,
+) {
+    if !src.is_null() && num > 0 {
+        // SAFETY: Caller guarantees `num` readable `u32` constants at `src`.
+        let vals = unsafe { core::slice::from_raw_parts(src as *const u32, num as usize) };
+        track::on_cmd_root_const_n(self_ as usize, true, idx, vals, off);
+    }
+    // SAFETY: `self_` is a live command list.
+    if let Some(o) = unsafe { orig_fn::<FnClSetRootConstN>(&T_CL_SET_ROOT[5], self_ as *mut _) } {
+        // SAFETY: Forwards to original COM method.
+        unsafe { o(self_, idx, num, src, off) };
+    }
+}
+unsafe extern "system" fn hk_c_set_cbv(
+    self_: *mut ID3D12GraphicsCommandList,
+    idx: u32,
+    va: D3D12GpuVirtualAddress,
+) {
+    track::on_cmd_root_va(self_ as usize, false, 0, idx, va);
+    // SAFETY: `self_` is a live command list.
+    if let Some(o) = unsafe { orig_fn::<FnClSetRootVa>(&T_CL_SET_ROOT[6], self_ as *mut _) } {
+        // SAFETY: Forwards to original COM method.
+        unsafe { o(self_, idx, va) };
+    }
+}
+unsafe extern "system" fn hk_g_set_cbv(
+    self_: *mut ID3D12GraphicsCommandList,
+    idx: u32,
+    va: D3D12GpuVirtualAddress,
+) {
+    track::on_cmd_root_va(self_ as usize, true, 0, idx, va);
+    // SAFETY: `self_` is a live command list.
+    if let Some(o) = unsafe { orig_fn::<FnClSetRootVa>(&T_CL_SET_ROOT[7], self_ as *mut _) } {
+        // SAFETY: Forwards to original COM method.
+        unsafe { o(self_, idx, va) };
+    }
+}
+unsafe extern "system" fn hk_c_set_srv(
+    self_: *mut ID3D12GraphicsCommandList,
+    idx: u32,
+    va: D3D12GpuVirtualAddress,
+) {
+    track::on_cmd_root_va(self_ as usize, false, 1, idx, va);
+    // SAFETY: `self_` is a live command list.
+    if let Some(o) = unsafe { orig_fn::<FnClSetRootVa>(&T_CL_SET_ROOT[8], self_ as *mut _) } {
+        // SAFETY: Forwards to original COM method.
+        unsafe { o(self_, idx, va) };
+    }
+}
+unsafe extern "system" fn hk_g_set_srv(
+    self_: *mut ID3D12GraphicsCommandList,
+    idx: u32,
+    va: D3D12GpuVirtualAddress,
+) {
+    track::on_cmd_root_va(self_ as usize, true, 1, idx, va);
+    // SAFETY: `self_` is a live command list.
+    if let Some(o) = unsafe { orig_fn::<FnClSetRootVa>(&T_CL_SET_ROOT[9], self_ as *mut _) } {
+        // SAFETY: Forwards to original COM method.
+        unsafe { o(self_, idx, va) };
+    }
+}
+unsafe extern "system" fn hk_c_set_uav(
+    self_: *mut ID3D12GraphicsCommandList,
+    idx: u32,
+    va: D3D12GpuVirtualAddress,
+) {
+    track::on_cmd_root_va(self_ as usize, false, 2, idx, va);
+    // SAFETY: `self_` is a live command list.
+    if let Some(o) = unsafe { orig_fn::<FnClSetRootVa>(&T_CL_SET_ROOT[10], self_ as *mut _) } {
+        // SAFETY: Forwards to original COM method.
+        unsafe { o(self_, idx, va) };
+    }
+}
+unsafe extern "system" fn hk_g_set_uav(
+    self_: *mut ID3D12GraphicsCommandList,
+    idx: u32,
+    va: D3D12GpuVirtualAddress,
+) {
+    track::on_cmd_root_va(self_ as usize, true, 2, idx, va);
+    // SAFETY: `self_` is a live command list.
+    if let Some(o) = unsafe { orig_fn::<FnClSetRootVa>(&T_CL_SET_ROOT[11], self_ as *mut _) } {
+        // SAFETY: Forwards to original COM method.
+        unsafe { o(self_, idx, va) };
+    }
+}
+
+unsafe extern "system" fn hk_cl_ia_set_index_buffer(
+    self_: *mut ID3D12GraphicsCommandList,
+    view: *const D3D12IndexBufferView,
+) {
+    let ib = if view.is_null() {
+        None
+    } else {
+        // SAFETY: Caller passes a valid `D3D12IndexBufferView*`.
+        Some(unsafe { *view })
+    };
+    track::on_cmd_index_buffer(self_ as usize, ib);
+    // SAFETY: `self_` is a live command list.
+    if let Some(o) =
+        unsafe { orig_fn::<FnClIaSetIndexBuffer>(&T_CL_IA_SET_INDEX_BUFFER, self_ as *mut _) }
+    {
+        // SAFETY: Forwards to original COM method.
+        unsafe { o(self_, view) };
+    }
+}
+
+unsafe extern "system" fn hk_cl_ia_set_vertex_buffers(
+    self_: *mut ID3D12GraphicsCommandList,
+    start: u32,
+    num: u32,
+    views: *const D3D12VertexBufferView,
+) {
+    if !views.is_null() && num > 0 {
+        // SAFETY: Caller guarantees `num` readable `D3D12VertexBufferView` entries.
+        let slice = unsafe { core::slice::from_raw_parts(views, num as usize) };
+        track::on_cmd_vertex_buffers(self_ as usize, start, slice);
+    }
+    // SAFETY: `self_` is a live command list.
+    if let Some(o) =
+        unsafe { orig_fn::<FnClIaSetVertexBuffers>(&T_CL_IA_SET_VERTEX_BUFFERS, self_ as *mut _) }
+    {
+        // SAFETY: Forwards to original COM method.
+        unsafe { o(self_, start, num, views) };
+    }
+}
+
+unsafe extern "system" fn hk_cl_clear_uav_uint(
+    self_: *mut ID3D12GraphicsCommandList,
+    gpu: D3D12GpuDescriptorHandle,
+    cpu: D3D12CpuDescriptorHandle,
+    res: *mut c_void,
+    values: *const [u32; 4],
+    num_rects: u32,
+    rects: *const D3D12Rect,
+) {
+    // SAFETY: `self_` is a live command list.
+    if let Some(o) = unsafe { orig_fn::<FnClClearUavUint>(&T_CL_CLEAR_UAV_UINT, self_ as *mut _) } {
+        // SAFETY: Passthrough to original COM method.
+        unsafe { o(self_, gpu, cpu, res, values, num_rects, rects) };
+    }
+}
+
+unsafe extern "system" fn hk_cl_clear_uav_float(
+    self_: *mut ID3D12GraphicsCommandList,
+    gpu: D3D12GpuDescriptorHandle,
+    cpu: D3D12CpuDescriptorHandle,
+    res: *mut c_void,
+    values: *const [f32; 4],
+    num_rects: u32,
+    rects: *const D3D12Rect,
+) {
+    // SAFETY: `self_` is a live command list.
+    if let Some(o) = unsafe { orig_fn::<FnClClearUavFloat>(&T_CL_CLEAR_UAV_FLOAT, self_ as *mut _) } {
+        // SAFETY: Passthrough to original COM method.
+        unsafe { o(self_, gpu, cpu, res, values, num_rects, rects) };
+    }
+}
+
+unsafe extern "system" fn hk_cl_execute_indirect(
+    self_: *mut ID3D12GraphicsCommandList,
+    sig: *mut c_void,
+    max_count: u32,
+    arg_buf: *mut c_void,
+    arg_off: u64,
+    cnt_buf: *mut c_void,
+    cnt_off: u64,
+) {
+    if !sig.is_null() && mh_emu::is_mesh_command_signature(sig) {
+        let mut emulated = false;
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            // SAFETY: `self_` is a live hooked command list.
+            let self6 = unsafe { qi_raw(self_ as *mut c_void, &IID_ID3D12_GRAPHICS_COMMAND_LIST6) };
+            if !self6.is_null() {
+                // SAFETY: `self6` is a live `ID3D12GraphicsCommandList6*`.
+                let ops = unsafe { make_emu_cl_ops(self6) };
+                // SAFETY: Arguments match `ExecuteIndirect` contract.
+                unsafe {
+                    emulated = mh_emu::handle_execute_indirect_mesh(
+                        self6 as *mut ID3D12GraphicsCommandList6,
+                        sig,
+                        max_count,
+                        arg_buf as *mut ID3D12Resource,
+                        arg_off,
+                        cnt_buf as *mut ID3D12Resource,
+                        cnt_off,
+                        &ops,
+                    );
+                }
+                // SAFETY: Release temporary QI reference.
+                unsafe { release_raw(self6) };
+            }
+        }));
+        mh_emu::cache::capture_dispatch_mesh(max_count, 1, 1, emulated, true);
+        return; // Never invoke native ExecuteIndirect(DISPATCH_MESH) on non-mesh GPUs.
+    }
+    if track::any_emu_active() {
+        // SAFETY: `self_` is a live hooked command list.
+        let ops = unsafe { make_emu_cl_ops(self_ as *mut c_void) };
+        // SAFETY: Restores game state if an emulated dispatch left emu state active.
+        unsafe { mh_emu::flush_emu_state_if_active(self_, &ops) };
+    }
+    // SAFETY: `self_` is a live command list.
+    if let Some(o) =
+        unsafe { orig_fn::<FnClExecuteIndirect>(&T_CL_EXECUTE_INDIRECT, self_ as *mut _) }
+    {
+        // SAFETY: Non-mesh `ExecuteIndirect` forwarded to original COM method.
+        unsafe { o(self_, sig, max_count, arg_buf, arg_off, cnt_buf, cnt_off) };
+    }
+}
+
+unsafe extern "system" fn hk_cl_dispatch_mesh(
+    self_: *mut ID3D12GraphicsCommandList6,
+    x: u32,
+    y: u32,
+    z: u32,
+) {
+    // Never call native `DispatchMesh` with a stand-in PSO.
+    let mut emulated = false;
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        // SAFETY: `self_` is a live hooked `ID3D12GraphicsCommandList6*`.
+        let ops = unsafe { make_emu_cl_ops(self_ as *mut c_void) };
+        // SAFETY: `self_` and `ops` are valid per contract.
+        unsafe {
+            emulated = mh_emu::handle_dispatch_mesh(self_, x, y, z, &ops);
+        }
+    }));
+    mh_emu::cache::capture_dispatch_mesh(x, y, z, emulated, false);
+}
+
+// ---------------------------------------------------------------------------
+// DeviceFactory & SDKConfiguration1 hooks
+// ---------------------------------------------------------------------------
+unsafe extern "system" fn hk_fac_create_device(
+    self_: *mut ID3D12DeviceFactory,
+    adapter: *mut IUnknown,
+    fl: D3DFeatureLevel,
+    riid: *const GUID,
+    pp_dev: *mut *mut c_void,
+) -> HRESULT {
+    // SAFETY: `self_` is a live `ID3D12DeviceFactory`.
+    let Some(o) = (unsafe { orig_fn::<FnFacCreateDevice>(&T_FAC_CREATE_DEVICE, self_ as *mut _) }) else {
+        return E_FAIL;
+    };
+    // SAFETY: Forwards exact caller arguments to original method.
+    let mut hr = unsafe { o(self_, adapter, fl, riid, pp_dev) };
+    if hr < 0 && fl == D3D_FEATURE_LEVEL_12_2 {
+        // SAFETY: Retry with feature level 12_1 if 12_2 is unavailable.
+        let hr121 = unsafe { o(self_, adapter, D3D_FEATURE_LEVEL_12_1, riid, pp_dev) };
+        if hr121 >= 0 {
+            hr = hr121;
+            set_spoof_12_2(true);
+        }
+    }
+    if hr >= 0 && !pp_dev.is_null() {
+        // SAFETY: Succeeded and `pp_dev` is non-null.
+        let dev = unsafe { *pp_dev };
+        if !dev.is_null() {
+            // SAFETY: `dev` is the newly created device.
+            unsafe { hook_device(dev) };
+        }
+    }
+    hr
+}
+
+unsafe extern "system" fn hk_sdk_create_device_factory(
+    self_: *mut ID3D12SDKConfiguration1,
+    sdk_version: u32,
+    sdk_path: *const u8,
+    riid: *const GUID,
+    pp_factory: *mut *mut c_void,
+) -> HRESULT {
+    // SAFETY: `self_` is a live `ID3D12SDKConfiguration1`.
+    let Some(o) =
+        (unsafe { orig_fn::<FnSdkCreateDeviceFactory>(&T_SDK_CREATE_DEVICE_FACTORY, self_ as *mut _) })
+    else {
+        return E_FAIL;
+    };
+    // SAFETY: Forwards exact caller arguments to original method.
+    let hr = unsafe { o(self_, sdk_version, sdk_path, riid, pp_factory) };
+    if hr >= 0 && !pp_factory.is_null() {
+        // SAFETY: Succeeded and `pp_factory` is non-null.
+        let fac = unsafe { *pp_factory };
+        if !fac.is_null() {
+            // SAFETY: `fac` is the newly created device factory.
+            unsafe { hook_factory(fac) };
+        }
+    }
+    hr
+}
