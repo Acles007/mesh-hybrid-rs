@@ -1,6 +1,6 @@
 ﻿#requires -Version 5.1
 <#
-run_hito3_benchmark.ps1 — Reproducible end-to-end benchmark for mesh-hybrid-rs Hito 3.
+run_hito3_benchmark.ps1 — Reproducible end-to-end benchmark for mesh-hybrid-rs (Hito 3 / Hito 4 / v0.8.0).
 
 Compares Rust (d3d12.dll + mesh_warmer.exe) vs C++ v0.8.0 vs MeshEmu 0.3.1-beta across 7 modes
 on the real host GPU without modifying refs/ or -CppRepoRoot:
@@ -208,7 +208,9 @@ function Get-DllExportCount {
     $out = & $DumpbinPath /exports $BinaryPath 2>$null
     $cnt = 0
     foreach ($ln in $out) {
-        if ($ln -match '^\s+\d+\s+[0-9A-F]+\s') { $cnt++ }
+        if ($ln -match '^\s+\d+\s+[0-9A-F]+\s+[0-9A-F]+\s+' -or $ln -match '^\s+\d+\s+[0-9A-F]+\s+\[NONAME\]') {
+            $cnt++
+        }
     }
     return $cnt
 }
@@ -315,7 +317,7 @@ function Merge-Env {
 # ---------------------------------------------------------------------------
 # 1) Validate inputs and prepare clean workspace
 # ---------------------------------------------------------------------------
-Write-Host '[1/8] Validando artefactos y preparando build\bench_hito3 ...'
+Write-Host "[1/8] Validando artefactos y preparando $OutDir ..."
 $RsProxyDll = Join-Path $RepoRoot 'target\release\d3d12.dll'
 $RsWarmerExe = Join-Path $RepoRoot 'target\release\mesh_warmer.exe'
 $CppBench = Join-Path $CppRepoRoot 'build\bench'
@@ -919,6 +921,42 @@ function Run-ColdSuite {
             if ([int]$cmp.big_pixels_gt2 -gt $st.MaxBig) { $st.MaxBig = [int]$cmp.big_pixels_gt2 }
         }
     }
+    # Dedicated 1-process telemetry probe for rs_prewarmed (timed repetitions above keep MESH_HYBRID_CAPTURE unset).
+    $rsPreSt = $store['rs_prewarmed']
+    $probeDir = $rsPreSt.Dir
+    $probeLogDir = Join-Path $probeDir 'logs\probe_cache'
+    if (Test-Path $probeLogDir) { Remove-Item -Recurse -Force $probeLogDir }
+    New-Item -ItemType Directory -Force -Path $probeLogDir | Out-Null
+    $probeRgba = Join-Path $probeDir 'probe_cache.rgba'
+    $probeEnv = @{
+        HARNESS_MS_GAME = '1'
+        HARNESS_WARMUP = '0'
+        HARNESS_GRID_X = '9'
+        HARNESS_GRID_Y = '9'
+        HARNESS_PSO_COUNT = [string]$PsoCount
+        MESH_HYBRID_CAPTURE = '1'
+        MESH_HYBRID_DUMP = $null
+        MESH_HYBRID_AUTO_FAST = $null
+        MESHEMU_NO_VS_MODE = $null
+        MESH_HYBRID_CACHE_DIR = Join-Path $probeDir 'cache\translated'
+        MESH_HYBRID_LOG_DIR = $probeLogDir
+        MESH_HYBRID_REGISTRY = Join-Path $probeDir 'logs\mesh_registry.bin'
+        MESH_HYBRID_NO_PSO_CACHE = $null
+        MESH_HYBRID_PSO_CACHE = Join-Path $probeDir 'cache\pso_cache.bin'
+        MESH_HYBRID_PIPELINE_LIB = Join-Path $probeDir 'cache\pipeline_lib.bin'
+    }
+    $probeRes = Invoke-ProcTimedOrThrow -FileName (Join-Path $probeDir 'bench_harness.exe') -ArgLine ('"{0}" gpu cold 1 "{1}"' -f (Join-Path $probeDir 'd3d12.dll'), $probeRgba) -WorkingDirectory $probeDir -EnvVars $probeEnv -LogPath (Join-Path $LogsDir "${SuiteName}_rs_prewarmed_probe.log")
+    $probeHj = Get-JsonFromLine -Text $probeRes.StdOut -What "$SuiteName rs_prewarmed probe"
+    Assert-True ([int]$probeHj.pso_count -eq $PsoCount) "$SuiteName rs_prewarmed probe pso_count=$($probeHj.pso_count)"
+    Assert-True ([int]$probeHj.covered_pixels -eq 51044) "$SuiteName rs_prewarmed probe covered=$($probeHj.covered_pixels)"
+    $probeFailed = @(Get-ChildItem (Join-Path $probeLogDir 'failed') -File -ErrorAction SilentlyContinue)
+    Assert-True ($probeFailed.Count -eq 0) "$SuiteName rs_prewarmed probe has failed files"
+    $probeCap = Get-CaptureSummary -Path (Join-Path $probeLogDir 'capture.jsonl')
+    Assert-True ($probeCap.loaded_pipeline_lib -or $probeCap.loaded_pso_cache) "$SuiteName rs_prewarmed probe did not load pipeline_lib or pso_cache"
+    Assert-True ($probeCap.hit_count -ge ($PsoCount * 2)) "$SuiteName rs_prewarmed probe hits=$($probeCap.hit_count) < $($PsoCount * 2)"
+    Assert-True ($probeCap.rejected_count -eq 0 -and $probeCap.ignored_count -eq 0) "$SuiteName rs_prewarmed probe rej=$($probeCap.rejected_count) ign=$($probeCap.ignored_count)"
+    Write-Host ("        [probe] rs_prewarmed: loaded_lib={0} loaded_pc={1} hits={2} (lib={3} pc={4}) rej={5} ign={6}" -f $probeCap.loaded_pipeline_lib, $probeCap.loaded_pso_cache, $probeCap.hit_count, $probeCap.hit_pipeline_lib, $probeCap.hit_pso_cache, $probeCap.rejected_count, $probeCap.ignored_count)
+
     $configsOut = [ordered]@{}
     $baseMe = (Get-Stats ([double[]]$store['meshemu_cold'].PsoMs.ToArray())).median
     $baseCppPre = (Get-Stats ([double[]]$store['cpp_prewarmed'].PsoMs.ToArray())).median
@@ -926,6 +964,16 @@ function Run-ColdSuite {
     foreach ($sp in $specs) {
         $st = $store[$sp.Name]
         $pSt = Get-Stats ([double[]]$st.PsoMs.ToArray())
+        $cacheObj = [ordered]@{ total_hits = $st.Hits; total_rejected = $st.Rej; total_ignored = $st.Ign }
+        if ($sp.Name -eq 'rs_prewarmed') {
+            $cacheObj['probe_loaded_pipeline_lib'] = $probeCap.loaded_pipeline_lib
+            $cacheObj['probe_loaded_pso_cache'] = $probeCap.loaded_pso_cache
+            $cacheObj['probe_hits'] = $probeCap.hit_count
+            $cacheObj['probe_pipeline_lib_hits'] = $probeCap.hit_pipeline_lib
+            $cacheObj['probe_pso_cache_hits'] = $probeCap.hit_pso_cache
+            $cacheObj['probe_rejected'] = $probeCap.rejected_count
+            $cacheObj['probe_ignored'] = $probeCap.ignored_count
+        }
         $configsOut[$sp.Name] = [ordered]@{
             label = $sp.Label
             pso_create_ms = $pSt
@@ -937,7 +985,7 @@ function Run-ColdSuite {
             delta_vs_meshemu_cold_pct = [Math]::Round(($pSt.median - $baseMe) / $baseMe * 100.0, 2)
             delta_vs_cpp_prewarmed_pct = [Math]::Round(($pSt.median - $baseCppPre) / $baseCppPre * 100.0, 2)
             delta_vs_rs_cold_pct = [Math]::Round(($pSt.median - $baseRsCold) / $baseRsCold * 100.0, 2)
-            cache = [ordered]@{ total_hits = $st.Hits; total_rejected = $st.Rej; total_ignored = $st.Ign }
+            cache = $cacheObj
             pixel_match = [ordered]@{ pass_all = $true; max_channel_delta = $st.MaxDelta; big_pixels_gt2_max = $st.MaxBig; hashes = @($st.Hashes | Select-Object -Unique) }
         }
         Write-Host ("        {0,-17} pso_med={1,7:F3} ms (per={2,6:F3}) rep1={3,7:F3} ms gpu={4,6:F3} ms" -f $sp.Name, $pSt.median, (Get-Stats ([double[]]$st.PerPsoMs.ToArray())).median, $st.Rep1, (Get-Stats ([double[]]$st.GpuMs.ToArray())).median)
@@ -954,9 +1002,9 @@ $resCold16 = Run-ColdSuite -SuiteName 'ColdStartHeavy' -PsoCount 16 -NumRepeats 
 # ---------------------------------------------------------------------------
 Write-Host '[8/8] Escribiendo results.json, results_sanitized.json y summary.txt ...'
 $results = [ordered]@{
-    schema = 'mesh-hybrid-rs-bench-hito3-v1'
-    milestone = 'Hito 3'
-    version = '0.8.0-alpha.2'
+    schema = 'mesh-hybrid-rs-bench-v080'
+    milestone = 'Hito 4'
+    version = '0.8.0'
     generated_at_utc = (Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ')
     sanitized = $false
     host = [ordered]@{
@@ -993,7 +1041,7 @@ $sanJson = Sanitize-Text -Text ($sanObj | ConvertTo-Json -Depth 20)
 Write-Utf8File -Path $sanPath -Text $sanJson
 
 $lines = New-Object System.Collections.Generic.List[string]
-$lines.Add('=== mesh-hybrid-rs Hito 3 Full Benchmark Summary ===')
+$lines.Add('=== mesh-hybrid-rs v0.8.0 (Hito 4) Full Benchmark Summary ===')
 $lines.Add(("UTC: {0} | GPU: {1} (MeshShaderTier={2}, SM={3}) | CPUs: {4} | Agility: {5}" -f $results.generated_at_utc, $gpuCaps.adapter_name, $gpuCaps.MeshShaderTier, $gpuCaps.HighestShaderModel, [Environment]::ProcessorCount, $agilityVer))
 $lines.Add(("d3d12.dll: Rust={0} B (exports={1}) | C++={2} B (exports={3}) | MeshEmu={4} B" -f $binInfo.rust_d3d12_dll.bytes, $binInfo.rust_d3d12_dll.export_count, $binInfo.cpp_d3d12_dll.bytes, $binInfo.cpp_d3d12_dll.export_count, $binInfo.meshemu_d3d12_dll.bytes))
 $lines.Add(("Rust d3d12.dll imports: {0}" -f ($binInfo.rust_d3d12_dll.imports -join ', ')))

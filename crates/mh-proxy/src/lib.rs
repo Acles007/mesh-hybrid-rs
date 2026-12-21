@@ -148,15 +148,15 @@ fn ensure_real_loaded(init_emu: bool) -> Option<&'static RealD3D12> {
 }
 
 // ---------------------------------------------------------------------------
-// Locally intercepted exports (referenced by `d3d12.def`)
+// Locally intercepted exports (referenced by `d3d12.def` via non-dllexport
+// COFF `.global` thunks so `rustc` does not auto-export internal symbols)
 // ---------------------------------------------------------------------------
 
 /// Proxy export for `D3D12CreateDevice` (`@101`).
 ///
 /// # Safety
 /// Caller must pass valid COM pointers per the `D3D12CreateDevice` contract.
-#[no_mangle]
-pub unsafe extern "system" fn Proxy_D3D12CreateDevice(
+unsafe extern "system" fn proxy_d3d12_create_device(
     p_adapter: *mut IUnknown,
     minimum_feature_level: D3DFeatureLevel,
     riid: *const GUID,
@@ -193,8 +193,7 @@ pub unsafe extern "system" fn Proxy_D3D12CreateDevice(
 ///
 /// # Safety
 /// Caller must pass valid GUID and output pointers per the `D3D12GetInterface` contract.
-#[no_mangle]
-pub unsafe extern "system" fn Proxy_D3D12GetInterface(
+unsafe extern "system" fn proxy_d3d12_get_interface(
     rclsid: *const GUID,
     riid: *const GUID,
     ppv_debug: *mut *mut c_void,
@@ -231,8 +230,7 @@ pub unsafe extern "system" fn Proxy_D3D12GetInterface(
 ///
 /// # Safety
 /// Caller must pass valid descriptor and blob output pointers.
-#[no_mangle]
-pub unsafe extern "system" fn Proxy_D3D12SerializeRootSignature(
+unsafe extern "system" fn proxy_d3d12_serialize_root_signature(
     p_root_signature: *const c_void,
     version: D3DRootSignatureVersion,
     pp_blob: *mut *mut ID3DBlob,
@@ -252,8 +250,7 @@ pub unsafe extern "system" fn Proxy_D3D12SerializeRootSignature(
 ///
 /// # Safety
 /// Caller must pass valid descriptor and blob output pointers.
-#[no_mangle]
-pub unsafe extern "system" fn Proxy_D3D12SerializeVersionedRootSignature(
+unsafe extern "system" fn proxy_d3d12_serialize_versioned_root_signature(
     p_root_signature: *const c_void,
     pp_blob: *mut *mut ID3DBlob,
     pp_error_blob: *mut *mut ID3DBlob,
@@ -272,8 +269,7 @@ pub unsafe extern "system" fn Proxy_D3D12SerializeVersionedRootSignature(
 ///
 /// # Safety
 /// Invoked by the Windows OS loader with a valid `HINSTANCE` for this DLL.
-#[no_mangle]
-pub unsafe extern "system" fn DllMain(
+unsafe extern "system" fn dll_main(
     module: HINSTANCE,
     reason: u32,
     _reserved: *mut c_void,
@@ -288,3 +284,27 @@ pub unsafe extern "system" fn DllMain(
     }
     TRUE
 }
+
+#[cfg(target_arch = "x86_64")]
+core::arch::global_asm!(
+    ".global Proxy_D3D12CreateDevice",
+    "Proxy_D3D12CreateDevice:",
+    "    jmp {create_device}",
+    ".global Proxy_D3D12GetInterface",
+    "Proxy_D3D12GetInterface:",
+    "    jmp {get_interface}",
+    ".global Proxy_D3D12SerializeRootSignature",
+    "Proxy_D3D12SerializeRootSignature:",
+    "    jmp {serialize_rs}",
+    ".global Proxy_D3D12SerializeVersionedRootSignature",
+    "Proxy_D3D12SerializeVersionedRootSignature:",
+    "    jmp {serialize_vrs}",
+    ".global DllMain",
+    "DllMain:",
+    "    jmp {dll_main}",
+    create_device = sym proxy_d3d12_create_device,
+    get_interface = sym proxy_d3d12_get_interface,
+    serialize_rs = sym proxy_d3d12_serialize_root_signature,
+    serialize_vrs = sym proxy_d3d12_serialize_versioned_root_signature,
+    dll_main = sym dll_main,
+);

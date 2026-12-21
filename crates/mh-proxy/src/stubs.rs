@@ -14,30 +14,27 @@ use mh_d3d12_raw::{RealD3D12, HRESULT};
 
 /// Fallback target returning `E_NOTIMPL` in `rax` when an export is missing or
 /// non-executable in the loaded runtime `d3d12.dll`.
-#[no_mangle]
-pub extern "system" fn mh_not_here() -> HRESULT {
+extern "system" fn mh_not_here() -> HRESULT {
     E_NOTIMPL
 }
 
 macro_rules! define_stubs {
     ($($name:ident => $real_sym:ident),* $(,)?) => {
         $(
-            #[no_mangle]
             #[allow(non_upper_case_globals)]
-            pub static $real_sym: AtomicPtr<c_void> =
+            static $real_sym: AtomicPtr<c_void> =
                 AtomicPtr::new(mh_not_here as *const () as *mut c_void);
-        )*
 
-        #[cfg(target_arch = "x86_64")]
-        core::arch::global_asm!(
-            $(
+            #[cfg(target_arch = "x86_64")]
+            core::arch::global_asm!(
                 concat!(
                     ".global stub_", stringify!($name), "\n",
                     "stub_", stringify!($name), ":\n",
-                    "    jmp qword ptr [rip + ", stringify!($real_sym), "]\n"
+                    "    jmp qword ptr [rip + {slot}]\n"
                 ),
-            )*
-        );
+                slot = sym $real_sym,
+            );
+        )*
     };
 }
 

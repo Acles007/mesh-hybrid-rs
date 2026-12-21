@@ -383,19 +383,6 @@ fn run_warm(raw_args: &[String], opts: &WarmerOptions) -> i32 {
 
     apply_process_priority(opts.priority, &mut report, opts.quiet);
 
-    // `--prepare` depends on proxy capture.jsonl (Hito 3); fail explicitly.
-    if opts.prepare {
-        report.fatal_error = "prepare_requires_proxy_capture_hito3".to_string();
-        report.fatal_hresult = format!("0x{:08x}", HR_FAIL as u32);
-        if !opts.quiet {
-            eprintln!(
-                "mesh_warmer: --prepare requires proxy capture.jsonl (implemented in Hito 3); \
-                 use --cache/--cache-root, --pso-cache, --pipeline-lib, --target-exe, and --jobs instead"
-            );
-        }
-        return finish_report(t_start, &report_path, &mut report, opts.quiet, 1);
-    }
-
     let registry_exists = Path::new(&registry_path).is_file();
     let table = match if registry_path.is_empty() {
         Err(mh_abi::registry::RegistryError("empty registry path".to_string()))
@@ -448,6 +435,40 @@ fn run_warm(raw_args: &[String], opts: &WarmerOptions) -> i32 {
             return finish_report(t_start, &report_path, &mut report, opts.quiet, 1);
         }
     };
+
+    if opts.prepare {
+        let po = mh_warmer::prepare::run_prepare(
+            Path::new(&log_dir),
+            Path::new(&cache_root),
+            Path::new(&failed_dir),
+            &shader_dirs,
+            &table,
+        );
+        report.prepare_converted = po.converted;
+        report.prepare_failed = po.failed;
+        report.psos_total = po.converted + po.failed;
+        report.psos_compiled = po.converted;
+        report.psos_failed = po.failed;
+        report.failed.extend(po.failed_entries);
+        if po.fatal {
+            report.fatal_error = po.fatal_error;
+            report.fatal_hresult = format!("0x{:08x}", po.fatal_hresult as u32);
+            if !opts.quiet {
+                eprintln!("mesh_warmer: prepare failed: {}", report.fatal_error);
+            }
+            return finish_report(t_start, &report_path, &mut report, opts.quiet, po.exit_code);
+        }
+        if po.converted == 0 && po.failed == 0 {
+            report.warning = "no_bundles".to_string();
+        }
+        if !opts.quiet {
+            println!(
+                "mesh_warmer: prepare log_dir={log_dir} cache_root={cache_root} converted={} failed={}",
+                po.converted, po.failed
+            );
+        }
+        return finish_report(t_start, &report_path, &mut report, opts.quiet, po.exit_code);
+    }
 
     // Discover & load translated bundles in parallel with `rayon`, preserving deterministic order.
     let discovered = discover_bundles(&cache_root, CONVERT_ABI_CURRENT);

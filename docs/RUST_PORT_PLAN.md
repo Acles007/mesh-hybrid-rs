@@ -58,7 +58,9 @@ Port idiomático en Rust de `mesh-hybrid` C++ v0.8.0 (referencia de solo lectura
 
 - **Benchmark Hito 3 (`v0.8.0-alpha.2`, 7 modos):** ver [`docs/BENCHMARK_HITO3.md`](BENCHMARK_HITO3.md) y [`docs/benchmark_hito3_results.json`](benchmark_hito3_results.json).
 
-### Hito 4 — Afinamiento y optimizaciones
-- Reducir overhead CPU en `Indirect`/`IndirectLarge` (~2.2 µs Rust vs ~1.85 µs C++).
-- Ocultar símbolos internos `#[no_mangle]` (`real_*`, etc.) para dejar exactamente 70 exports en `d3d12.dll`.
-- Conectar `mh-warmer --prepare` con `capture.jsonl` del proxy y añadir contadores de hits de `pipeline_lib.bin` en `mh-emu`.
+### Hito 4 — Cierre de producción y release estable `v0.8.0` ✅
+- **Tabla exacta de 70 exports en `d3d12.dll`:** eliminados `#[no_mangle]`/`pub` de `mh_not_here`, `real_*`, `Proxy_*` y `DllMain`, reemplazados por thunks `global_asm!` con operandos `sym`. `dumpbin /exports` confirma **69 nombres + `@99 [NONAME]` = 70 exports exactos** (0 internos expuestos).
+- **`mh-warmer --prepare` de extremo a extremo:** `mh-emu::cache` emite `capture.jsonl` con `ms_hash`/`ps_hash`/`as_hash`/`root_sig_hash`, sidecars en `logs/shaders/` y `logs/rs/`, y trazas `emu: pipeline_lib`/`pso_cache` (`cargado`/`hit`/`rechazado`). `crates/mh-warmer/src/prepare.rs` reemplaza el stub con códigos deterministas (`0` OK, `1` `capture_missing`, `3` corrupto/sidecar ausente) y test E2E `prepare_from_capture_and_warm_on_gpu` **PASS**.
+- **Micro-optimización CPU en `ExecuteIndirect`:** eliminados `QI(CL6)/Release`, doble búsqueda en `sig_map`, 20 lookups en `SlotTab` (`EmuClOps` cacheado por vtable), `GetDevice()`/`dev_map` por dispatch (`ClState.emu_device_slot`) y alloc de `Vec<RootParamSigInfo>`. El gap CPU frente a `cpp_fast` en `Indirect`/`IndirectLarge` bajó de **+19.5 % / +19.4 %** a **+5.1 % / +4.9 %** (manteniendo 100 % de validación de 64 args y paridad de píxeles).
+- **API pública y doc-tests:** re-exports limpios en `mh-abi`, `mh-dxil` y `mh-emu`; doc-tests compilables y verificados en `mh-abi` y `mh-dxil`.
+- **Auditoría `v0.8.0`:** `cargo check`, `cargo test` (incl. doc-tests), `cargo clippy --all-targets -- -D warnings` (0 warnings), `dumpbin /imports` (0 prohibidos), `dumpbin /exports` (70 exactos), **4/4 samples oficiales** (`skip=0`, `failedFiles=0`) y benchmark completo en [`docs/BENCHMARK.md`](BENCHMARK.md) + [`docs/benchmark_results.json`](benchmark_results.json).

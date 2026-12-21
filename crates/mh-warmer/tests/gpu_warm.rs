@@ -792,10 +792,14 @@ fn cli_target_exe_staging_and_prepare_error() {
         stage_dir.display()
     );
 
-    // --prepare returns explicit error with exit code 1.
+    // --prepare with missing capture.jsonl returns explicit error (exit code 1).
     let prep = Command::new(bin)
         .args([
             "--prepare",
+            "--registry",
+            &reg_path.to_string_lossy(),
+            "--cache",
+            &cache_root.to_string_lossy(),
             "--log-dir",
             &log_dir.to_string_lossy(),
             "--report",
@@ -805,7 +809,191 @@ fn cli_target_exe_staging_and_prepare_error() {
         .expect("spawn mesh_warmer.exe --prepare");
     assert_eq!(prep.status.code(), Some(1));
     let prep_report = fs::read_to_string(&report_path).unwrap();
-    assert!(prep_report.contains("\"fatal_error\":\"prepare_requires_proxy_capture_hito3\""));
+    assert!(
+        prep_report.contains("\"fatal_error\":\"capture_missing\""),
+        "unexpected report: {prep_report}"
+    );
+
+    // --prepare with corrupt line / missing sidecar returns deterministic exit code 3.
+    let bad_capture = concat!(
+        "not json at all\n",
+        "{\"type\":\"pso\",\"ms_hash\":\"deadbeefcafebabe\",\"ps_hash\":\"\",\"as_hash\":\"\",\"root_sig_hash\":\"0000000000000000\"}\n"
+    );
+    fs::write(log_dir.join("capture.jsonl"), bad_capture).unwrap();
+    let prep_bad = Command::new(bin)
+        .args([
+            "--prepare",
+            "--registry",
+            &reg_path.to_string_lossy(),
+            "--cache",
+            &cache_root.to_string_lossy(),
+            "--log-dir",
+            &log_dir.to_string_lossy(),
+            "--report",
+            &report_path.to_string_lossy(),
+        ])
+        .output()
+        .expect("spawn mesh_warmer.exe --prepare (corrupt)");
+    assert_eq!(prep_bad.status.code(), Some(3));
+    let bad_report = fs::read_to_string(&report_path).unwrap();
+    assert!(
+        bad_report.contains("\"prepare_failed\":2"),
+        "unexpected bad report: {bad_report}"
+    );
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn prepare_from_capture_and_warm_on_gpu() {
+    let Ok(dxc) = DxcSession::discover() else {
+        eprintln!("skip prepare_from_capture_and_warm_on_gpu: dxcompiler.dll not available");
+        return;
+    };
+    let bin = Path::new(env!("CARGO_BIN_EXE_mesh_warmer"));
+    let root = temp_dir("prepare_e2e");
+    let log_dir = root.join("logs");
+    let shaders_dir = log_dir.join("shaders");
+    let rs_dir = log_dir.join("rs");
+    let cache_root = root.join("cache").join("translated");
+    let reg_path = log_dir.join("mesh_registry.bin");
+    let report_path = log_dir.join("warmer_report.json");
+    let pso_cache_path = root.join("cache").join("pso_cache.bin");
+    let pipeline_lib_path = root.join("cache").join("pipeline_lib.bin");
+    fs::create_dir_all(&shaders_dir).unwrap();
+    fs::create_dir_all(&rs_dir).unwrap();
+    fs::create_dir_all(&cache_root).unwrap();
+
+    let ms_dxil = dxc.compile_hlsl(SYNTH_MS, "ms_6_5", "main").expect("compile SYNTH_MS");
+    let ps_dxil = dxc.compile_hlsl(SYNTH_PS, "ps_6_5", "main").expect("compile SYNTH_PS");
+    let rs_bytes = serialize_minimal_rs(&RealD3D12::load(ptr::null_mut()).expect("load d3d12"))
+        .expect("serialize rs");
+    let ms_hash = sha256_u64(&ms_dxil);
+    let ps_hash = sha256_u64(&ps_dxil);
+    let rs_hash = sha256_u64(&rs_bytes);
+
+    let ms_meta = mh_dxil::extract_ms_meta_from_dxbc(&ms_dxil).expect("extract ms meta");
+    let layout_hash = compute_layout_hash(&LayoutKey {
+        layout_version: 1,
+        convert_abi: CONVERT_ABI_CURRENT,
+        dxil_ms_hash: ms_hash,
+        dxil_ps_hash: ps_hash,
+        dxil_as_hash: 0,
+        root_sig_hash: rs_hash,
+        numthreads_x: ms_meta.numthreads_x,
+        numthreads_y: ms_meta.numthreads_y,
+        numthreads_z: ms_meta.numthreads_z,
+        shader_max_verts: ms_meta.shader_max_verts,
+        shader_max_prims: ms_meta.shader_max_prims,
+        output_topology: ms_meta.output_topology,
+        policy: 0,
+    })
+    .expect("layout_hash");
+
+    // Write sidecars matching proxy capture format.
+    fs::write(shaders_dir.join(format!("{ms_hash:016x}.ms.dxil")), &ms_dxil).unwrap();
+    fs::write(shaders_dir.join(format!("{ps_hash:016x}.ps.dxil")), &ps_dxil).unwrap();
+    fs::write(rs_dir.join(format!("{rs_hash:016x}.orig.bin")), &rs_bytes).unwrap();
+    let capture_line = format!(
+        "{{\"type\":\"pso\",\"layout_hash\":\"{layout_hash:016x}\",\"ms_hash\":\"{ms_hash:016x}\",\"ps_hash\":\"{ps_hash:016x}\",\"as_hash\":\"\",\"root_sig_hash\":\"{rs_hash:016x}\",\"has_as\":false,\"is_line\":false,\"ok\":true}}\n"
+    );
+    fs::write(log_dir.join("capture.jsonl"), capture_line).unwrap();
+
+    // Write minimal ABI 11 registry containing this layout_hash.
+    let mut entry = MregEntry {
+        identity: MregIdentity {
+            mesh_group_id: 1,
+            layout_hash,
+            dxil_ms_hash: ms_hash,
+            dxil_ps_hash: ps_hash,
+            dxil_as_hash: 0,
+            root_sig_hash: rs_hash,
+            asset_hash: 0,
+        },
+        ..Default::default()
+    };
+    entry.geometry.numthreads_x = ms_meta.numthreads_x;
+    entry.geometry.numthreads_y = ms_meta.numthreads_y;
+    entry.geometry.numthreads_z = ms_meta.numthreads_z;
+    entry.geometry.shader_max_verts = ms_meta.shader_max_verts;
+    entry.geometry.shader_max_prims = ms_meta.shader_max_prims;
+    entry.geometry.output_topology = ms_meta.output_topology;
+    entry.geometry.index_size = 4;
+    entry.geometry.unique_vertex_index_size = 4;
+    entry.classify.classification = MregClassification::StaticFastPath as u32;
+    entry.classify.convert_abi = CONVERT_ABI_CURRENT;
+    let reg_bytes = RegistryTable::build_bytes(&[RegistryEntrySpec::new(entry)]).unwrap();
+    fs::write(&reg_path, reg_bytes).unwrap();
+
+    // 1. Run `mesh_warmer.exe --prepare`
+    let prep = Command::new(bin)
+        .args([
+            "--prepare",
+            "--registry",
+            &reg_path.to_string_lossy(),
+            "--cache",
+            &cache_root.to_string_lossy(),
+            "--log-dir",
+            &log_dir.to_string_lossy(),
+            "--report",
+            &report_path.to_string_lossy(),
+        ])
+        .output()
+        .expect("spawn mesh_warmer.exe --prepare (valid)");
+    assert_eq!(
+        prep.status.code(),
+        Some(0),
+        "stdout={} stderr={}",
+        String::from_utf8_lossy(&prep.stdout),
+        String::from_utf8_lossy(&prep.stderr)
+    );
+    let prep_report = fs::read_to_string(&report_path).unwrap();
+    assert!(
+        prep_report.contains("\"prepare_converted\":1")
+            && prep_report.contains("\"prepare_failed\":0"),
+        "unexpected prepare report: {prep_report}"
+    );
+    let loaded = load_bundle(&cache_root, layout_hash).expect("prepared bundle must be valid");
+    assert!(!loaded.fallback_cs.is_empty() && !loaded.fallback_vs.is_empty());
+
+    // 2. Run `mesh_warmer.exe` to compile pso_cache.bin v2 + pipeline_lib.bin (MHPL v1)
+    let warm = Command::new(bin)
+        .args([
+            "--registry",
+            &reg_path.to_string_lossy(),
+            "--cache",
+            &cache_root.to_string_lossy(),
+            "--log-dir",
+            &log_dir.to_string_lossy(),
+            "--rs-dir",
+            &rs_dir.to_string_lossy(),
+            "--shaders-dir",
+            &shaders_dir.to_string_lossy(),
+            "--pso-cache",
+            &pso_cache_path.to_string_lossy(),
+            "--pipeline-lib",
+            &pipeline_lib_path.to_string_lossy(),
+            "--report",
+            &report_path.to_string_lossy(),
+        ])
+        .output()
+        .expect("spawn mesh_warmer.exe (warm after prepare)");
+    assert_eq!(
+        warm.status.code(),
+        Some(0),
+        "stdout={} stderr={}",
+        String::from_utf8_lossy(&warm.stdout),
+        String::from_utf8_lossy(&warm.stderr)
+    );
+    let warm_report = fs::read_to_string(&report_path).unwrap();
+    assert!(
+        warm_report.contains("\"psos_failed\":0")
+            && warm_report.contains("\"pso_cache_written\":true")
+            && warm_report.contains("\"pipeline_lib_written\":true"),
+        "unexpected warm report: {warm_report}"
+    );
+    assert!(pso_cache_path.is_file());
+    assert!(pipeline_lib_path.is_file());
 
     let _ = fs::remove_dir_all(&root);
 }

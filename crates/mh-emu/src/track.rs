@@ -66,6 +66,9 @@ pub struct ClState {
 
     // Device & upload ring slot reservation state
     pub emu_device: usize,
+    /// Cached leaked `*const EmuDeviceSlot` address so hot dispatches skip
+    /// `ID3D12DeviceChild::GetDevice` and `dev_map()` locking.
+    pub emu_device_slot: usize,
     pub emu_upload_slots: Vec<UploadSlotRef>,
     pub emu_scratch_state_after: D3D12ResourceStates,
     pub emu_scratch_recorded: bool,
@@ -111,6 +114,7 @@ impl ClState {
             gfx: BindState::default(),
             cmp: BindState::default(),
             emu_device: 0,
+            emu_device_slot: 0,
             emu_upload_slots: Vec::new(),
             emu_scratch_state_after: D3D12_RESOURCE_STATE_COMMON,
             emu_scratch_recorded: false,

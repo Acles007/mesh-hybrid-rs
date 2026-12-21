@@ -14,7 +14,7 @@ use core::mem::size_of;
 use core::ptr;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Mutex, OnceLock, RwLock};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
 use mh_abi::hash::{compute_layout_hash, fnv1a64, sha256_u64, LayoutKey, LAYOUT_POLICY_NEEDS_LOWER16};
 use mh_abi::pipeline_lib::make_pipeline_key;
@@ -81,8 +81,8 @@ use mh_dxil::meta::{
 use crate::cache::{
     auto_fast_enabled, cached_bundle_exists, capture_log, capture_pso, convert_or_load_bundle,
     get_paths, get_pipeline_library_ptr, get_pso_cache_state, global_registry,
-    init_pso_cache_locked, lookup_cached_pso, lower_ps_if_needed, write_failure_json,
-    write_gfx_state_sidecar_if_missing, ConvertBundleRequest,
+    init_pso_cache_locked, lookup_cached_pso, lower_ps_if_needed, queue_shader_sidecar,
+    write_failure_json, write_gfx_state_sidecar_if_missing, ConvertBundleRequest,
 };
 use crate::logic::{
     analyze_command_signature, choose_variant_for_pso, compute_chunk_dims,
@@ -323,6 +323,7 @@ struct EmuPso {
     gfx_rs: *mut ID3D12RootSignature,
     compute_rs: *mut ID3D12RootSignature,
     rs_params: Vec<RsParamLayout>,
+    rs_param_sig_info: Vec<RootParamSigInfo>,
     emu_uav: i32,
     emu_srv: i32,
     emu_args: i32,
@@ -370,8 +371,10 @@ struct MeshSigInfo {
     layout: CommandSignatureLayout,
 }
 
-fn sig_map() -> &'static RwLock<HashMap<usize, MeshSigInfo>> {
-    static M: OnceLock<RwLock<HashMap<usize, MeshSigInfo>>> = OnceLock::new();
+static MESH_SIG_COUNT: AtomicUsize = AtomicUsize::new(0);
+
+fn sig_map() -> &'static RwLock<HashMap<usize, Arc<MeshSigInfo>>> {
+    static M: OnceLock<RwLock<HashMap<usize, Arc<MeshSigInfo>>>> = OnceLock::new();
     M.get_or_init(|| RwLock::new(HashMap::new()))
 }
 
@@ -391,7 +394,9 @@ pub unsafe fn register_command_signature(
     let key = sig as usize;
     if !mesh {
         if let Ok(mut g) = sig_map().write() {
-            g.remove(&key);
+            if g.remove(&key).is_some() {
+                MESH_SIG_COUNT.store(g.len(), Ordering::Release);
+            }
         }
         return;
     }
@@ -448,16 +453,18 @@ pub unsafe fn register_command_signature(
         }
         g.insert(
             key,
-            MeshSigInfo {
+            Arc::new(MeshSigInfo {
                 root_sig: root_sig as usize,
                 layout,
-            },
+            }),
         );
+        MESH_SIG_COUNT.store(g.len(), Ordering::Release);
     }
 }
 
+/// O(1) check whether a command signature contains `DISPATCH_MESH`.
 pub fn is_mesh_command_signature(sig: *const c_void) -> bool {
-    if sig.is_null() {
+    if sig.is_null() || MESH_SIG_COUNT.load(Ordering::Acquire) == 0 {
         return false;
     }
     sig_map()
@@ -467,11 +474,22 @@ pub fn is_mesh_command_signature(sig: *const c_void) -> bool {
         .unwrap_or(false)
 }
 
-fn get_mesh_sig_info(sig: *const c_void) -> Option<MeshSigInfo> {
-    if sig.is_null() {
+fn get_mesh_sig_info(sig: *const c_void) -> Option<Arc<MeshSigInfo>> {
+    if sig.is_null() || MESH_SIG_COUNT.load(Ordering::Acquire) == 0 {
         return None;
     }
     sig_map().read().ok()?.get(&(sig as usize)).cloned()
+}
+
+/// Result of attempting to intercept `ID3D12GraphicsCommandList::ExecuteIndirect`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ExecuteIndirectOutcome {
+    /// Signature does not contain `DISPATCH_MESH`; forward to original runtime method.
+    NotMesh,
+    /// Mesh command signature emulated successfully.
+    Emulated,
+    /// Mesh command signature could not be emulated (do NOT call native `ExecuteIndirect`).
+    Failed,
 }
 
 // ---------------------------------------------------------------------------
@@ -1001,6 +1019,13 @@ unsafe fn create_cs_pso(
             if hr >= 0 && !out.is_null() {
                 // SAFETY: `LoadComputePipeline` succeeded.
                 if let Some(pso) = unsafe { ComPtr::from_raw(out as *mut ID3D12PipelineState) } {
+                    capture_log(
+                        "info",
+                        &format!(
+                            "emu: pipeline_lib hit stage={} layout={layout_hash:016x}",
+                            stage as u32
+                        ),
+                    );
                     return Ok(pso);
                 }
             }
@@ -1020,9 +1045,23 @@ unsafe fn create_cs_pso(
         if hr >= 0 && !out.is_null() {
             // SAFETY: `create_cs` succeeded.
             if let Some(pso) = unsafe { ComPtr::from_raw(out as *mut ID3D12PipelineState) } {
+                capture_log(
+                    "info",
+                    &format!(
+                        "emu: pso_cache hit stage={} layout={layout_hash:016x}",
+                        stage as u32
+                    ),
+                );
                 return Ok(pso);
             }
         }
+        capture_log(
+            "warn",
+            &format!(
+                "emu: pso_cache rechazado stage={} layout={layout_hash:016x} hr=0x{:08x}",
+                stage as u32, hr as u32
+            ),
+        );
         cd.cached_pso = D3D12CachedPipelineState {
             p_cached_blob: ptr::null(),
             cached_blob_size_in_bytes: 0,
@@ -1113,6 +1152,13 @@ unsafe fn create_gfx_pso(
             if hr >= 0 && !out.is_null() {
                 // SAFETY: `LoadPipeline` succeeded.
                 if let Some(pso) = unsafe { ComPtr::from_raw(out as *mut ID3D12PipelineState) } {
+                    capture_log(
+                        "info",
+                        &format!(
+                            "emu: pipeline_lib hit stage={} layout={layout_hash:016x}",
+                            stage as u32
+                        ),
+                    );
                     return Ok(pso);
                 }
             }
@@ -1136,9 +1182,23 @@ unsafe fn create_gfx_pso(
             if hr >= 0 && !out.is_null() {
                 // SAFETY: `create_gfx` succeeded.
                 if let Some(pso) = unsafe { ComPtr::from_raw(out as *mut ID3D12PipelineState) } {
+                    capture_log(
+                        "info",
+                        &format!(
+                            "emu: pso_cache hit stage={} layout={layout_hash:016x}",
+                            stage as u32
+                        ),
+                    );
                     return Ok(pso);
                 }
             }
+            capture_log(
+                "warn",
+                &format!(
+                    "emu: pso_cache rechazado stage={} layout={layout_hash:016x} hr=0x{:08x}",
+                    stage as u32, hr as u32
+                ),
+            );
         }
     }
 
@@ -1276,6 +1336,13 @@ pub unsafe fn handle_create_mesh_pipeline_state(
     let ms_hash64 = sha256_u64(ms_bytes);
     let ps_hash64 = if ps_bytes.is_empty() { 0 } else { sha256_u64(ps_bytes) };
     let as_hash64 = if as_bytes.is_empty() { 0 } else { sha256_u64(as_bytes) };
+    queue_shader_sidecar(ms_hash64, "ms.dxil", ms_bytes);
+    if !ps_bytes.is_empty() {
+        queue_shader_sidecar(ps_hash64, "ps.dxil", ps_bytes);
+    }
+    if !as_bytes.is_empty() {
+        queue_shader_sidecar(as_hash64, "as.dxil", as_bytes);
+    }
 
     // SAFETY: Caller keeps stream alive.
     let game_rs_ptr = unsafe { sv.root_signature() };
@@ -1882,6 +1949,13 @@ pub unsafe fn handle_create_mesh_pipeline_state(
     let _ = entry_flags;
     let _ = MregOutputTopology::Triangle;
 
+    let rs_param_sig_info: Vec<RootParamSigInfo> = rs_params
+        .iter()
+        .map(|p| RootParamSigInfo {
+            typ: p.typ,
+            num_dwords: p.num_dwords,
+        })
+        .collect();
     let emu = Box::leak(Box::new(Mutex::new(EmuPso {
         layout_hash,
         mesh_group_id: mgid,
@@ -1900,6 +1974,7 @@ pub unsafe fn handle_create_mesh_pipeline_state(
         gfx_rs,
         compute_rs,
         rs_params,
+        rs_param_sig_info,
         emu_uav,
         emu_srv,
         emu_args,
@@ -1935,7 +2010,16 @@ pub unsafe fn handle_create_mesh_pipeline_state(
         }
     }
 
-    capture_pso(layout_hash, has_as, is_line, hr_stand >= 0 && conv.ok);
+    capture_pso(
+        layout_hash,
+        ms_hash64,
+        ps_hash64,
+        as_hash64,
+        root_sig_hash64,
+        has_as,
+        is_line,
+        hr_stand >= 0 && conv.ok,
+    );
     hr_stand
 }
 
@@ -2366,14 +2450,6 @@ pub unsafe fn handle_dispatch_mesh(
         return false;
     };
 
-    // Get device for scratch/upload ring
-    // SAFETY: `self_` is a live command list.
-    let raw_dev = unsafe { get_device_from_cl(self_) };
-    if raw_dev.is_null() {
-        return false;
-    }
-    // SAFETY: Wrap `raw_dev` so it is released on drop.
-    let dev_guard = unsafe { ComPtr::from_raw(raw_dev) }.unwrap();
     let dev_ops = EmuDeviceOps {
         create_compute_pso: ops.create_compute_pso,
         create_gfx_pso: ops.create_gfx_pso,
@@ -2381,9 +2457,24 @@ pub unsafe fn handle_dispatch_mesh(
         create_root_signature: ops.create_root_signature,
         create_command_signature: ops.create_command_signature,
     };
-    // SAFETY: `dev_guard` is live.
-    let Some(ds) = (unsafe { get_or_create_emu_device(dev_guard.as_ptr(), &dev_ops) }) else {
-        return false;
+    // Get device for scratch/upload ring (cached on ClState after first dispatch).
+    let ds: &'static EmuDeviceSlot = if s.emu_device_slot != 0 {
+        // SAFETY: `emu_device_slot` is a leaked `&'static EmuDeviceSlot` stored for this CL's device.
+        unsafe { &*(s.emu_device_slot as *const EmuDeviceSlot) }
+    } else {
+        // SAFETY: `self_` is a live command list.
+        let raw_dev = unsafe { get_device_from_cl(self_) };
+        if raw_dev.is_null() {
+            return false;
+        }
+        // SAFETY: Wrap `raw_dev` so it is released on drop.
+        let dev_guard = unsafe { ComPtr::from_raw(raw_dev) }.unwrap();
+        // SAFETY: `dev_guard` is live.
+        let Some(slot) = (unsafe { get_or_create_emu_device(dev_guard.as_ptr(), &dev_ops) }) else {
+            return false;
+        };
+        s.emu_device_slot = slot as *const EmuDeviceSlot as usize;
+        slot
     };
     let Ok(_rec_guard) = ds.record_mu.lock() else {
         return false;
@@ -3187,11 +3278,69 @@ unsafe fn get_or_create_internal_sig(
 
 /// Emulates `ExecuteIndirect` when the command signature contains `DISPATCH_MESH`.
 ///
+/// Performs a single command-signature lookup and returns
+/// [`ExecuteIndirectOutcome::NotMesh`] immediately when `sig` is not a mesh signature.
+///
+/// # Safety
+/// All COM pointers must be valid per the D3D12 `ExecuteIndirect` contract.
+#[allow(clippy::too_many_arguments)]
+pub unsafe fn try_handle_execute_indirect_mesh(
+    self_: *mut ID3D12GraphicsCommandList,
+    sig: *mut c_void,
+    max_count: u32,
+    args: *mut ID3D12Resource,
+    args_off: u64,
+    count_buf: *mut ID3D12Resource,
+    count_off: u64,
+    ops_provider: impl FnOnce() -> EmuClOps,
+) -> ExecuteIndirectOutcome {
+    let Some(sig_info) = get_mesh_sig_info(sig) else {
+        return ExecuteIndirectOutcome::NotMesh;
+    };
+    let ops = ops_provider();
+    // SAFETY: Caller guarantees all COM pointers are valid.
+    let ok = unsafe {
+        handle_execute_indirect_mesh_inner(
+            self_, &sig_info, sig, max_count, args, args_off, count_buf, count_off, &ops,
+        )
+    };
+    if ok {
+        ExecuteIndirectOutcome::Emulated
+    } else {
+        ExecuteIndirectOutcome::Failed
+    }
+}
+
+/// Emulates `ExecuteIndirect` when the command signature contains `DISPATCH_MESH`.
+///
 /// # Safety
 /// All COM pointers must be valid per the D3D12 `ExecuteIndirect` contract.
 #[allow(clippy::too_many_arguments)]
 pub unsafe fn handle_execute_indirect_mesh(
-    self_: *mut ID3D12GraphicsCommandList6,
+    self_: *mut ID3D12GraphicsCommandList,
+    sig: *mut c_void,
+    max_count: u32,
+    args: *mut ID3D12Resource,
+    args_off: u64,
+    count_buf: *mut ID3D12Resource,
+    count_off: u64,
+    ops: &EmuClOps,
+) -> bool {
+    let Some(sig_info) = get_mesh_sig_info(sig) else {
+        return false;
+    };
+    // SAFETY: Caller guarantees all COM pointers are valid.
+    unsafe {
+        handle_execute_indirect_mesh_inner(
+            self_, &sig_info, sig, max_count, args, args_off, count_buf, count_off, ops,
+        )
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+unsafe fn handle_execute_indirect_mesh_inner(
+    self_: *mut ID3D12GraphicsCommandList,
+    sig_info: &MeshSigInfo,
     sig: *mut c_void,
     max_count: u32,
     args: *mut ID3D12Resource,
@@ -3203,9 +3352,6 @@ pub unsafe fn handle_execute_indirect_mesh(
     if self_.is_null() {
         return false;
     }
-    let Some(sig_info) = get_mesh_sig_info(sig) else {
-        return false;
-    };
     if max_count == 0 {
         return true;
     }
@@ -3317,13 +3463,6 @@ pub unsafe fn handle_execute_indirect_mesh(
     let Some(pso_cell) = find_emu_pso(s.pso) else {
         return false;
     };
-    // SAFETY: `self_` is live.
-    let raw_dev = unsafe { get_device_from_cl(self_) };
-    if raw_dev.is_null() {
-        return false;
-    }
-    // SAFETY: Release ref on drop.
-    let dev_guard = unsafe { ComPtr::from_raw(raw_dev) }.unwrap();
     let dev_ops = EmuDeviceOps {
         create_compute_pso: ops.create_compute_pso,
         create_gfx_pso: ops.create_gfx_pso,
@@ -3331,9 +3470,23 @@ pub unsafe fn handle_execute_indirect_mesh(
         create_root_signature: ops.create_root_signature,
         create_command_signature: ops.create_command_signature,
     };
-    // SAFETY: `dev_guard` is live.
-    let Some(ds) = (unsafe { get_or_create_emu_device(dev_guard.as_ptr(), &dev_ops) }) else {
-        return false;
+    let ds: &'static EmuDeviceSlot = if s.emu_device_slot != 0 {
+        // SAFETY: `emu_device_slot` is a leaked `&'static EmuDeviceSlot` stored for this CL's device.
+        unsafe { &*(s.emu_device_slot as *const EmuDeviceSlot) }
+    } else {
+        // SAFETY: `self_` is live and `ID3D12GraphicsCommandList` inherits `ID3D12DeviceChild`.
+        let raw_dev = unsafe { get_device_from_cl(self_ as *mut ID3D12GraphicsCommandList6) };
+        if raw_dev.is_null() {
+            return false;
+        }
+        // SAFETY: Release ref on drop.
+        let dev_guard = unsafe { ComPtr::from_raw(raw_dev) }.unwrap();
+        // SAFETY: `dev_guard` is live.
+        let Some(slot) = (unsafe { get_or_create_emu_device(dev_guard.as_ptr(), &dev_ops) }) else {
+            return false;
+        };
+        s.emu_device_slot = slot as *const EmuDeviceSlot as usize;
+        slot
     };
     let Ok(_rec_guard) = ds.record_mu.lock() else {
         return false;
@@ -3356,15 +3509,7 @@ pub unsafe fn handle_execute_indirect_mesh(
         if sig_info.root_sig == 0 || sig_info.root_sig != e.game_rs {
             return false;
         }
-        let pinfo: Vec<RootParamSigInfo> = e
-            .rs_params
-            .iter()
-            .map(|p| RootParamSigInfo {
-                typ: p.typ,
-                num_dwords: p.num_dwords,
-            })
-            .collect();
-        if validate_prefix_args_against_root_params(layout, &pinfo) != "ok" {
+        if validate_prefix_args_against_root_params(layout, &e.rs_param_sig_info) != "ok" {
             return false;
         }
     }
@@ -3511,7 +3656,7 @@ pub unsafe fn handle_execute_indirect_mesh(
     }
     s.emu_device = d.key;
 
-    let cl = self_ as *mut ID3D12GraphicsCommandList;
+    let cl = self_;
     // GPU-side count normalization pre-pass
     if !count_buf.is_null() {
         set_emu_active(&mut s, true);

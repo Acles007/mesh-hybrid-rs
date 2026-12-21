@@ -210,12 +210,42 @@ pub fn capture_log(level: &str, msg: &str) {
     emit_capture_line(&format!(r#"{{"type":"log","level":"{esc_lvl}","msg":"{esc_msg}"}}"#));
 }
 
-pub fn capture_pso(layout_hash: u64, has_as: bool, is_line: bool, ok: bool) {
+#[allow(clippy::too_many_arguments)]
+pub fn capture_pso(
+    layout_hash: u64,
+    ms_hash: u64,
+    ps_hash: u64,
+    as_hash: u64,
+    root_sig_hash: u64,
+    has_as: bool,
+    is_line: bool,
+    ok: bool,
+) {
     if !capture_enabled() {
         return;
     }
+    let ms_hex = if ms_hash != 0 {
+        format!("{ms_hash:016x}")
+    } else {
+        String::new()
+    };
+    let ps_hex = if ps_hash != 0 {
+        format!("{ps_hash:016x}")
+    } else {
+        String::new()
+    };
+    let as_hex = if as_hash != 0 {
+        format!("{as_hash:016x}")
+    } else {
+        String::new()
+    };
+    let rs_hex = if root_sig_hash != 0 {
+        format!("{root_sig_hash:016x}")
+    } else {
+        String::new()
+    };
     emit_capture_line(&format!(
-        r#"{{"type":"pso","layout_hash":"{layout_hash:016x}","has_as":{has_as},"is_line":{is_line},"ok":{ok}}}"#
+        r#"{{"type":"pso","layout_hash":"{layout_hash:016x}","ms_hash":"{ms_hex}","ps_hash":"{ps_hex}","as_hash":"{as_hex}","root_sig_hash":"{rs_hex}","has_as":{has_as},"is_line":{is_line},"ok":{ok}}}"#
     ));
 }
 
@@ -475,6 +505,18 @@ pub unsafe fn init_pso_cache_locked(dev: *mut ID3D12Device, st: &mut PsoCacheDev
                     st.pipe_lib =
                         unsafe { ComPtr::from_raw(pl_raw as *mut ID3D12PipelineLibrary1) };
                     st.pipe_lib_entries = lib_file.entry_count;
+                    capture_log(
+                        "info",
+                        &format!(
+                            "emu: pipeline_lib cargado entries={}",
+                            lib_file.entry_count
+                        ),
+                    );
+                } else {
+                    capture_log(
+                        "warn",
+                        &format!("emu: pso_cache rechazado pipeline_lib hr=0x{:08x}", lhr as u32),
+                    );
                 }
             }
         }
@@ -483,7 +525,8 @@ pub unsafe fn init_pso_cache_locked(dev: *mut ID3D12Device, st: &mut PsoCacheDev
     // 2. Load pso_cache.bin v2 as fallback.
     if let Ok(cache) = PsoCacheFile::load_file(&cache_path) {
         if cache.adapter_luid == luid && cache.driver_version == dv {
-            st.blobs.reserve(cache.entries.len());
+            let count = cache.entries.len();
+            st.blobs.reserve(count);
             for e in cache.entries {
                 st.blobs.insert(
                     PsoCacheKey {
@@ -496,6 +539,9 @@ pub unsafe fn init_pso_cache_locked(dev: *mut ID3D12Device, st: &mut PsoCacheDev
                 );
             }
             st.enabled = true;
+            capture_log("info", &format!("emu: pso_cache cargado entries={count}"));
+        } else {
+            capture_log("warn", "emu: pso_cache rechazado identity_mismatch");
         }
     }
 }
@@ -644,8 +690,25 @@ pub fn write_gfx_state_sidecar_if_missing(bundle_dir: &Path, pod_state: &[u8]) {
     let _ = write_atomic(&dst, pod_state);
 }
 
+pub fn queue_shader_sidecar(hash64: u64, ext: &str, bytes: &[u8]) {
+    if !(dump_enabled() || capture_enabled()) || hash64 == 0 || bytes.is_empty() {
+        return;
+    }
+    let p = get_paths();
+    if p.log_dir.as_os_str().is_empty() {
+        return;
+    }
+    let dir = p.log_dir.join("shaders");
+    let dst = dir.join(format!("{hash64:016x}.{ext}"));
+    if dst.exists() {
+        return;
+    }
+    let _ = fs::create_dir_all(&dir);
+    let _ = write_atomic(&dst, bytes);
+}
+
 pub fn queue_rs_sidecar(root_sig_hash64: u64, kind: &str, bytes: &[u8]) {
-    if !dump_enabled() || root_sig_hash64 == 0 || bytes.is_empty() {
+    if !(dump_enabled() || capture_enabled()) || root_sig_hash64 == 0 || bytes.is_empty() {
         return;
     }
     let p = get_paths();

@@ -8,7 +8,7 @@ El proyecto unifica en un único workspace Cargo las mismas tres capas del origi
 2. **Precalentador offline de PSOs (`mh-warmer`, tipo SCSKiller):** implementado en el Hito 2 (`mesh_warmer.exe`, paralelismo con `rayon`, 5 etapas `CsFast..AsCs`, `NullVs`, `--target-exe`, `pso_cache.bin` v2 y `pipeline_lib.bin` MHPL v1).
 3. **Emulación en runtime + registro de IDs (`mh-emu` / `mh-proxy`):** completado en el Hito 3 (`d3d12.dll` proxy 100 % Rust con hooks COM, `DispatchMesh`/`ExecuteIndirect(DISPATCH_MESH)` hasta 64 args, `FAST_R16`, `AS + MS`, `LINE`, `PipelineLibrary1` y resolución O(1) sobre `mesh_registry.bin` ABI 11).
 
-Estado actual: **Hito 0 + Hito 1 + Hito 2 + Hito 3 completados** (`v0.8.0-alpha.2`). `mh-abi` y `mh-dxil` están implementados al 100 % en Rust seguro (`#![forbid(unsafe_code)]`); `mh-d3d12-raw` incluye `ComPtr<T>`, vtables D3D12/DXGI y loaders dinámicos (`d3d12.dll`, `dxgi.dll`, `dxcompiler.dll`); `mh-warmer` (`mesh_warmer.exe`, **580 608 B**) está verificado y benchmarked ([`docs/BENCHMARK_HITO2.md`](docs/BENCHMARK_HITO2.md)); `mh-emu` y `mh-proxy` (`d3d12.dll`, **943 616 B**, **0** imports prohibidos) pasan **4/4 samples oficiales `D3D12MeshShaders`** (`skipped=0`, `failed_files=0`) y el benchmark completo de 7 modos frente a C++ v0.8.0 y `MeshEmu` ([`docs/BENCHMARK_HITO3.md`](docs/BENCHMARK_HITO3.md)).
+Estado actual: **Hitos 0–4 completados (`v0.8.0` estable)**. `mh-abi` y `mh-dxil` están implementados al 100 % en Rust seguro (`#![forbid(unsafe_code)]`) con doc-tests; `mh-d3d12-raw` incluye `ComPtr<T>`, vtables D3D12/DXGI y loaders dinámicos (`d3d12.dll`, `dxgi.dll`, `dxcompiler.dll`); `mh-warmer` (`mesh_warmer.exe`, **1 183 744 B**, **0** imports prohibidos) incluye `--prepare` end-to-end sobre `capture.jsonl`; y `mh-emu` + `mh-proxy` (`d3d12.dll`, **944 640 B**, **−16.5 %** vs C++, **exactamente 70 exports**, **0** imports prohibidos) pasan **4/4 samples oficiales `D3D12MeshShaders`** (`skip=0`, `failedFiles=0`) y el benchmark completo de 7 modos ([`docs/BENCHMARK.md`](docs/BENCHMARK.md)).
 
 ## Estructura del repositorio
 
@@ -20,8 +20,8 @@ Estado actual: **Hito 0 + Hito 1 + Hito 2 + Hito 3 completados** (`v0.8.0-alpha.
 | `crates/mh-emu/` | Motor de emulación (Hito 3): `ClState`, `stream`, `logic`, `cache`, `root_sig`, `engine` (`MS`, `FAST_R16`, `AS + MS`, `LINE`, `ExecuteIndirect` hasta 64 argumentos). |
 | `crates/mh-proxy/` | Proxy `cdylib` → `d3d12.dll` (Hito 3): exports `.def` (70 symbols), 66 thunks `global_asm!`, `SlotTab` thread-safe, hooks COM y carga diferida Agility SDK. |
 | `crates/mh-warmer/` | Precompilador offline `mesh_warmer.exe` (Hito 2): CLI compatible con C++ v0.8.0, 5 etapas (`CsFast`, `CsFallback`, `GfxFast`, `GfxFallback`, `AsCs`), `NullVs`, `rayon`, `--target-exe`, `pso_cache.bin` v2 y `pipeline_lib.bin` MHPL v1. |
-| `scripts/` | Suites reproducibles de benchmark Hito 2 (`run_hito2_benchmark.ps1`) y Hito 3 (`run_hito3_benchmark.ps1`, 7 modos Rust vs C++ v0.8.0 vs `MeshEmu`). |
-| `docs/` | Plan maestro (`RUST_PORT_PLAN.md`), mapa DXIL (`HITO1_DXIL_MAP.md`), análisis y benchmarks (`BENCHMARK_HITO2.md`, `BENCHMARK_HITO3.md`, JSONs saneados). |
+| `scripts/` | Suites reproducibles de benchmark Hito 2 (`run_hito2_benchmark.ps1`) y Hito 3 / `v0.8.0` (`run_hito3_benchmark.ps1`, 7 modos Rust vs C++ v0.8.0 vs `MeshEmu` + sonda `rs_prewarmed`). |
+| `docs/` | Plan maestro (`RUST_PORT_PLAN.md`), mapa DXIL (`HITO1_DXIL_MAP.md`), análisis y benchmarks (`BENCHMARK.md`, `benchmark_results.json`, `BENCHMARK_HITO2.md`, `BENCHMARK_HITO3.md`, JSONs saneados). |
 | `refs/` | **No versionado** (solo lectura local). Checkout de referencia `mesh-hybrid` C++ usado para validación cruzada. |
 
 ## Estado por hitos
@@ -32,7 +32,29 @@ Estado actual: **Hito 0 + Hito 1 + Hito 2 + Hito 3 completados** (`v0.8.0-alpha.
 | Hito 1 — Parser/Rewriter DXIL LLVM 3.7 puro | `mh-dxil` | ✅ Completado |
 | Hito 2 — Warmer offline paralelo (`mesh_warmer.exe`) | `mh-d3d12-raw`, `mh-warmer` | ✅ Completado |
 | Hito 3 — Motor de emulación + proxy `d3d12.dll` | `mh-emu`, `mh-proxy`, `mh-d3d12-raw`, `mh-dxil` | ✅ Completado |
-| Hito 4 — Benchmark Rust vs C++ v0.8.0 vs `MeshEmu` | — | ⏳ Planificado |
+| Hito 4 — Release estable `v0.8.0` (70 exports, `--prepare`, perf `Indirect`, API/doc-tests) | workspace completo | ✅ Completado |
+
+### Resumen `v0.8.0` (Hito 4)
+
+- **`target\release\d3d12.dll`:** **944 640 B** (−16.5 % vs C++ `v0.8.0` 1 131 520 B), **exactamente 70 exports** (69 con nombre + `@99 [NONAME]`), **0** imports estáticos de `d3d12.dll`, `dxgi.dll`, `dxcompiler.dll` y `MSVCP140.dll`.
+- **`target\release\mesh_warmer.exe`:** **1 183 744 B** (incluye `--prepare` end-to-end sobre `capture.jsonl`), **0** imports estáticos prohibidos.
+- **Verificación:** `cargo check`, `cargo test --workspace` (**79/79**, incl. doc-tests de `mh-abi` y `mh-dxil`, `remap_vis_matches_cpp_vertex_and_hull` y E2E `prepare_from_capture_and_warm_on_gpu`), `cargo clippy --workspace --all-targets -- -D warnings` (**0 warnings**), **4/4 samples oficiales** (`psoFail=0`, `skip=0`, `failedFiles=0`).
+
+### Benchmark final `v0.8.0` (Rust vs C++ `v0.8.0` vs `MeshEmu 0.3.1-beta`)
+
+Datos saneados en [`docs/BENCHMARK.md`](docs/BENCHMARK.md) y [`docs/benchmark_results.json`](docs/benchmark_results.json) (100 % paridad bit a bit de píxeles; `MESH_HYBRID_CAPTURE=0`; sonda dedicada `rs_prewarmed`: **2/2** hits en `ColdStart` y **32/32** en `ColdStartHeavy`, **0 rechazados**, **0 ignorados** tras el fix de paridad `remap_vis`).
+
+| Modo | `MeshEmu 0.3.1-beta` | C++ `v0.8.0` | **Rust `v0.8.0`** | Δ Rust vs C++ |
+|---|---:|---:|---:|---:|
+| `Standard` (9×9, GPU / CPU) | 38.20 / 2.26 µs | 38.33 / 2.59 µs | **38.78 / 2.20 µs** | +1.19 % GPU / **−15.1 % CPU** |
+| `Large` (27×30, GPU / CPU) | 166.72 / 2.36 µs | 156.16 / 2.71 µs | **150.87 / 2.31 µs** | **−3.39 % GPU** / **−14.8 % CPU** |
+| `Indirect` (9×9, GPU / CPU) | n/a | 38.74 / 2.95 µs | **39.00 / 3.27 µs** | +0.67 % GPU / +10.9 % CPU (antes +19.5 %) |
+| `IndirectLarge` (27×30, GPU / CPU) | n/a | 153.94 / 2.92 µs | **156.96 / 3.19 µs** | +1.96 % GPU / +9.25 % CPU (antes +19.4 %) |
+| `AsMs` (9×9, GPU / CPU) | n/a | 29.74 / 5.37 µs | **29.06 / 5.18 µs** | **−2.29 % GPU** / **−3.54 % CPU** |
+| `ColdStart` (1 PSO, med) | 1.744 ms | 2.311 ms (prewarm) | **1.858 ms** (prewarm) | **−19.60 %** (`2/2` hits) |
+| `ColdStartHeavy` (16 PSOs, med / `rep1`) | 16.901 / 86.603 ms | 24.464 / 125.492 ms (prewarm) | **21.924 / 103.066 ms** (prewarm) | **−10.38 %** med / **−17.87 %** `rep1` (`32/32` hits) |
+
+> Baseline histórico de reloj alto de Hito 3: [`docs/BENCHMARK_HITO3.md`](docs/BENCHMARK_HITO3.md).
 
 ### Hito 3 verificado + Benchmark (`v0.8.0-alpha.2`)
 
@@ -94,6 +116,24 @@ dumpbin /imports target\debug\d3d12.dll
 - Todo bloque `unsafe` debe incluir un comentario `// SAFETY:` justificando sus invariantes.
 - `mh-dxil` nunca carga `dxcompiler.dll` en producción; la validación con DXC vive solo en tests de integración.
 - Cualquier entrada de registro desconocida, deformada o con CRC/hash no coincidente cae al fallback completo (contrato heredado del C++).
+
+## Uso como crates de Cargo
+
+Los crates núcleo de `mesh-hybrid-rs` pueden consumirse directamente desde proyectos Rust (por ejemplo herramientas de análisis, warmers o PortWatch):
+
+```toml
+[dependencies]
+mh-abi = { git = "https://github.com/Acles007/mesh-hybrid-rs", tag = "v0.8.0" }
+mh-dxil = { git = "https://github.com/Acles007/mesh-hybrid-rs", tag = "v0.8.0" }
+# Opcional (runtime D3D12 / emulación en Windows x64):
+# mh-emu = { git = "https://github.com/Acles007/mesh-hybrid-rs", tag = "v0.8.0" }
+```
+
+- `mh-abi` (`#![forbid(unsafe_code)]`, cero dependencias externas): `mesh_registry.bin` v1 (ABI 11), `pso_cache.bin` v2, `pipeline_lib.bin` (MHPL v1), CRC-32, SHA-256 y `layout_hash`.
+- `mh-dxil` (`#![forbid(unsafe_code)]`): parser/rewriter DXIL LLVM 3.7 puro y contenedores `DXBC` sin depender de `dxcompiler.dll`.
+- `mh-emu`: motor de emulación (`ClState`, `AS + MS`, `ExecuteIndirect` hasta 64 argumentos, cachés y sidecars).
+
+Consulta los `doc-test` compilables en `crates/mh-abi/src/lib.rs` y `crates/mh-dxil/src/lib.rs`.
 
 ## Licencia
 

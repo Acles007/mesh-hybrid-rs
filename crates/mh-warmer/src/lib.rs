@@ -3,4 +3,5 @@
 pub mod bundle;
 pub mod d3d12;
 pub mod logic;
+pub mod prepare;
 pub mod staging;

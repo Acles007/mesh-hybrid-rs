@@ -1,15 +1,16 @@
 //! Mesh/Amplification Shader emulation engine (`mesh-hybrid-rs`).
 //!
-//! Full Hito 3 Fase 3B implementation:
-//! - `track`: `ClState` dirty-tracking and lazy restore (`flush_emu_state_if_active`)
-//! - `stream`: `D3D12_PIPELINE_STATE_STREAM_DESC` parser and 8-byte-aligned builder
-//! - `logic`: pure validation, variant selection, chunking, upload slot tokens,
+//! Production emulation runtime for D3D12 Mesh and Amplification Shaders on
+//! GPUs without native DirectX 12 Ultimate support:
+//! - [`track`]: `ClState` dirty-tracking and lazy restore (`flush_emu_state_if_active`)
+//! - [`stream`]: `D3D12_PIPELINE_STATE_STREAM_DESC` parser and 8-byte-aligned builder
+//! - [`logic`]: pure validation, variant selection, chunking, upload slot tokens,
 //!   and command signature parsing (up to 64 arguments)
-//! - `cache`: O(1) RAM caches (`mesh_registry.bin`, `pipeline_lib.bin` MHPL v1,
-//!   `pso_cache.bin` v2, stand-in blobs, RS dedup) and DXIL bundle translation
-//! - `root_sig`: `space 999` root signature rewriting and canonicalization
-//! - `engine`: `handle_create_mesh_pipeline_state`, `handle_dispatch_mesh`,
-//!   `handle_execute_indirect_mesh`, `AS + MS`, `LINE`, `FAST_R16`
+//! - [`cache`]: O(1) RAM caches (`mesh_registry.bin`, `pipeline_lib.bin` MHPL v1,
+//!   `pso_cache.bin` v2, stand-in blobs, RS dedup), capture sidecars, and DXIL bundles
+//! - [`root_sig`]: `space 999` root signature rewriting and canonicalization
+//! - [`engine`]: `handle_create_mesh_pipeline_state`, `handle_dispatch_mesh`,
+//!   `try_handle_execute_indirect_mesh`, `AS + MS`, `LINE`, `FAST_R16`
 
 pub mod cache;
 pub mod engine;
@@ -38,13 +39,13 @@ pub mod scratch {
     pub const MAX_COMMAND_SIGNATURE_ARGS: u32 = 64;
 }
 
-pub use cache::init_paths as init;
+pub use cache::{init_paths as init, queue_rs_sidecar, queue_shader_sidecar};
 pub use engine::{
     flush_emu_state_if_active, get_device_native16, handle_create_mesh_pipeline_state,
     handle_dispatch_mesh, handle_execute_command_lists, handle_execute_indirect_mesh,
     is_emu_pso, is_mesh_command_signature, on_cl_reset, on_device_created,
-    register_command_signature, set_device_native16, EmuClOps, EmuDeviceOps,
-    PfnQueueExecuteCommandLists,
+    register_command_signature, set_device_native16, try_handle_execute_indirect_mesh, EmuClOps,
+    EmuDeviceOps, ExecuteIndirectOutcome, PfnQueueExecuteCommandLists,
 };
 pub use root_sig::{
     build_root_signature_variants, canonicalize_root_signature, register_root_signature,

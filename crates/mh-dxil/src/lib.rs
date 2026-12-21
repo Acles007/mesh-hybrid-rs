@@ -4,6 +4,32 @@
 //! runtime dependencies. Handles DXBC containers (including the DirectX DXBC
 //! MD5 hash), LLVM 3.7 bitstreams, binary-to-text IR decoding, `MsMeta`/`AsInfo`
 //! extraction, `lower16`, `AS -> CS`, and `MS -> CS`/`VS` lowering (ABI 11).
+//!
+//! # Example: Safe Rust `MS`/`AS` shader option planning and DXBC container parsing
+//!
+//! ```
+//! use mh_dxil::{
+//!     null_vs_bytecode, parse_dxil_part, should_prefer_direct_r16, ConvertMsOptions,
+//!     DxbcContainer, CONVERT_ABI_CURRENT,
+//! };
+//!
+//! assert_eq!(CONVERT_ABI_CURRENT, 11);
+//!
+//! // Inspect a built-in DXBC container purely in safe Rust (no dxcompiler.dll).
+//! let vs_dxbc = null_vs_bytecode();
+//! let container = DxbcContainer::parse(&vs_dxbc).expect("valid DXBC container");
+//! let dxil_bytes = container.find_part(b"DXIL").expect("DXIL chunk present");
+//! let (hdr, bitcode) = parse_dxil_part(dxil_bytes).expect("valid DXIL part");
+//! assert_eq!(hdr.shader_kind, 1); // Vertex Shader
+//! assert!(!bitcode.is_empty());
+//!
+//! // Build conversion options for Mesh Shader -> Compute Shader lowering.
+//! let opts_fast = ConvertMsOptions::fast_r16_direct(true);
+//! let opts_fb = ConvertMsOptions::fallback(true, 64);
+//! assert!(opts_fast.index_only);
+//! assert!(opts_fb.has_as);
+//! assert!(!should_prefer_direct_r16(""));
+//! ```
 
 #![forbid(unsafe_code)]
 

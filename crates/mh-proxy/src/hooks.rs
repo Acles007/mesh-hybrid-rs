@@ -298,13 +298,65 @@ fn make_emu_device_ops() -> EmuDeviceOps {
     }
 }
 
-/// Builds an `EmuClOps` table of unhooked original command-list and device callbacks.
+/// Returns a cached `EmuClOps` table keyed by command-list vtable pointer.
+///
+/// D3D12 command lists almost always share 1-2 vtable pointers per process, so
+/// caching avoids 20 `SlotTab` lookups on every `DispatchMesh` / `ExecuteIndirect`.
 ///
 /// # Safety
 /// `cl` must be a live hooked `ID3D12GraphicsCommandList*`.
 unsafe fn make_emu_cl_ops(cl: *mut c_void) -> EmuClOps {
+    use core::sync::atomic::AtomicUsize;
+    use std::sync::RwLock;
+
+    struct SyncOps(core::cell::UnsafeCell<EmuClOps>);
+    // SAFETY: `FAST_OPS` is written once under `CACHE` write lock before `FAST_VTBL` Release store.
+    unsafe impl Sync for SyncOps {}
+
+    const CACHE_CAP: usize = 4;
+    static FAST_VTBL: AtomicUsize = AtomicUsize::new(0);
+    static FAST_OPS: SyncOps = SyncOps(core::cell::UnsafeCell::new(EmuClOps {
+        resource_barrier: None,
+        set_pipeline_state: None,
+        set_compute_rs: None,
+        set_graphics_rs: None,
+        set_compute_table: None,
+        set_graphics_table: None,
+        set_compute_consts: None,
+        set_graphics_consts: None,
+        set_compute_cbv: None,
+        set_graphics_cbv: None,
+        set_compute_srv: None,
+        set_graphics_srv: None,
+        set_compute_uav: None,
+        set_graphics_uav: None,
+        ia_set_index_buffer: None,
+        ia_set_primitive_topology: None,
+        dispatch: None,
+        draw_indexed_instanced: None,
+        execute_indirect: None,
+        copy_buffer_region: None,
+        create_buffer: None,
+        create_command_signature: None,
+        create_compute_pso: None,
+        create_gfx_pso: None,
+        create_root_signature: None,
+    }));
+    static CACHE: RwLock<Vec<(usize, EmuClOps)>> = RwLock::new(Vec::new());
+
+    // SAFETY: `cl` is a live COM object whose first pointer field is its vtable.
+    let vtbl = unsafe { *(cl as *const usize) };
+    if vtbl != 0 && FAST_VTBL.load(Ordering::Acquire) == vtbl {
+        // SAFETY: `FAST_OPS` is written once before `FAST_VTBL` is published with Release.
+        return unsafe { *FAST_OPS.0.get() };
+    }
+    if let Ok(g) = CACHE.read() {
+        if let Some((_, ops)) = g.iter().find(|(v, _)| *v == vtbl) {
+            return *ops;
+        }
+    }
     // SAFETY: `cl` is a live command list whose vtable slots were recorded in `SlotTab`.
-    unsafe {
+    let ops = unsafe {
         EmuClOps {
             resource_barrier: orig_fn(&T_CL_RESOURCE_BARRIER, cl),
             set_pipeline_state: orig_fn(&T_CL_SET_PIPELINE_STATE, cl),
@@ -332,7 +384,22 @@ unsafe fn make_emu_cl_ops(cl: *mut c_void) -> EmuClOps {
             create_gfx_pso: Some(orig_emu_create_gfx_pso),
             create_root_signature: Some(orig_emu_create_root_signature),
         }
+    };
+    if vtbl != 0 && ops.execute_indirect.is_some() && ops.resource_barrier.is_some() {
+        if let Ok(mut g) = CACHE.write() {
+            if let Some((_, existing)) = g.iter_mut().find(|(v, _)| *v == vtbl) {
+                *existing = ops;
+            } else if g.len() < CACHE_CAP {
+                g.push((vtbl, ops));
+            }
+            if FAST_VTBL.load(Ordering::Acquire) == 0 {
+                // SAFETY: Protected by `CACHE` write lock; published via Release store below.
+                unsafe { *FAST_OPS.0.get() = ops };
+                FAST_VTBL.store(vtbl, Ordering::Release);
+            }
+        }
     }
+    ops
 }
 
 fn desc_has_dispatch_mesh(desc: *const D3D12CommandSignatureDesc) -> bool {
@@ -2164,33 +2231,34 @@ unsafe extern "system" fn hk_cl_execute_indirect(
     cnt_buf: *mut c_void,
     cnt_off: u64,
 ) {
-    if !sig.is_null() && mh_emu::is_mesh_command_signature(sig) {
-        let mut emulated = false;
+    if !sig.is_null() {
+        let mut outcome = mh_emu::ExecuteIndirectOutcome::NotMesh;
         let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            // SAFETY: `self_` is a live hooked command list.
-            let self6 = unsafe { qi_raw(self_ as *mut c_void, &IID_ID3D12_GRAPHICS_COMMAND_LIST6) };
-            if !self6.is_null() {
-                // SAFETY: `self6` is a live `ID3D12GraphicsCommandList6*`.
-                let ops = unsafe { make_emu_cl_ops(self6) };
-                // SAFETY: Arguments match `ExecuteIndirect` contract.
-                unsafe {
-                    emulated = mh_emu::handle_execute_indirect_mesh(
-                        self6 as *mut ID3D12GraphicsCommandList6,
-                        sig,
-                        max_count,
-                        arg_buf as *mut ID3D12Resource,
-                        arg_off,
-                        cnt_buf as *mut ID3D12Resource,
-                        cnt_off,
-                        &ops,
-                    );
-                }
-                // SAFETY: Release temporary QI reference.
-                unsafe { release_raw(self6) };
-            }
+            // SAFETY: Arguments match `ExecuteIndirect` contract; `self_` is a live hooked CL.
+            outcome = unsafe {
+                mh_emu::try_handle_execute_indirect_mesh(
+                    self_,
+                    sig,
+                    max_count,
+                    arg_buf as *mut ID3D12Resource,
+                    arg_off,
+                    cnt_buf as *mut ID3D12Resource,
+                    cnt_off,
+                    || make_emu_cl_ops(self_ as *mut c_void),
+                )
+            };
         }));
-        mh_emu::cache::capture_dispatch_mesh(max_count, 1, 1, emulated, true);
-        return; // Never invoke native ExecuteIndirect(DISPATCH_MESH) on non-mesh GPUs.
+        match outcome {
+            mh_emu::ExecuteIndirectOutcome::Emulated => {
+                mh_emu::cache::capture_dispatch_mesh(max_count, 1, 1, true, true);
+                return;
+            }
+            mh_emu::ExecuteIndirectOutcome::Failed => {
+                mh_emu::cache::capture_dispatch_mesh(max_count, 1, 1, false, true);
+                return; // Never invoke native ExecuteIndirect(DISPATCH_MESH) on non-mesh GPUs.
+            }
+            mh_emu::ExecuteIndirectOutcome::NotMesh => {}
+        }
     }
     if track::any_emu_active() {
         // SAFETY: `self_` is a live hooked command list.

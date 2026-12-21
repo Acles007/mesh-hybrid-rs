@@ -24,7 +24,8 @@ use mh_d3d12_raw::types::{
     D3D12_ROOT_SIGNATURE_FLAG_DENY_VERTEX_SHADER_ROOT_ACCESS,
     D3D12_ROOT_SIGNATURE_FLAG_LOCAL_ROOT_SIGNATURE,
     D3D12_ROOT_SIGNATURE_FLAG_SAMPLER_HEAP_DIRECTLY_INDEXED, D3D12_SHADER_VISIBILITY_ALL,
-    D3D12_SHADER_VISIBILITY_AMPLIFICATION, D3D12_SHADER_VISIBILITY_MESH,
+    D3D12_SHADER_VISIBILITY_AMPLIFICATION, D3D12_SHADER_VISIBILITY_HULL,
+    D3D12_SHADER_VISIBILITY_MESH, D3D12_SHADER_VISIBILITY_VERTEX,
     D3D_ROOT_SIGNATURE_VERSION_1_1,
 };
 use mh_d3d12_raw::vtables::{
@@ -170,8 +171,10 @@ fn root_cost(p: &D3D12RootParameter1) -> u32 {
 }
 
 fn remap_vis(v: u32) -> u32 {
-    if v == D3D12_SHADER_VISIBILITY_MESH || v == D3D12_SHADER_VISIBILITY_AMPLIFICATION {
-        D3D12_SHADER_VISIBILITY_ALL
+    if v == D3D12_SHADER_VISIBILITY_MESH {
+        D3D12_SHADER_VISIBILITY_VERTEX
+    } else if v == D3D12_SHADER_VISIBILITY_AMPLIFICATION {
+        D3D12_SHADER_VISIBILITY_HULL
     } else {
         v
     }
@@ -725,4 +728,21 @@ pub unsafe fn ensure_rs_variants(
     info.mesh = true;
     info.variants_built = true;
     true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use mh_d3d12_raw::types::D3D12_SHADER_VISIBILITY_PIXEL;
+
+    #[test]
+    fn remap_vis_matches_cpp_vertex_and_hull() {
+        assert_eq!(remap_vis(D3D12_SHADER_VISIBILITY_MESH), D3D12_SHADER_VISIBILITY_VERTEX);
+        assert_eq!(
+            remap_vis(D3D12_SHADER_VISIBILITY_AMPLIFICATION),
+            D3D12_SHADER_VISIBILITY_HULL
+        );
+        assert_eq!(remap_vis(D3D12_SHADER_VISIBILITY_ALL), D3D12_SHADER_VISIBILITY_ALL);
+        assert_eq!(remap_vis(D3D12_SHADER_VISIBILITY_PIXEL), D3D12_SHADER_VISIBILITY_PIXEL);
+    }
 }

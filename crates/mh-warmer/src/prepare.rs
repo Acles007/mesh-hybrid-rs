@@ -1,0 +1,699 @@
+//! Offline capture preparation (`mesh_warmer --prepare`).
+//!
+//! Consumes `<log_dir>/capture.jsonl` and raw shader sidecars
+//! (`<log_dir>/shaders/<hash16>.(ms|ps|as).dxil` plus fallback `shader_dirs`),
+//! computes canonical ABI 11 `layout_hash` keys, deduplicates entries, and
+//! emits translated bundles into `<cache_root>/v11/<layout16>/` atomically.
+//!
+//! Mirrors `refs/mesh-hybrid-cpp/src/dxil/dxil_converter.cpp::ConvertDumpDirectory`
+//! and `refs/mesh-hybrid-cpp/src/warmer/main.cpp` (`--prepare`).
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use mh_abi::crc32::crc32_ieee;
+use mh_abi::hash::{compute_layout_hash, sha256_u64, LayoutKey, LAYOUT_POLICY_NEEDS_LOWER16};
+use mh_abi::pso_cache::write_atomic;
+use mh_abi::registry::{is_fallback_required, MregFlags, RegistryTable, CONVERT_ABI_CURRENT};
+use mh_d3d12_raw::DxcSession;
+use mh_dxil::convert_as::convert_as_from_dxbc;
+use mh_dxil::convert_ms::{convert_ms_from_dxbc, convert_ms_to_vs_from_dxbc, gen_vs, ConvertMsOptions};
+use mh_dxil::dxbc::shader_needs_native16;
+use mh_dxil::ir::{disassemble_dxbc_to_ll, parse_ps_inputs};
+use mh_dxil::meta::{
+    compute_bundle_crc, extract_as_info_from_dxbc, extract_ms_meta_from_dxbc,
+    should_prefer_direct_r16_with_mode, MetaFile, MsMeta, VariantMeta, K_DRAW_ARGS_OFFSET,
+    K_MAX_FAST_GROUPS, K_META_HEADER_SIZE, K_META_MAGIC, K_META_VERSION, K_SCRATCH_CAP,
+    K_TRASH_OFFSET, VARIANT_FLAG_AMPLIFICATION, VARIANT_FLAG_AVAILABLE, VARIANT_FLAG_COMPACTED,
+    VARIANT_FLAG_INDEX_ONLY, VARIANT_FLAG_INDEX_R16, VARIANT_FLAG_NAN_FREE_FAST,
+    VARIANT_FLAG_NAN_SANITIZED,
+};
+
+use crate::bundle::{bundle_dir, load_bundle};
+use crate::logic::{
+    build_failure_json, failure_file_name, join_path, FailureRecord, ReportFailedEntry, HR_FAIL,
+    HR_FILE_NOT_FOUND,
+};
+
+/// Result summary returned by [`run_prepare`].
+#[derive(Clone, Debug, Default)]
+pub struct PrepareOutcome {
+    pub converted: u32,
+    pub failed: u32,
+    pub fatal: bool,
+    pub fatal_error: String,
+    pub fatal_hresult: i32,
+    pub exit_code: i32,
+    pub failed_entries: Vec<ReportFailedEntry>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct CaptureRec {
+    ms_hex: String,
+    ps_hex: String,
+    as_hex: String,
+    root_hex: String,
+}
+
+fn extract_json_string(line: &str, key: &str) -> Option<String> {
+    let needle = format!("\"{key}\"");
+    let mut search_from = 0usize;
+    while let Some(rel) = line[search_from..].find(&needle) {
+        let p = search_from + rel;
+        let bytes = line.as_bytes();
+        let mut i = p + needle.len();
+        while i < bytes.len() && matches!(bytes[i], b' ' | b'\t') {
+            i += 1;
+        }
+        if i >= bytes.len() || bytes[i] != b':' {
+            search_from = p + needle.len();
+            continue;
+        }
+        i += 1;
+        while i < bytes.len() && matches!(bytes[i], b' ' | b'\t') {
+            i += 1;
+        }
+        if i >= bytes.len() || bytes[i] != b'"' {
+            return None;
+        }
+        i += 1;
+        let mut out = String::new();
+        while i < bytes.len() {
+            let b = bytes[i];
+            if b == b'"' {
+                return Some(out);
+            }
+            if b == b'\\' && i + 1 < bytes.len() {
+                i += 1;
+                match bytes[i] {
+                    b'"' => out.push('"'),
+                    b'\\' => out.push('\\'),
+                    b'/' => out.push('/'),
+                    b'b' => out.push('\x08'),
+                    b'f' => out.push('\x0c'),
+                    b'n' => out.push('\n'),
+                    b'r' => out.push('\r'),
+                    b't' => out.push('\t'),
+                    b'u' if i + 4 < bytes.len() => {
+                        let hx = std::str::from_utf8(&bytes[i + 1..i + 5]).ok()?;
+                        let code = u32::from_str_radix(hx, 16).ok()?;
+                        if let Some(ch) = char::from_u32(code) {
+                            out.push(ch);
+                        }
+                        i += 4;
+                    }
+                    other => out.push(other as char),
+                }
+            } else {
+                // Preserve valid UTF-8 characters.
+                let rest = &line[i..];
+                let ch = rest.chars().next()?;
+                out.push(ch);
+                i += ch.len_utf8();
+                continue;
+            }
+            i += 1;
+        }
+        return None;
+    }
+    None
+}
+
+fn parse_hex_u64(s: &str) -> u64 {
+    let trimmed = s.trim();
+    let hex = trimmed
+        .strip_prefix("0x")
+        .or_else(|| trimmed.strip_prefix("0X"))
+        .unwrap_or(trimmed);
+    if hex.is_empty() {
+        return 0;
+    }
+    u64::from_str_radix(hex, 16).unwrap_or(0)
+}
+
+fn is_valid_hex_hash(s: &str) -> bool {
+    !s.is_empty() && s.len() <= 16 && s.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+fn find_shader_file(search_dirs: &[PathBuf], hash_hex: &str, ext: &str) -> Option<Vec<u8>> {
+    if hash_hex.is_empty() {
+        return None;
+    }
+    let fname = format!("{}.{ext}", hash_hex.to_ascii_lowercase());
+    for dir in search_dirs {
+        let p = dir.join(&fname);
+        if p.is_file() {
+            if let Ok(bytes) = fs::read(&p) {
+                if !bytes.is_empty() {
+                    return Some(bytes);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn record_failure(
+    failed_dir: &Path,
+    out: &mut PrepareOutcome,
+    rec: FailureRecord,
+) {
+    let fname = failure_file_name(rec.mesh_group_id, rec.ms_hash);
+    let path = failed_dir.join(&fname);
+    if let Some(parent) = path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    let json = build_failure_json(&rec);
+    let _ = fs::write(&path, json.as_bytes());
+    out.failed_entries.push(ReportFailedEntry {
+        mesh_group_id: rec.mesh_group_id,
+        layout_hash: rec.layout_hash,
+        root_sig_hash: rec.root_sig_hash,
+        ms_hash: rec.ms_hash,
+        ps_hash: rec.ps_hash,
+        as_hash: rec.as_hash,
+        flags: rec.flags,
+        hresult: rec.hresult,
+        stage: rec.stage,
+        variant: rec.variant,
+        ps_source: rec.ps_source,
+        root_sig_source: rec.root_sig_source,
+        reason: rec.reason,
+        source: rec.source,
+        file: join_path(&failed_dir.to_string_lossy(), &fname),
+    });
+    out.failed += 1;
+}
+
+fn fast_r16_mode_override() -> Option<String> {
+    std::env::var("MESH_HYBRID_FAST_R16_MODE")
+        .ok()
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn convert_and_write_bundle(
+    dxc: &DxcSession,
+    cache_root: &Path,
+    layout_hash: u64,
+    mesh_group_id: u64,
+    ms_bytes: &[u8],
+    ps_bytes: &[u8],
+    as_bytes: &[u8],
+    ms_meta: &MsMeta,
+    ms_hash64: u64,
+    ps_hash64: u64,
+    as_hash64: u64,
+    root_sig_hash64: u64,
+    allow_fast: bool,
+    force_fallback: bool,
+    trust_asset_finite: bool,
+) -> Result<(), String> {
+    let ps_opt = (!ps_bytes.is_empty()).then_some(ps_bytes);
+    let ps_inputs = if let Some(ps) = ps_opt {
+        let ps_ll = disassemble_dxbc_to_ll(ps).map_err(|e| format!("ps_disasm_failed: {e}"))?;
+        Some(parse_ps_inputs(&ps_ll).map_err(|e| format!("ps_inputs_failed: {e}"))?)
+    } else {
+        None
+    };
+
+    let has_as = !as_bytes.is_empty();
+    let mut as_cs = Vec::new();
+    let mut as_payload_bytes = 0u32;
+    if has_as {
+        let as_info = extract_as_info_from_dxbc(as_bytes)
+            .map_err(|e| format!("as_info_failed: {e}"))?;
+        as_payload_bytes = as_info.payload_bytes;
+    }
+
+    let fb_opts = ConvertMsOptions::fallback(has_as, as_payload_bytes);
+    let fb_res = convert_ms_from_dxbc(ms_bytes, ps_opt, &fb_opts)
+        .map_err(|e| format!("fb_convert_ms_failed: {e}"))?;
+    let fb_vs_ll = gen_vs(&fb_res.meta, &fb_res.outputs, ps_inputs.as_deref())
+        .map_err(|e| format!("fb_gen_vs_failed: {e}"))?;
+    let fallback_cs = dxc
+        .assemble_and_validate(&fb_res.ll)
+        .map_err(|e| format!("fb_cs_assemble_failed: {e}"))?;
+    let fallback_vs = dxc
+        .compile_hlsl(&fb_vs_ll, "vs_6_0", "main")
+        .map_err(|e| format!("fb_vs_compile_failed: {e}"))?;
+
+    let mut meta = MetaFile {
+        magic: K_META_MAGIC,
+        version: K_META_VERSION,
+        header_size: K_META_HEADER_SIZE as u16,
+        convert_abi: CONVERT_ABI_CURRENT,
+        reserved0: 0,
+        layout_hash,
+        mesh_group_id,
+        dxil_ms_hash: ms_hash64,
+        dxil_ps_hash: ps_hash64,
+        dxil_as_hash: as_hash64,
+        root_sig_hash: root_sig_hash64,
+        fast: VariantMeta::default(),
+        fallback: VariantMeta::default(),
+        bundle_crc32: 0,
+        reserved: [0; 3],
+    };
+
+    let mut fb_flags = VARIANT_FLAG_AVAILABLE | VARIANT_FLAG_NAN_SANITIZED;
+    if has_as {
+        fb_flags |= VARIANT_FLAG_AMPLIFICATION;
+    }
+    meta.fallback = VariantMeta {
+        max_verts: fb_res.meta.max_verts as u32,
+        max_prims: fb_res.meta.max_prims as u32,
+        vertex_bytes: fb_res.meta.vertex_bytes as u32,
+        max_groups: fb_res.meta.max_groups as u32,
+        idx_region: fb_res.meta.idx_region as u32,
+        draw_args_offset: K_DRAW_ARGS_OFFSET,
+        trash_offset: K_TRASH_OFFSET,
+        numthreads_x: ms_meta.numthreads_x,
+        numthreads_y: ms_meta.numthreads_y,
+        numthreads_z: ms_meta.numthreads_z,
+        index_size: 4,
+        flags: fb_flags,
+        cs_size: fallback_cs.len() as u32,
+        vs_size: fallback_vs.len() as u32,
+        cs_crc32: crc32_ieee(&fallback_cs),
+        vs_crc32: crc32_ieee(&fallback_vs),
+        reserved: [0; 2],
+    };
+
+    if has_as {
+        let as_res = convert_as_from_dxbc(as_bytes, fb_res.meta.max_groups)
+            .map_err(|e| format!("as_convert_failed: {e}"))?;
+        as_cs = dxc
+            .assemble_and_validate(&as_res.ll)
+            .map_err(|e| format!("as_cs_assemble_failed: {e}"))?;
+        let as_cs_crc = crc32_ieee(&as_cs);
+        meta.reserved = [as_cs.len() as u32, as_cs_crc, as_res.payload_bytes];
+    }
+
+    let mut fast_cs = Vec::new();
+    let mut fast_vs = Vec::new();
+    let can_try_fast = allow_fast && !force_fallback && !has_as && ms_meta.output_topology == 3;
+    if can_try_fast {
+        let ms_ll = disassemble_dxbc_to_ll(ms_bytes).ok();
+        let mode = fast_r16_mode_override();
+        let prefer_direct = ms_ll
+            .as_deref()
+            .map(|ll| should_prefer_direct_r16_with_mode(ll, mode.as_deref()))
+            .unwrap_or(false);
+        let sanitize_nan = !trust_asset_finite;
+        let fast_opts = if prefer_direct {
+            ConvertMsOptions::fast_r16_direct(sanitize_nan)
+        } else {
+            ConvertMsOptions::fast_r16_compacted(sanitize_nan)
+        };
+        if let (Ok(fcs_res), Ok(fvs_res)) = (
+            convert_ms_from_dxbc(ms_bytes, ps_opt, &fast_opts),
+            convert_ms_to_vs_from_dxbc(ms_bytes, sanitize_nan),
+        ) {
+            if let (Ok(cs_bin), Ok(vs_bin)) = (
+                dxc.assemble_and_validate(&fcs_res.ll),
+                dxc.assemble_and_validate(&fvs_res.ll),
+            ) {
+                let mut f_flags = VARIANT_FLAG_AVAILABLE | VARIANT_FLAG_INDEX_ONLY;
+                if fcs_res.meta.index_size == 2 {
+                    f_flags |= VARIANT_FLAG_INDEX_R16;
+                }
+                if fcs_res.meta.compacted {
+                    f_flags |= VARIANT_FLAG_COMPACTED;
+                }
+                if sanitize_nan {
+                    f_flags |= VARIANT_FLAG_NAN_SANITIZED;
+                } else {
+                    f_flags |= VARIANT_FLAG_NAN_FREE_FAST;
+                }
+                let max_groups = (fcs_res.meta.max_groups as u32).min(K_MAX_FAST_GROUPS);
+                let idx_bytes = u64::from(fcs_res.meta.max_prims as u32)
+                    * 3
+                    * u64::from(fcs_res.meta.index_size as u32);
+                let idx_region = ((u64::from(max_groups) * idx_bytes + 255) & !255) as u32;
+                if idx_region <= K_SCRATCH_CAP {
+                    meta.fast = VariantMeta {
+                        max_verts: fcs_res.meta.max_verts as u32,
+                        max_prims: fcs_res.meta.max_prims as u32,
+                        vertex_bytes: 0,
+                        max_groups,
+                        idx_region,
+                        draw_args_offset: K_DRAW_ARGS_OFFSET,
+                        trash_offset: K_TRASH_OFFSET,
+                        numthreads_x: ms_meta.numthreads_x,
+                        numthreads_y: ms_meta.numthreads_y,
+                        numthreads_z: ms_meta.numthreads_z,
+                        index_size: fcs_res.meta.index_size as u16,
+                        flags: f_flags,
+                        cs_size: cs_bin.len() as u32,
+                        vs_size: vs_bin.len() as u32,
+                        cs_crc32: crc32_ieee(&cs_bin),
+                        vs_crc32: crc32_ieee(&vs_bin),
+                        reserved: [0; 2],
+                    };
+                    fast_cs = cs_bin;
+                    fast_vs = vs_bin;
+                }
+            }
+        }
+    }
+
+    meta.bundle_crc32 = compute_bundle_crc(
+        &meta,
+        &fast_cs,
+        &fast_vs,
+        &fallback_cs,
+        &fallback_vs,
+        (!as_cs.is_empty()).then_some(as_cs.as_slice()),
+    );
+
+    let dir = bundle_dir(cache_root, layout_hash);
+    fs::create_dir_all(&dir).map_err(|e| format!("create_bundle_dir_failed: {e}"))?;
+    if !fast_cs.is_empty() {
+        write_atomic(&dir.join("fast_cs.dxil"), &fast_cs)
+            .map_err(|e| format!("write_fast_cs_failed: {e}"))?;
+    }
+    if !fast_vs.is_empty() {
+        write_atomic(&dir.join("fast_vs.dxil"), &fast_vs)
+            .map_err(|e| format!("write_fast_vs_failed: {e}"))?;
+    }
+    write_atomic(&dir.join("fallback_cs.dxil"), &fallback_cs)
+        .map_err(|e| format!("write_fallback_cs_failed: {e}"))?;
+    write_atomic(&dir.join("fallback_vs.dxil"), &fallback_vs)
+        .map_err(|e| format!("write_fallback_vs_failed: {e}"))?;
+    if !as_cs.is_empty() {
+        write_atomic(&dir.join("as_cs.dxil"), &as_cs)
+            .map_err(|e| format!("write_as_cs_failed: {e}"))?;
+    }
+    write_atomic(&dir.join("meta.bin"), &meta.to_le_bytes())
+        .map_err(|e| format!("write_meta_failed: {e}"))?;
+    write_atomic(
+        &dir.join("bundle.crc32"),
+        format!("{:08x}\n", meta.bundle_crc32).as_bytes(),
+    )
+    .map_err(|e| format!("write_bundle_crc_failed: {e}"))?;
+    Ok(())
+}
+
+/// Runs `mesh_warmer --prepare` against `<log_dir>/capture.jsonl`.
+///
+/// Returns deterministic exit codes:
+/// - `0`: all captured PSOs prepared (or already valid in cache)
+/// - `1`: `capture.jsonl` missing/unreadable or `dxcompiler.dll` unavailable
+/// - `3`: one or more entries were corrupted, missing sidecars, or failed conversion
+pub fn run_prepare(
+    log_dir: &Path,
+    cache_root: &Path,
+    failed_dir: &Path,
+    shader_dirs: &[String],
+    table: &RegistryTable,
+) -> PrepareOutcome {
+    let mut out = PrepareOutcome::default();
+    let capture_path = log_dir.join("capture.jsonl");
+    if !capture_path.is_file() {
+        out.fatal = true;
+        out.fatal_error = "capture_missing".to_string();
+        out.fatal_hresult = HR_FILE_NOT_FOUND;
+        out.exit_code = 1;
+        return out;
+    }
+    let text = match fs::read_to_string(&capture_path) {
+        Ok(t) => t,
+        Err(e) => {
+            out.fatal = true;
+            out.fatal_error = format!("capture_read_failed: {e}");
+            out.fatal_hresult = HR_FAIL;
+            out.exit_code = 1;
+            return out;
+        }
+    };
+
+    let mut groups: BTreeMap<String, CaptureRec> = BTreeMap::new();
+    for (idx, raw_line) in text.lines().enumerate() {
+        let line = raw_line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        if !line.starts_with('{') || !line.ends_with('}') {
+            record_failure(
+                failed_dir,
+                &mut out,
+                FailureRecord {
+                    reason: format!("capture_corrupt_line_{}", idx + 1),
+                    source: "mesh_warmer".to_string(),
+                    stage: "bundle".to_string(),
+                    hresult: HR_FAIL,
+                    ..FailureRecord::default()
+                },
+            );
+            continue;
+        }
+        let Some(ty) = extract_json_string(line, "type") else {
+            record_failure(
+                failed_dir,
+                &mut out,
+                FailureRecord {
+                    reason: format!("capture_corrupt_line_{}", idx + 1),
+                    source: "mesh_warmer".to_string(),
+                    stage: "bundle".to_string(),
+                    hresult: HR_FAIL,
+                    ..FailureRecord::default()
+                },
+            );
+            continue;
+        };
+        if ty != "pso" {
+            continue;
+        }
+        let ms_hex = extract_json_string(line, "ms_hash")
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        if ms_hex.is_empty() {
+            continue;
+        }
+        let ps_hex = extract_json_string(line, "ps_hash")
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        let as_hex = extract_json_string(line, "as_hash")
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        let root_hex = extract_json_string(line, "root_sig_hash")
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        let key = format!("{ms_hex}|{ps_hex}|{as_hex}|{root_hex}");
+        groups.entry(key).or_insert(CaptureRec {
+            ms_hex,
+            ps_hex,
+            as_hex,
+            root_hex,
+        });
+    }
+
+    let mut search_dirs: Vec<PathBuf> = vec![log_dir.join("shaders")];
+    for d in shader_dirs {
+        let pb = PathBuf::from(d);
+        if !search_dirs.iter().any(|existing| existing == &pb) {
+            search_dirs.push(pb);
+        }
+    }
+
+    let mut seen_layout = BTreeSet::new();
+    let mut dxc: Option<DxcSession> = None;
+
+    for rec in groups.into_values() {
+        let Some(ms_bytes) = find_shader_file(&search_dirs, &rec.ms_hex, "ms.dxil") else {
+            record_failure(
+                failed_dir,
+                &mut out,
+                FailureRecord {
+                    ms_hash: parse_hex_u64(&rec.ms_hex),
+                    ps_hash: parse_hex_u64(&rec.ps_hex),
+                    as_hash: parse_hex_u64(&rec.as_hex),
+                    root_sig_hash: parse_hex_u64(&rec.root_hex),
+                    reason: "ms_sidecar_missing".to_string(),
+                    source: "mesh_warmer".to_string(),
+                    stage: "bundle".to_string(),
+                    hresult: HR_FILE_NOT_FOUND,
+                    ..FailureRecord::default()
+                },
+            );
+            continue;
+        };
+
+        let ps_bytes = if is_valid_hex_hash(&rec.ps_hex) {
+            find_shader_file(&search_dirs, &rec.ps_hex, "ps.dxil").unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+
+        let as_bytes = if is_valid_hex_hash(&rec.as_hex) {
+            match find_shader_file(&search_dirs, &rec.as_hex, "as.dxil") {
+                Some(b) => b,
+                None => {
+                    record_failure(
+                        failed_dir,
+                        &mut out,
+                        FailureRecord {
+                            ms_hash: parse_hex_u64(&rec.ms_hex),
+                            ps_hash: parse_hex_u64(&rec.ps_hex),
+                            as_hash: parse_hex_u64(&rec.as_hex),
+                            root_sig_hash: parse_hex_u64(&rec.root_hex),
+                            reason: "as_sidecar_missing".to_string(),
+                            source: "mesh_warmer".to_string(),
+                            stage: "bundle".to_string(),
+                            hresult: HR_FILE_NOT_FOUND,
+                            ..FailureRecord::default()
+                        },
+                    );
+                    continue;
+                }
+            }
+        } else {
+            Vec::new()
+        };
+
+        let ms8 = sha256_u64(&ms_bytes);
+        let ps8 = if ps_bytes.is_empty() { 0 } else { sha256_u64(&ps_bytes) };
+        let as8 = if as_bytes.is_empty() { 0 } else { sha256_u64(&as_bytes) };
+        let root_u64 = parse_hex_u64(&rec.root_hex);
+
+        let ms_meta = extract_ms_meta_from_dxbc(&ms_bytes).unwrap_or(MsMeta {
+            output_topology: 3,
+            ..Default::default()
+        });
+        let sfi_needs16 = shader_needs_native16(&ms_bytes);
+        let needs16 = if ms_meta.parsed {
+            ms_meta.needs_lower16
+        } else {
+            sfi_needs16
+        };
+        let layout_key = LayoutKey {
+            layout_version: 1,
+            convert_abi: CONVERT_ABI_CURRENT,
+            dxil_ms_hash: ms8,
+            dxil_ps_hash: ps8,
+            dxil_as_hash: as8,
+            root_sig_hash: root_u64,
+            numthreads_x: ms_meta.numthreads_x,
+            numthreads_y: ms_meta.numthreads_y,
+            numthreads_z: ms_meta.numthreads_z,
+            shader_max_verts: ms_meta.shader_max_verts,
+            shader_max_prims: ms_meta.shader_max_prims,
+            output_topology: if ms_meta.parsed {
+                ms_meta.output_topology
+            } else {
+                3
+            },
+            policy: if needs16 {
+                LAYOUT_POLICY_NEEDS_LOWER16
+            } else {
+                0
+            },
+        };
+        let layout_hash = match compute_layout_hash(&layout_key) {
+            Ok(h) if h != 0 => h,
+            _ => {
+                record_failure(
+                    failed_dir,
+                    &mut out,
+                    FailureRecord {
+                        ms_hash: ms8,
+                        ps_hash: ps8,
+                        as_hash: as8,
+                        root_sig_hash: root_u64,
+                        reason: "layout_hash_invalid".to_string(),
+                        source: "mesh_warmer".to_string(),
+                        stage: "bundle".to_string(),
+                        hresult: HR_FAIL,
+                        ..FailureRecord::default()
+                    },
+                );
+                continue;
+            }
+        };
+        if !seen_layout.insert(layout_hash) {
+            continue;
+        }
+
+        if load_bundle(cache_root, layout_hash).is_ok() {
+            out.converted += 1;
+            continue;
+        }
+
+        let reg_res = table.resolve(layout_hash);
+        let entry = reg_res.entry;
+        let mesh_group_id = entry.map(|e| e.identity.mesh_group_id).unwrap_or(0);
+        let flags = entry.map(|e| e.classify.flags).unwrap_or(0);
+        let force_fallback = is_fallback_required(flags);
+        let trust_asset_finite = (flags & MregFlags::ASSET_VERIFIED) != 0;
+
+        let session = match dxc.as_ref() {
+            Some(s) => s,
+            None => match DxcSession::discover() {
+                Ok(s) => {
+                    dxc = Some(s);
+                    dxc.as_ref().unwrap()
+                }
+                Err(e) => {
+                    out.fatal = true;
+                    out.fatal_error = format!("dxcompiler_not_found: {e}");
+                    out.fatal_hresult = HR_FAIL;
+                    out.exit_code = 1;
+                    return out;
+                }
+            },
+        };
+
+        match convert_and_write_bundle(
+            session,
+            cache_root,
+            layout_hash,
+            mesh_group_id,
+            &ms_bytes,
+            &ps_bytes,
+            &as_bytes,
+            &ms_meta,
+            ms8,
+            ps8,
+            as8,
+            root_u64,
+            true,
+            force_fallback,
+            trust_asset_finite,
+        ) {
+            Ok(()) => out.converted += 1,
+            Err(reason) => {
+                record_failure(
+                    failed_dir,
+                    &mut out,
+                    FailureRecord {
+                        layout_hash,
+                        root_sig_hash: root_u64,
+                        flags,
+                        mesh_group_id,
+                        ms_hash: ms8,
+                        ps_hash: ps8,
+                        as_hash: as8,
+                        reason,
+                        source: "dxil_converter".to_string(),
+                        stage: "bundle".to_string(),
+                        hresult: HR_FAIL,
+                        ..FailureRecord::default()
+                    },
+                );
+            }
+        }
+    }
+
+    out.failed_entries.sort_by(|a, b| {
+        a.file
+            .cmp(&b.file)
+            .then_with(|| a.stage.cmp(&b.stage))
+            .then_with(|| a.reason.cmp(&b.reason))
+            .then_with(|| (a.hresult as u32).cmp(&(b.hresult as u32)))
+    });
+    out.exit_code = if out.failed > 0 { 3 } else { 0 };
+    out
+}

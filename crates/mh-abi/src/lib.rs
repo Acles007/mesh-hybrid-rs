@@ -6,6 +6,54 @@
 //! - [`pipeline_lib`]: `pipeline_lib.bin` MHPL v1 (64-byte header, header + payload CRC32)
 //! - [`crc32`]: IEEE 802.3 CRC-32 (`0xEDB88320`)
 //! - [`hash`]: SplitMix64 `mix64`, FNV-1a 64, SHA-256 (FIPS 180-4), and canonical `layout_hash`
+//!
+//! # Example: Build, parse, and resolve `mesh_registry.bin` (ABI 11)
+//!
+//! ```
+//! use mh_abi::{
+//!     compute_layout_hash, LayoutKey, MregClassification, MregEntry, RegistryEntrySpec,
+//!     RegistryTable, CONVERT_ABI_CURRENT,
+//! };
+//!
+//! let layout_hash = compute_layout_hash(&LayoutKey {
+//!     layout_version: 1,
+//!     convert_abi: CONVERT_ABI_CURRENT,
+//!     dxil_ms_hash: 0x1111_2222_3333_4444,
+//!     dxil_ps_hash: 0,
+//!     dxil_as_hash: 0,
+//!     root_sig_hash: 0x5555_6666_7777_8888,
+//!     numthreads_x: 128,
+//!     numthreads_y: 1,
+//!     numthreads_z: 1,
+//!     shader_max_verts: 64,
+//!     shader_max_prims: 126,
+//!     output_topology: 3,
+//!     policy: 0,
+//! }).expect("valid layout key");
+//!
+//! let mut entry = MregEntry::default();
+//! entry.identity.mesh_group_id = 42;
+//! entry.identity.layout_hash = layout_hash;
+//! entry.identity.dxil_ms_hash = 0x1111_2222_3333_4444;
+//! entry.identity.root_sig_hash = 0x5555_6666_7777_8888;
+//! entry.geometry.numthreads_x = 128;
+//! entry.geometry.numthreads_y = 1;
+//! entry.geometry.numthreads_z = 1;
+//! entry.geometry.shader_max_verts = 64;
+//! entry.geometry.shader_max_prims = 126;
+//! entry.geometry.output_topology = 3;
+//! entry.geometry.index_size = 4;
+//! entry.geometry.unique_vertex_index_size = 4;
+//! entry.classify.classification = MregClassification::StaticFastPath as u32;
+//! entry.classify.convert_abi = CONVERT_ABI_CURRENT;
+//!
+//! let bytes = RegistryTable::build_bytes(&[RegistryEntrySpec::new(entry)])
+//!     .expect("serialize registry");
+//! let table = RegistryTable::from_bytes(&bytes).expect("parse registry");
+//! let res = table.resolve(layout_hash);
+//! assert!(res.found);
+//! assert_eq!(res.entry.unwrap().identity.mesh_group_id, 42);
+//! ```
 
 #![forbid(unsafe_code)]
 
@@ -18,5 +66,16 @@ pub mod registry;
 pub use crc32::{crc32_ieee, crc32_update};
 pub use hash::{
     compute_layout_hash, fnv1a64, fnv1a64_le16, layout_canonical_bytes, mix64,
-    mix_identity_with_core, sha256, sha256_u64, LayoutKey,
+    mix_identity_with_core, sha256, sha256_u64, LayoutKey, LAYOUT_POLICY_NEEDS_LOWER16,
+};
+pub use pipeline_lib::{
+    default_pipeline_lib_path, make_pipeline_key, PipelineLibFile, PipelineLibHeader,
+};
+pub use pso_cache::{
+    compute_gfx_aux_hash, default_pso_cache_path, is_safe_pod_gfx_subobject, write_atomic,
+    PsoCacheEntry, PsoCacheFile, PsoStage,
+};
+pub use registry::{
+    MregClassification, MregEntry, MregFlags, MregHeader, RegistryEntrySpec, RegistryError,
+    RegistryTable, Resolution, CONVERT_ABI_CURRENT,
 };
