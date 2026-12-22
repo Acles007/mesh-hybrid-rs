@@ -13,16 +13,15 @@ use windows_sys::core::{GUID, HRESULT};
 
 use crate::com::ComInterface;
 use crate::types::{
-    D3D12BackgroundProcessingMode, D3D12CommandListFlags, D3D12CommandListType,
+    D3D12BackgroundProcessingMode, D3D12BarrierGroup, D3D12CommandListFlags, D3D12CommandListType,
     D3D12CommandQueueDesc, D3D12CommandSignatureDesc, D3D12CpuDescriptorHandle,
     D3D12DescriptorHeapDesc, D3D12DescriptorHeapType, D3D12Feature, D3D12FenceFlags,
     D3D12GpuDescriptorHandle, D3D12GpuVirtualAddress, D3D12HeapDesc, D3D12HeapFlags,
     D3D12HeapProperties, D3D12IndexBufferView, D3D12MeasurementsAction,
     D3D12PipelineStateStreamDesc, D3D12PrimitiveTopology, D3D12QueryHeapDesc, D3D12QueryType,
-    D3D12Range, D3D12Rect,
-    D3D12ResourceDesc, D3D12ResourceDesc1, D3D12ResourceStates, D3D12VertexBufferView,
-    D3D12VersionedRootSignatureDesc, D3DFeatureLevel, D3DRootSignatureVersion, DxgiAdapterDesc,
-    Luid,
+    D3D12Range, D3D12Rect, D3D12ResourceDesc, D3D12ResourceDesc1, D3D12ResourceStates,
+    D3D12VertexBufferView, D3D12VersionedRootSignatureDesc, D3DFeatureLevel,
+    D3DRootSignatureVersion, DxgiAdapterDesc, Luid,
 };
 
 // ---------------------------------------------------------------------------
@@ -74,6 +73,7 @@ com_iface!(ID3D12GraphicsCommandList3, ID3D12GraphicsCommandList3Vtbl);
 com_iface!(ID3D12GraphicsCommandList4, ID3D12GraphicsCommandList4Vtbl);
 com_iface!(ID3D12GraphicsCommandList5, ID3D12GraphicsCommandList5Vtbl);
 com_iface!(ID3D12GraphicsCommandList6, ID3D12GraphicsCommandList6Vtbl);
+com_iface!(ID3D12GraphicsCommandList7, ID3D12GraphicsCommandList7Vtbl);
 com_iface!(ID3D12CommandQueue, ID3D12CommandQueueVtbl);
 com_iface!(ID3D12PipelineLibrary, ID3D12PipelineLibraryVtbl);
 com_iface!(ID3D12PipelineLibrary1, ID3D12PipelineLibrary1Vtbl);
@@ -781,6 +781,17 @@ pub struct ID3D12GraphicsCommandList6Vtbl {
     ), // 79
 }
 
+/// `ID3D12GraphicsCommandList7` adds Enhanced Barriers (`Barrier`) at slot 80.
+#[repr(C)]
+pub struct ID3D12GraphicsCommandList7Vtbl {
+    pub base: ID3D12GraphicsCommandList6Vtbl, // 0..79
+    pub barrier: unsafe extern "system" fn(
+        this: *mut ID3D12GraphicsCommandList7,
+        num_barrier_groups: u32,
+        p_barrier_groups: *const D3D12BarrierGroup,
+    ), // 80
+}
+
 // ---------------------------------------------------------------------------
 // ID3D12CommandQueue (19)
 // ---------------------------------------------------------------------------
@@ -997,6 +1008,8 @@ pub struct IDXGIFactory4Vtbl {
 // ---------------------------------------------------------------------------
 pub mod slots {
     // IUnknown slots (shared by every COM interface)
+    pub const UNKNOWN_QUERY_INTERFACE: usize = 0;
+    pub const UNKNOWN_ADD_REF: usize = 1;
     pub const UNKNOWN_RELEASE: usize = 2;
 
     // Device slots (ID3D12Device .. ID3D12Device9)
@@ -1082,6 +1095,7 @@ pub mod slots {
     pub const CL_BEGIN_RENDER_PASS: usize = 68; // ID3D12GraphicsCommandList4
     pub const CL_END_RENDER_PASS: usize = 69; // ID3D12GraphicsCommandList4
     pub const CL_DISPATCH_MESH: usize = 79; // ID3D12GraphicsCommandList6
+    pub const CL_BARRIER: usize = 80; // ID3D12GraphicsCommandList7
 
     // Command queue slots
     pub const QUEUE_EXECUTE_COMMAND_LISTS: usize = 10;
@@ -1104,6 +1118,9 @@ pub mod slots {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::types::{
+        D3D12BarrierSubresourceRange, D3D12BufferBarrier, D3D12GlobalBarrier, D3D12TextureBarrier,
+    };
     use core::mem::{offset_of, size_of};
 
     const PTR: usize = size_of::<usize>();
@@ -1141,6 +1158,7 @@ mod tests {
         assert_eq!(size_of::<ID3D12GraphicsCommandList4Vtbl>(), 77 * PTR);
         assert_eq!(size_of::<ID3D12GraphicsCommandList5Vtbl>(), 79 * PTR);
         assert_eq!(size_of::<ID3D12GraphicsCommandList6Vtbl>(), 80 * PTR);
+        assert_eq!(size_of::<ID3D12GraphicsCommandList7Vtbl>(), 81 * PTR);
         assert_eq!(size_of::<ID3D12CommandQueueVtbl>(), 19 * PTR);
         assert_eq!(size_of::<ID3D12PipelineLibraryVtbl>(), 13 * PTR);
         assert_eq!(size_of::<ID3D12PipelineLibrary1Vtbl>(), 14 * PTR);
@@ -1546,6 +1564,41 @@ mod tests {
             offset_of!(ID3D12GraphicsCommandList6Vtbl, dispatch_mesh) / PTR,
             slots::CL_DISPATCH_MESH
         );
+        assert_eq!(
+            offset_of!(ID3D12GraphicsCommandList7Vtbl, barrier) / PTR,
+            slots::CL_BARRIER
+        );
+    }
+
+    #[test]
+    fn enhanced_barrier_slot_and_layouts_match_sdk() {
+        // Windows SDK 10.0.26100.0 `d3d12.h`: `ID3D12GraphicsCommandList7` inherits
+        // the 80 slots (0..=79) of `ID3D12GraphicsCommandList6`; `Barrier` is slot 80.
+        assert_eq!(slots::CL_BARRIER, 80);
+        assert_eq!(
+            offset_of!(ID3D12GraphicsCommandList7Vtbl, barrier) / PTR,
+            80
+        );
+        assert_eq!(size_of::<ID3D12GraphicsCommandList7Vtbl>(), 81 * PTR);
+
+        // Compile-time ABI check: `void Barrier(UINT32, const D3D12_BARRIER_GROUP*)`.
+        #[allow(dead_code)]
+        fn signature_matches(vtbl: &ID3D12GraphicsCommandList7Vtbl) {
+            let _: unsafe extern "system" fn(
+                *mut ID3D12GraphicsCommandList7,
+                u32,
+                *const D3D12BarrierGroup,
+            ) = vtbl.barrier;
+        }
+
+        // `D3D12_BARRIER_GROUP` = { Type, NumBarriers, union { pGlobal | pTexture | pBuffer } }.
+        assert_eq!(size_of::<D3D12GlobalBarrier>(), 16);
+        assert_eq!(size_of::<D3D12TextureBarrier>(), 64);
+        assert_eq!(size_of::<D3D12BufferBarrier>(), 40);
+        assert_eq!(size_of::<D3D12BarrierSubresourceRange>(), 24);
+        assert_eq!(size_of::<D3D12BarrierGroup>(), 16);
+        assert_eq!(offset_of!(D3D12BarrierGroup, num_barriers), 4);
+        assert_eq!(offset_of!(D3D12BarrierGroup, barriers), 8);
     }
 
     #[test]

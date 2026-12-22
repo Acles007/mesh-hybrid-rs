@@ -1218,9 +1218,9 @@ if ($null -ne $resAsMs)          { $modesOut['AsMs'] = $resAsMs }
 if ($null -ne $resCold1)         { $modesOut['ColdStart'] = $resCold1 }
 if ($null -ne $resCold16)        { $modesOut['ColdStartHeavy'] = $resCold16 }
 $results = [ordered]@{
-    schema = 'mesh-hybrid-rs-bench-v0102'
-    milestone = 'Hito 6.2'
-    version = '0.10.2'
+    schema = 'mesh-hybrid-rs-bench-v0103'
+    milestone = 'Hito 6.3'
+    version = '0.10.3'
     generated_at_utc = (Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ')
     sanitized = $false
     host = [ordered]@{
@@ -1249,7 +1249,7 @@ $sanJson = Sanitize-Text -Text ($sanObj | ConvertTo-Json -Depth 20)
 Write-Utf8File -Path $sanPath -Text $sanJson
 
 $lines = New-Object System.Collections.Generic.List[string]
-$lines.Add('=== mesh-hybrid-rs v0.10.2 (Hito 6.2) Benchmark Summary ===')
+$lines.Add('=== mesh-hybrid-rs v0.10.3 (Hito 6.3) Benchmark Summary ===')
 $lines.Add(("UTC: {0} | GPU: {1} (MeshShaderTier={2}, SM={3}) | CPUs: {4} | Agility: {5}" -f $results.generated_at_utc, $gpuCaps.adapter_name, $gpuCaps.MeshShaderTier, $gpuCaps.HighestShaderModel, [Environment]::ProcessorCount, $agilityVer))
 $lines.Add(("d3d12.dll: Rust={0} B (exports={1}) | C++={2} B (exports={3}) | MeshEmu={4} B" -f $binInfo.rust_d3d12_dll.bytes, $binInfo.rust_d3d12_dll.export_count, $binInfo.cpp_d3d12_dll.bytes, $binInfo.cpp_d3d12_dll.export_count, $binInfo.meshemu_d3d12_dll.bytes))
 $lines.Add(("Rust d3d12.dll imports: {0}" -f ($binInfo.rust_d3d12_dll.imports -join ', ')))

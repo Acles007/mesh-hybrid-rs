@@ -1,7 +1,7 @@
 //! Thread-safe COM vtable slot patching table (`SlotTab`).
 //!
 //! Mirrors `refs/mesh-hybrid-cpp/src/proxy/proxy.cpp:467-555`:
-//! - Patches a single slot once per distinct vtable pointer (up to 16 vtables).
+//! - Patches a single slot once per distinct vtable pointer (up to 128 vtables).
 //! - Lock-free `orig_for` lookup indexed by the live object's vtable pointer.
 //! - Uses `VirtualProtect` to temporarily make the target slot writable.
 
@@ -9,7 +9,7 @@ use core::ffi::c_void;
 use core::mem::size_of;
 use core::ptr;
 use core::sync::atomic::{AtomicI32, AtomicPtr, AtomicUsize, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Mutex, Once, OnceLock};
 
 use windows_sys::Win32::Foundation::HMODULE;
 use windows_sys::Win32::System::LibraryLoader::{
@@ -17,11 +17,25 @@ use windows_sys::Win32::System::LibraryLoader::{
 };
 use windows_sys::Win32::System::Memory::{VirtualProtect, PAGE_EXECUTE_READWRITE};
 
-pub const MAX_VTABLES: usize = 16;
+pub const MAX_VTABLES: usize = 128;
 const MAX_SLOT_INDEX: usize = 512;
 
 static HOOK_LOCK: Mutex<()> = Mutex::new(());
 static PIN_ONCE: OnceLock<()> = OnceLock::new();
+
+/// Number of times a brand-new vtable had to be dropped because every
+/// `MAX_VTABLES` slot of a [`SlotTab`] was already occupied. Exposed so tests
+/// and diagnostics can detect silent hook coverage loss.
+static OVERFLOW_COUNT: AtomicUsize = AtomicUsize::new(0);
+static OVERFLOW_WARN_ONCE: Once = Once::new();
+
+/// Returns how many distinct vtable registrations were rejected due to a full
+/// [`SlotTab`] since process start.
+#[inline]
+#[allow(dead_code)]
+pub fn overflow_count() -> usize {
+    OVERFLOW_COUNT.load(Ordering::Acquire)
+}
 
 /// Pins the proxy DLL in process memory so patched vtable pointers remain valid
 /// for the lifetime of the process.
@@ -96,6 +110,13 @@ impl SlotTab {
             }
         }
         if n >= MAX_VTABLES {
+            OVERFLOW_COUNT.fetch_add(1, Ordering::Release);
+            OVERFLOW_WARN_ONCE.call_once(|| {
+                eprintln!(
+                    "[mesh-hybrid] warning: SlotTab capacity ({MAX_VTABLES}) exceeded; \
+                     some COM vtables are not hooked"
+                );
+            });
             return;
         }
 
@@ -248,6 +269,45 @@ mod tests {
         }
         assert_eq!(vt[1], hook_ptr);
         assert_eq!(vt[3], orig_a as *const () as *mut c_void);
+    }
+
+    #[test]
+    fn overflow_beyond_max_vtables_is_counted_and_capacity_is_generous() {
+        const { assert!(MAX_VTABLES >= 64) };
+        let tab = SlotTab::new();
+        let before = overflow_count();
+
+        // Allocate one distinct 4-slot vtable per object (leaked Box arrays stay alive
+        // while the local SlotTab references their addresses).
+        let mut vtables: Vec<Box<[*mut c_void; 4]>> = Vec::with_capacity(MAX_VTABLES + 1);
+        let mut objects: Vec<DummyObj> = Vec::with_capacity(MAX_VTABLES + 1);
+        for _ in 0..=MAX_VTABLES {
+            let mut vt = Box::new([orig_a as *const () as *mut c_void; 4]);
+            objects.push(DummyObj {
+                vtbl: vt.as_mut_ptr(),
+            });
+            vtables.push(vt);
+        }
+        let hook_ptr = hook_fn as *const () as *mut c_void;
+
+        // SAFETY: Every dummy object points to its own live 4-slot vtable.
+        unsafe {
+            for (i, obj) in objects.iter_mut().enumerate() {
+                tab.hook_slot(obj as *mut _ as *mut c_void, 2, hook_ptr);
+                let slot2 = vtables[i][2];
+                if i < MAX_VTABLES {
+                    assert_eq!(slot2, hook_ptr, "vtable {i} should be hooked");
+                } else {
+                    assert_eq!(
+                        slot2,
+                        orig_a as *const () as *mut c_void,
+                        "vtable beyond MAX_VTABLES must remain untouched"
+                    );
+                }
+            }
+        }
+        assert_eq!(tab.count.load(Ordering::Acquire), MAX_VTABLES);
+        assert_eq!(overflow_count(), before + 1);
     }
 
     #[test]

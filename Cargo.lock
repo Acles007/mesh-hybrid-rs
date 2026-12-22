@@ -35,18 +35,18 @@ checksum = "0e9c71c2167ca323c882b99918929403426e2373ea17242ff5653e0d5e1058be"
 
 [[package]]
 name = "mh-abi"
-version = "0.10.2"
+version = "0.10.3"
 
 [[package]]
 name = "mh-d3d12-raw"
-version = "0.10.2"
+version = "0.10.3"
 dependencies = [
  "windows-sys",
 ]
 
 [[package]]
 name = "mh-dxil"
-version = "0.10.2"
+version = "0.10.3"
 dependencies = [
  "mh-abi",
  "mh-d3d12-raw",
@@ -54,7 +54,7 @@ dependencies = [
 
 [[package]]
 name = "mh-emu"
-version = "0.10.2"
+version = "0.10.3"
 dependencies = [
  "mh-abi",
  "mh-d3d12-raw",
@@ -64,7 +64,7 @@ dependencies = [
 
 [[package]]
 name = "mh-proxy"
-version = "0.10.2"
+version = "0.10.3"
 dependencies = [
  "mh-abi",
  "mh-d3d12-raw",
@@ -74,7 +74,7 @@ dependencies = [
 
 [[package]]
 name = "mh-warmer"
-version = "0.10.2"
+version = "0.10.3"
 dependencies = [
  "mh-abi",
  "mh-d3d12-raw",

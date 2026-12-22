@@ -6,41 +6,55 @@
 //! Tier 1 / SM 6.5 / FL 12_2 capability reporting and `12_2 -> 12_1` fallback)
 //! so `mh-emu` can be wired cleanly in Fase 3B without changing the hook table.
 
+use core::cell::Cell;
 use core::ffi::c_void;
 use core::mem::size_of;
 use core::ptr;
-use core::sync::atomic::{AtomicBool, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::Mutex;
 
 use mh_d3d12_raw::guids::{
-    IID_ID3D12_COMMAND_QUEUE, IID_ID3D12_DEVICE, IID_ID3D12_DEVICE1, IID_ID3D12_DEVICE2,
-    IID_ID3D12_DEVICE4, IID_ID3D12_DEVICE8, IID_ID3D12_DEVICE9, IID_ID3D12_DEVICE_FACTORY,
-    IID_ID3D12_GRAPHICS_COMMAND_LIST, IID_ID3D12_GRAPHICS_COMMAND_LIST6,
-    IID_ID3D12_PIPELINE_LIBRARY, IID_ID3D12_PIPELINE_LIBRARY1, IID_ID3D12_RESOURCE,
-    IID_ID3D12_ROOT_SIGNATURE, IID_ID3D12_SDK_CONFIGURATION1,
+    IID_ID3D12_COMMAND_LIST, IID_ID3D12_DEVICE_CHILD, IID_ID3D12_OBJECT,
+    IID_ID3D12_COMMAND_QUEUE, IID_ID3D12_DEVICE, IID_ID3D12_DEVICE1, IID_ID3D12_DEVICE10,
+    IID_ID3D12_DEVICE11, IID_ID3D12_DEVICE12, IID_ID3D12_DEVICE13, IID_ID3D12_DEVICE14,
+    IID_ID3D12_DEVICE15, IID_ID3D12_DEVICE16, IID_ID3D12_DEVICE17,
+    IID_ID3D12_DEVICE2, IID_ID3D12_DEVICE4, IID_ID3D12_DEVICE8, IID_ID3D12_DEVICE9,
+    IID_ID3D12_DEVICE_FACTORY, IID_ID3D12_GRAPHICS_COMMAND_LIST,
+    IID_ID3D12_GRAPHICS_COMMAND_LIST4, IID_ID3D12_GRAPHICS_COMMAND_LIST6,
+    IID_ID3D12_GRAPHICS_COMMAND_LIST7, IID_ID3D12_PIPELINE_LIBRARY, IID_ID3D12_PIPELINE_LIBRARY1,
+    IID_ID3D12_RESOURCE, IID_ID3D12_ROOT_SIGNATURE, IID_ID3D12_SDK_CONFIGURATION1, IID_IUNKNOWN,
 };
 use mh_d3d12_raw::types::{
-    D3D12CommandListFlags, D3D12CommandListType, D3D12CommandQueueDesc, D3D12CommandSignatureDesc,
+    D3D12BarrierGroup, D3D12BarrierType, D3D12BufferBarrier, D3D12CommandListFlags,
+    D3D12CommandListType, D3D12CommandQueueDesc, D3D12CommandSignatureDesc,
     D3D12ComputePipelineStateDesc, D3D12CpuDescriptorHandle, D3D12DescriptorHeapDesc,
     D3D12Feature, D3D12FeatureDataD3D12Options4, D3D12FeatureDataD3D12Options7,
-    D3D12FeatureDataFeatureLevels, D3D12FeatureDataShaderModel, D3D12GpuDescriptorHandle,
-    D3D12GpuVirtualAddress, D3D12HeapDesc, D3D12HeapFlags, D3D12HeapProperties, D3D12HeapType,
-    D3D12IndexBufferView, D3D12MeshShaderTier, D3D12PipelineStateStreamDesc,
-    D3D12PrimitiveTopology, D3D12Rect, D3D12ResourceBarrier, D3D12ResourceDesc,
-    D3D12ResourceDesc1, D3D12ResourceFlags, D3D12ResourceStates, D3D12VertexBufferView,
-    D3DFeatureLevel, D3D12_FEATURE_D3D12_OPTIONS4, D3D12_FEATURE_D3D12_OPTIONS7,
-    D3D12_FEATURE_FEATURE_LEVELS, D3D12_FEATURE_MESH_SHADER_TIER_SENTINEL,
-    D3D12_FEATURE_SHADER_MODEL, D3D12_HEAP_FLAG_NONE, D3D12_HEAP_TYPE_DEFAULT,
-    D3D12_HEAP_TYPE_UPLOAD, D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH_MESH,
+    D3D12FeatureDataFeatureLevels, D3D12FeatureDataShaderModel, D3D12GlobalBarrier,
+    D3D12GpuDescriptorHandle, D3D12GpuVirtualAddress, D3D12HeapDesc, D3D12HeapFlags,
+    D3D12HeapProperties, D3D12HeapType, D3D12IndexBufferView, D3D12MeshShaderTier,
+    D3D12PipelineStateStreamDesc, D3D12PrimitiveTopology, D3D12Rect, D3D12ResourceBarrier,
+    D3D12ResourceDesc, D3D12ResourceDesc1, D3D12ResourceFlags, D3D12ResourceStates,
+    D3D12VertexBufferView, D3DFeatureLevel, D3D12_FEATURE_D3D12_OPTIONS4,
+    D3D12_FEATURE_D3D12_OPTIONS7, D3D12_FEATURE_FEATURE_LEVELS,
+    D3D12_FEATURE_MESH_SHADER_TIER_SENTINEL, D3D12_FEATURE_SHADER_MODEL, D3D12_HEAP_FLAG_NONE,
+    D3D12_HEAP_TYPE_DEFAULT, D3D12_HEAP_TYPE_UPLOAD, D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH_MESH,
     D3D12_MESH_SHADER_TIER_1, D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_MS,
-    D3D12_RESOURCE_DIMENSION_BUFFER, D3D12_TEXTURE_LAYOUT_ROW_MAJOR, D3D_FEATURE_LEVEL_12_1,
-    D3D_FEATURE_LEVEL_12_2, D3D_SHADER_MODEL_6_5, E_FAIL,
+    D3D12_RESOURCE_DIMENSION_BUFFER, D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+    D3D12_BARRIER_ACCESS_COPY_DEST, D3D12_BARRIER_ACCESS_DEPTH_STENCIL_WRITE,
+    D3D12_BARRIER_ACCESS_RENDER_TARGET, D3D12_BARRIER_ACCESS_RESOLVE_DEST,
+    D3D12_BARRIER_ACCESS_STREAM_OUTPUT, D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
+    D3D12_BARRIER_ACCESS_VIDEO_DECODE_WRITE, D3D12_BARRIER_ACCESS_VIDEO_ENCODE_WRITE,
+    D3D12_BARRIER_ACCESS_VIDEO_PROCESS_WRITE,
+    D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_WRITE, D3D12_BARRIER_TYPE_BUFFER,
+    D3D12_BARRIER_TYPE_GLOBAL, D3D_FEATURE_LEVEL_12_1, D3D_FEATURE_LEVEL_12_2,
+    D3D_SHADER_MODEL_6_5, E_FAIL,
 };
 use mh_d3d12_raw::vtables::{
     slots, ID3D12CommandList, ID3D12CommandQueue, ID3D12Device, ID3D12Device1, ID3D12Device2,
     ID3D12Device4, ID3D12Device8, ID3D12Device9, ID3D12DeviceFactory, ID3D12GraphicsCommandList,
-    ID3D12GraphicsCommandList4, ID3D12GraphicsCommandList6, ID3D12Heap, ID3D12PipelineLibrary,
-    ID3D12PipelineLibrary1, ID3D12Resource, ID3D12RootSignature, ID3D12SDKConfiguration1,
-    IUnknown,
+    ID3D12GraphicsCommandList4, ID3D12GraphicsCommandList6, ID3D12GraphicsCommandList7,
+    ID3D12Heap, ID3D12PipelineLibrary, ID3D12PipelineLibrary1, ID3D12Resource, ID3D12RootSignature,
+    ID3D12SDKConfiguration1, IUnknown,
 };
 use mh_d3d12_raw::{GUID, HRESULT};
 use mh_emu::{track, EmuClOps, EmuDeviceOps, RootSigRewrite, StreamView};
@@ -136,12 +150,49 @@ static T_CL_EXECUTE_INDIRECT: SlotTab = SlotTab::new();
 static T_CL_BEGIN_RENDER_PASS: SlotTab = SlotTab::new();
 static T_CL_END_RENDER_PASS: SlotTab = SlotTab::new();
 static T_CL_DISPATCH_MESH: SlotTab = SlotTab::new();
+static T_CL_BARRIER: SlotTab = SlotTab::new();
 static T_CL_RELEASE: SlotTab = SlotTab::new();
+static T_CL_QUERY_INTERFACE: SlotTab = SlotTab::new();
 
 static T_RES_RELEASE: SlotTab = SlotTab::new();
 
 static T_FAC_CREATE_DEVICE: SlotTab = SlotTab::new();
 static T_SDK_CREATE_DEVICE_FACTORY: SlotTab = SlotTab::new();
+
+static T_DEV_QUERY_INTERFACE: SlotTab = SlotTab::new();
+
+/// Opt-in command-list hook trace state: 0 = unresolved, 1 = off, 2 = on.
+static TRACE_CL_STATE: AtomicU8 = AtomicU8::new(0);
+static TRACE_FILE_LOCK: Mutex<()> = Mutex::new(());
+
+thread_local! {
+    /// Reentrancy guard for the hooked `IUnknown::QueryInterface` of command lists.
+    static CL_QI_GUARD: Cell<bool> = const { Cell::new(false) };
+    /// Reentrancy guard for the hooked `IUnknown::QueryInterface` of devices.
+    static DEV_QI_GUARD: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Restores a thread-local boolean guard on drop (panic-safe reentrancy guard).
+struct ThreadGuard {
+    key: &'static std::thread::LocalKey<Cell<bool>>,
+    prev: bool,
+}
+
+impl ThreadGuard {
+    #[inline]
+    fn enter(key: &'static std::thread::LocalKey<Cell<bool>>) -> Self {
+        let prev = key.with(|c| c.replace(true));
+        Self { key, prev }
+    }
+}
+
+impl Drop for ThreadGuard {
+    #[inline]
+    fn drop(&mut self) {
+        let prev = self.prev;
+        self.key.with(|c| c.set(prev));
+    }
+}
 
 // ---------------------------------------------------------------------------
 // Helpers
@@ -193,13 +244,319 @@ unsafe fn release_raw(obj: *mut c_void) {
     }
 }
 
+#[inline]
+unsafe fn vtable_ptr(obj: *mut c_void) -> usize {
+    if obj.is_null() {
+        return 0;
+    }
+    // SAFETY: Caller guarantees `obj` is a live COM interface pointer whose first word is its vtable.
+    unsafe { *(obj as *const *const c_void) as usize }
+}
+
+#[inline]
+fn trace_cl_enabled() -> bool {
+    match TRACE_CL_STATE.load(Ordering::Acquire) {
+        1 => false,
+        2 => true,
+        _ => {
+            let on = std::env::var("MESH_HYBRID_TRACE_CL")
+                .map(|v| v == "1")
+                .unwrap_or(false);
+            TRACE_CL_STATE.store(if on { 2 } else { 1 }, Ordering::Release);
+            on
+        }
+    }
+}
+
+/// Appends one compact `{"type":"cl_trace",...}` line to the log directory's
+/// `capture.jsonl`. Zero-cost when `MESH_HYBRID_TRACE_CL` is not `1`.
+#[allow(clippy::too_many_arguments)]
+fn emit_cl_trace(
+    event: &str,
+    cl: usize,
+    vtable_before: usize,
+    vtable_after: usize,
+    typ: u32,
+    has_list6: bool,
+    has_list7: bool,
+    hooked: bool,
+) {
+    if !trace_cl_enabled() {
+        return;
+    }
+    let _guard = match TRACE_FILE_LOCK.lock() {
+        Ok(g) => g,
+        Err(p) => p.into_inner(),
+    };
+    let log_dir = mh_emu::cache::get_paths().log_dir;
+    if log_dir.as_os_str().is_empty() {
+        return;
+    }
+    let _ = std::fs::create_dir_all(&log_dir);
+    let path = log_dir.join("capture.jsonl");
+    if let Ok(mut f) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+    {
+        use std::io::Write;
+        let _ = writeln!(
+            f,
+            r#"{{"type":"cl_trace","event":"{event}","cl":"0x{cl:x}","vtable_before":"0x{vtable_before:x}","vtable_after":"0x{vtable_after:x}","type":{typ},"has_list6":{has_list6},"has_list7":{has_list7},"hooked":{hooked}}}"#
+        );
+    }
+}
+
+/// Runs a `QueryInterface` call with the CL QI post-hook disabled (prevents recursion).
+///
+/// # Safety
+/// `obj` must be null or a live COM interface pointer.
+unsafe fn cl_qi_guarded(obj: *mut c_void, iid: &GUID) -> *mut c_void {
+    let _guard = ThreadGuard::enter(&CL_QI_GUARD);
+    // SAFETY: Caller guarantees `obj` is a live COM interface pointer.
+    unsafe { qi_raw(obj, iid) }
+}
+
+/// Returns `(has_list6, has_list7, current_vtable_fully_hooked)` for tracing.
+///
+/// # Safety
+/// `cl` must be null or a live COM command-list pointer.
+unsafe fn cl_trace_flags(cl: *mut c_void) -> (bool, bool, bool) {
+    // SAFETY: Caller guarantees `cl` is a live COM command list.
+    let q6 = unsafe { cl_qi_guarded(cl, &IID_ID3D12_GRAPHICS_COMMAND_LIST6) };
+    let has_list6 = !q6.is_null();
+    if has_list6 {
+        // SAFETY: `q6` is an owned temporary reference returned by QueryInterface.
+        unsafe { release_raw(q6) };
+    }
+    // SAFETY: Caller guarantees `cl` is a live COM command list.
+    let q7 = unsafe { cl_qi_guarded(cl, &IID_ID3D12_GRAPHICS_COMMAND_LIST7) };
+    let has_list7 = !q7.is_null();
+    if has_list7 {
+        // SAFETY: `q7` is an owned temporary reference returned by QueryInterface.
+        unsafe { release_raw(q7) };
+    }
+    // SAFETY: Caller guarantees `cl` is a live COM command list.
+    let hooked = unsafe { cl_core_hooks_installed(cl) };
+    (has_list6, has_list7, hooked)
+}
+
+/// Reads `ID3D12CommandList::GetType` (slot 8) for trace output.
+///
+/// # Safety
+/// `cl` must be null or a live COM command-list pointer.
+unsafe fn cl_get_type(cl: *mut c_void) -> u32 {
+    if cl.is_null() {
+        return u32::MAX;
+    }
+    let cli = cl as *mut ID3D12CommandList;
+    // SAFETY: `cl` is a live `ID3D12CommandList*`; its vtable starts with a valid `ID3D12CommandListVtbl`.
+    let vtbl = unsafe { (*cli).vtbl };
+    if vtbl.is_null() {
+        return u32::MAX;
+    }
+    // SAFETY: `vtbl` is a valid `ID3D12CommandListVtbl` and `cli` is live.
+    unsafe { ((*vtbl).get_type)(cli as *mut c_void) }
+}
+
+/// True when the direct command-list vtable already carries our core hooks.
+/// Safe to call on COPY/VIDEO lists too: graphics-only slots are read only after
+/// a positive `QueryInterface(IID_ID3D12GraphicsCommandList)`.
+///
+/// # Safety
+/// `cl` must be null or a live COM command-list pointer.
+unsafe fn cl_core_hooks_installed(cl: *mut c_void) -> bool {
+    if cl.is_null() {
+        return false;
+    }
+    // SAFETY: `cl` is a live COM interface pointer starting with a vtable pointer.
+    let vt_addr = unsafe { vtable_ptr(cl) };
+    if vt_addr == 0 {
+        return false;
+    }
+    let vt = vt_addr as *const *mut c_void;
+    // SAFETY: Every COM vtable has at least the 3 `IUnknownVtbl` slots.
+    let (slot_qi, slot_release) = unsafe { (*vt.add(0), *vt.add(2)) };
+    if slot_qi != hk_cl_query_interface as *const () as *mut c_void
+        || slot_release != hk_cl_release as *const () as *mut c_void
+    {
+        return false;
+    }
+    // SAFETY: `cl` is a live command list; QueryInterface with the QI post-hook guarded.
+    let g = unsafe { cl_qi_guarded(cl, &IID_ID3D12_GRAPHICS_COMMAND_LIST) };
+    if g.is_null() {
+        // Non-graphics list (COPY/VIDEO): only the safe IUnknown hooks are installed.
+        return true;
+    }
+    // SAFETY: `g` is an owned temporary reference returned by QueryInterface.
+    unsafe { release_raw(g) };
+    // SAFETY: A graphics command list vtable has at least 60 slots (0..=59).
+    let (slot_close, slot_exec_indirect) = unsafe {
+        (
+            *vt.add(slots::CL_CLOSE),
+            *vt.add(slots::CL_EXECUTE_INDIRECT),
+        )
+    };
+    slot_close == hk_cl_close as *const () as *mut c_void
+        && slot_exec_indirect == hk_cl_execute_indirect as *const () as *mut c_void
+}
+
+/// True when the direct device vtable carries the core QueryInterface/CreateCommandList hooks.
+///
+/// # Safety
+/// `dev` must be null or a live `ID3D12Device*`-compatible interface pointer.
+unsafe fn device_direct_hooks_installed(dev: *mut c_void) -> bool {
+    if dev.is_null() {
+        return false;
+    }
+    // SAFETY: `dev` is a live device interface starting with a vtable pointer.
+    let vt_addr = unsafe { vtable_ptr(dev) };
+    if vt_addr == 0 {
+        return false;
+    }
+    let vt = vt_addr as *const *mut c_void;
+    // SAFETY: Every `ID3D12DeviceN` vtable has at least IUnknown (slot 0) and
+    // `CreateCommandList` (slot 12).
+    let (slot_qi, slot_ccl) = unsafe { (*vt.add(0), *vt.add(slots::DEV_CREATE_COMMAND_LIST)) };
+    slot_qi == hk_dev_query_interface as *const () as *mut c_void
+        && slot_ccl == hk_dev_create_command_list as *const () as *mut c_void
+}
+
+/// Re-arms hooks on a list about to be submitted to a queue if D3D12Core swapped
+/// its vtable (e.g. after `Reset`/`Close` state transitions).
+///
+/// # Safety
+/// `cl` must be null or a live COM command-list pointer.
+unsafe fn ensure_command_list_hooked(cl: *mut c_void) {
+    // SAFETY: Caller guarantees `cl` is null or a live command list.
+    if !unsafe { cl_core_hooks_installed(cl) } {
+        // SAFETY: `cl` is null or a live COM command-list pointer.
+        unsafe { hook_command_list(cl) };
+    }
+}
+
+/// Returns false for IUnknown/base D3D12 interfaces whose vtables may not have
+/// the full graphics command-list slot range. Every other successful QI from a
+/// command list is a (current or future) `ID3D12GraphicsCommandListN`.
+fn riid_is_hookable_cl_qi(iid: &GUID) -> bool {
+    use mh_d3d12_raw::guids::guid_eq;
+    !(guid_eq(iid, &IID_IUNKNOWN)
+        || guid_eq(iid, &IID_ID3D12_OBJECT)
+        || guid_eq(iid, &IID_ID3D12_DEVICE_CHILD)
+        || guid_eq(iid, &IID_ID3D12_COMMAND_LIST))
+}
+
+/// Accepts ONLY `ID3D12Device` (`Device0`) and `ID3D12Device1..17` IIDs.
+/// Any other successful QI on a device (DXGI adapters, debug/removal data,
+/// subobjects, etc.) must NOT have its vtable patched as a device vtable.
+fn riid_is_device_qi(iid: &GUID) -> bool {
+    use mh_d3d12_raw::guids::guid_eq;
+    guid_eq(iid, &IID_ID3D12_DEVICE)
+        || guid_eq(iid, &IID_ID3D12_DEVICE1)
+        || guid_eq(iid, &IID_ID3D12_DEVICE2)
+        || guid_eq(iid, &mh_d3d12_raw::guids::IID_ID3D12_DEVICE3)
+        || guid_eq(iid, &IID_ID3D12_DEVICE4)
+        || guid_eq(iid, &mh_d3d12_raw::guids::IID_ID3D12_DEVICE5)
+        || guid_eq(iid, &mh_d3d12_raw::guids::IID_ID3D12_DEVICE6)
+        || guid_eq(iid, &mh_d3d12_raw::guids::IID_ID3D12_DEVICE7)
+        || guid_eq(iid, &IID_ID3D12_DEVICE8)
+        || guid_eq(iid, &IID_ID3D12_DEVICE9)
+        || guid_eq(iid, &IID_ID3D12_DEVICE10)
+        || guid_eq(iid, &IID_ID3D12_DEVICE11)
+        || guid_eq(iid, &IID_ID3D12_DEVICE12)
+        || guid_eq(iid, &IID_ID3D12_DEVICE13)
+        || guid_eq(iid, &IID_ID3D12_DEVICE14)
+        || guid_eq(iid, &IID_ID3D12_DEVICE15)
+        || guid_eq(iid, &IID_ID3D12_DEVICE16)
+        || guid_eq(iid, &IID_ID3D12_DEVICE17)
+}
+
+// Enhanced-barrier access bits that can mutate resource contents (write/UAV/etc.).
+const BARRIER_ACCESS_WRITE_MASK: u32 = D3D12_BARRIER_ACCESS_RENDER_TARGET
+    | D3D12_BARRIER_ACCESS_UNORDERED_ACCESS
+    | D3D12_BARRIER_ACCESS_DEPTH_STENCIL_WRITE
+    | D3D12_BARRIER_ACCESS_STREAM_OUTPUT
+    | D3D12_BARRIER_ACCESS_COPY_DEST
+    | D3D12_BARRIER_ACCESS_RESOLVE_DEST
+    | D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_WRITE
+    | D3D12_BARRIER_ACCESS_VIDEO_DECODE_WRITE
+    | D3D12_BARRIER_ACCESS_VIDEO_PROCESS_WRITE
+    | D3D12_BARRIER_ACCESS_VIDEO_ENCODE_WRITE;
+
+#[inline]
+fn barrier_access_has_write(access: u32) -> bool {
+    (access & BARRIER_ACCESS_WRITE_MASK) != 0
+}
+
+/// Scans `D3D12_BARRIER_GROUP` entries and reports topology-cache mutations:
+/// - `on_global()` for any GLOBAL barrier group with a write/UAV `AccessAfter`
+/// - `on_resource(pResource)` for BUFFER barriers referencing a resource
+///
+/// # Safety
+/// `groups` must be null or point to `num` readable `D3D12_BARRIER_GROUP`
+/// entries; each non-null group `p*Barriers` array must contain `NumBarriers`
+/// readable entries per the D3D12 Enhanced Barriers contract.
+unsafe fn scan_barrier_groups(
+    groups: *const D3D12BarrierGroup,
+    num: u32,
+    mut on_global: impl FnMut(),
+    mut on_resource: impl FnMut(usize),
+) {
+    if groups.is_null() || num == 0 {
+        return;
+    }
+    // SAFETY: Caller guarantees `groups` points to `num` readable barrier groups.
+    let gs: &[D3D12BarrierGroup] = unsafe { core::slice::from_raw_parts(groups, num as usize) };
+    for g in gs {
+        let typ: D3D12BarrierType = g.typ;
+        match typ {
+            D3D12_BARRIER_TYPE_GLOBAL => {
+                if g.num_barriers == 0 {
+                    continue;
+                }
+                // SAFETY: GLOBAL group selects the `pGlobalBarriers` union member.
+                let ptr = unsafe { g.barriers.p_global_barriers };
+                if ptr.is_null() {
+                    continue;
+                }
+                // SAFETY: D3D12 guarantees `NumBarriers` readable global barriers.
+                let bars: &[D3D12GlobalBarrier] =
+                    unsafe { core::slice::from_raw_parts(ptr, g.num_barriers as usize) };
+                if bars.iter().any(|b| barrier_access_has_write(b.access_after)) {
+                    on_global();
+                }
+            }
+            D3D12_BARRIER_TYPE_BUFFER => {
+                if g.num_barriers == 0 {
+                    continue;
+                }
+                // SAFETY: BUFFER group selects the `pBufferBarriers` union member.
+                let ptr = unsafe { g.barriers.p_buffer_barriers };
+                if ptr.is_null() {
+                    continue;
+                }
+                // SAFETY: D3D12 guarantees `NumBarriers` readable buffer barriers.
+                let bars: &[D3D12BufferBarrier] =
+                    unsafe { core::slice::from_raw_parts(ptr, g.num_barriers as usize) };
+                for b in bars {
+                    if !b.p_resource.is_null() {
+                        on_resource(b.p_resource as usize);
+                    }
+                }
+            }
+            // TEXTURE barriers do not cover tracked topology-cache buffers.
+            _ => {}
+        }
+    }
+}
+
 /// Policy for `ID3D12Device::CreateCommandList` / `ID3D12Device4::CreateCommandList1`:
 /// every non-null returned command list is offered to [`hook_command_list`], regardless
 /// of its `D3D12_COMMAND_LIST_TYPE` (DIRECT, COMPUTE, BUNDLE, COPY, VIDEO_* or future
 /// values). This guarantees bundles and all graphics-capable lists receive every
-/// `ID3D12GraphicsCommandList*` hook. `hook_command_list` probes
-/// `ID3D12GraphicsCommandList6` / `ID3D12GraphicsCommandList` via `QueryInterface`, so
-/// non-graphics lists (COPY/VIDEO_*) only get the harmless `IUnknown::Release` hook.
+/// `ID3D12GraphicsCommandList*` hook. `hook_command_list` validates each interface via
+/// `QueryInterface`, so non-graphics lists (COPY/VIDEO_*) only get the harmless
+/// `IUnknown` QueryInterface/Release hooks.
 #[inline]
 fn should_hook_command_list(_typ: D3D12CommandListType) -> bool {
     true
@@ -461,6 +818,314 @@ fn desc_has_dispatch_mesh(desc: *const D3D12CommandSignatureDesc) -> bool {
 // Public hook installers
 // ---------------------------------------------------------------------------
 
+unsafe fn hook_dev_query_interface_slot(ptr: *mut c_void) {
+    if ptr.is_null() {
+        return;
+    }
+    // SAFETY: `ptr` is a live COM interface pointer; slot 0 is `IUnknown::QueryInterface`.
+    unsafe {
+        T_DEV_QUERY_INTERFACE.hook_slot(
+            ptr,
+            slots::UNKNOWN_QUERY_INTERFACE,
+            hk_dev_query_interface as *const () as *mut c_void,
+        );
+    }
+}
+
+/// Patches the base `ID3D12Device` (44-slot) hooks on a validated device vtable.
+unsafe fn hook_device_base_slots(ptr: *mut c_void) {
+    if ptr.is_null() {
+        return;
+    }
+    // SAFETY: Caller validated `ptr` implements `ID3D12Device` (via QI) so its
+    // vtable has at least 44 slots with the verified slot indices below.
+    unsafe {
+        T_DEV_CREATE_COMMAND_QUEUE.hook_slot(
+            ptr,
+            slots::DEV_CREATE_COMMAND_QUEUE,
+            hk_dev_create_command_queue as *const () as *mut c_void,
+        );
+        T_DEV_CREATE_GRAPHICS_PSO.hook_slot(
+            ptr,
+            slots::DEV_CREATE_GRAPHICS_PIPELINE_STATE,
+            hk_dev_create_graphics_pso as *const () as *mut c_void,
+        );
+        T_DEV_CREATE_COMPUTE_PSO.hook_slot(
+            ptr,
+            slots::DEV_CREATE_COMPUTE_PIPELINE_STATE,
+            hk_dev_create_compute_pso as *const () as *mut c_void,
+        );
+        T_DEV_CREATE_COMMAND_LIST.hook_slot(
+            ptr,
+            slots::DEV_CREATE_COMMAND_LIST,
+            hk_dev_create_command_list as *const () as *mut c_void,
+        );
+        T_DEV_CHECK_FEATURE_SUPPORT.hook_slot(
+            ptr,
+            slots::DEV_CHECK_FEATURE_SUPPORT,
+            hk_dev_check_feature_support as *const () as *mut c_void,
+        );
+        T_DEV_CREATE_DESCRIPTOR_HEAP.hook_slot(
+            ptr,
+            slots::DEV_CREATE_DESCRIPTOR_HEAP,
+            hk_dev_create_descriptor_heap as *const () as *mut c_void,
+        );
+        T_DEV_CREATE_ROOT_SIGNATURE.hook_slot(
+            ptr,
+            slots::DEV_CREATE_ROOT_SIGNATURE,
+            hk_dev_create_root_signature as *const () as *mut c_void,
+        );
+        T_DEV_CREATE_CBV.hook_slot(
+            ptr,
+            slots::DEV_CREATE_CONSTANT_BUFFER_VIEW,
+            hk_dev_create_constant_buffer_view as *const () as *mut c_void,
+        );
+        T_DEV_CREATE_SRV.hook_slot(
+            ptr,
+            slots::DEV_CREATE_SHADER_RESOURCE_VIEW,
+            hk_dev_create_srv as *const () as *mut c_void,
+        );
+        T_DEV_CREATE_UAV.hook_slot(
+            ptr,
+            slots::DEV_CREATE_UNORDERED_ACCESS_VIEW,
+            hk_dev_create_uav as *const () as *mut c_void,
+        );
+        T_DEV_CREATE_COMMITTED_RESOURCE.hook_slot(
+            ptr,
+            slots::DEV_CREATE_COMMITTED_RESOURCE,
+            hk_dev_create_committed_resource as *const () as *mut c_void,
+        );
+        T_DEV_CREATE_PLACED_RESOURCE.hook_slot(
+            ptr,
+            slots::DEV_CREATE_PLACED_RESOURCE,
+            hk_dev_create_placed_resource as *const () as *mut c_void,
+        );
+        T_DEV_CREATE_RESERVED_RESOURCE.hook_slot(
+            ptr,
+            slots::DEV_CREATE_RESERVED_RESOURCE,
+            hk_dev_create_reserved_resource as *const () as *mut c_void,
+        );
+        T_DEV_CREATE_COMMAND_SIGNATURE.hook_slot(
+            ptr,
+            slots::DEV_CREATE_COMMAND_SIGNATURE,
+            hk_dev_create_command_signature as *const () as *mut c_void,
+        );
+    }
+}
+
+/// Patches `ID3D12Device1` (`CreatePipelineLibrary`, slot 44) on a validated vtable.
+unsafe fn hook_device1_slots(ptr: *mut c_void) {
+    if ptr.is_null() {
+        return;
+    }
+    // SAFETY: Caller validated `ptr` implements `ID3D12Device1` (>=47 slots).
+    unsafe {
+        hook_device_base_slots(ptr);
+        T_DEV_CREATE_PIPELINE_LIBRARY.hook_slot(
+            ptr,
+            slots::DEV_CREATE_PIPELINE_LIBRARY,
+            hk_dev_create_pipeline_library as *const () as *mut c_void,
+        );
+    }
+}
+
+/// Patches `ID3D12Device2` (`CreatePipelineState`, slot 47) on a validated vtable.
+unsafe fn hook_device2_slots(ptr: *mut c_void) {
+    if ptr.is_null() {
+        return;
+    }
+    // SAFETY: Caller validated `ptr` implements `ID3D12Device2` (>=48 slots).
+    unsafe {
+        hook_device1_slots(ptr);
+        T_DEV_CREATE_PIPELINE_STATE.hook_slot(
+            ptr,
+            slots::DEV_CREATE_PIPELINE_STATE,
+            hk_dev_create_pipeline_state as *const () as *mut c_void,
+        );
+    }
+}
+
+/// Patches `ID3D12Device4` (`CreateCommandList1`, slots 51/53) on a validated vtable.
+unsafe fn hook_device4_slots(ptr: *mut c_void) {
+    if ptr.is_null() {
+        return;
+    }
+    // SAFETY: Caller validated `ptr` implements `ID3D12Device4` (>=57 slots).
+    unsafe {
+        hook_device2_slots(ptr);
+        T_DEV_CREATE_COMMAND_LIST1.hook_slot(
+            ptr,
+            slots::DEV_CREATE_COMMAND_LIST1,
+            hk_dev_create_command_list1 as *const () as *mut c_void,
+        );
+        T_DEV_CREATE_COMMITTED_RESOURCE1.hook_slot(
+            ptr,
+            slots::DEV_CREATE_COMMITTED_RESOURCE1,
+            hk_dev_create_committed_resource1 as *const () as *mut c_void,
+        );
+    }
+}
+
+/// Patches `ID3D12Device8` (`CreateCommittedResource2`/`CreatePlacedResource1`, slots 69/70)
+/// on a validated vtable.
+unsafe fn hook_device8_slots(ptr: *mut c_void) {
+    if ptr.is_null() {
+        return;
+    }
+    // SAFETY: Caller validated `ptr` implements `ID3D12Device8` (>=73 slots).
+    unsafe {
+        hook_device4_slots(ptr);
+        T_DEV_CREATE_COMMITTED_RESOURCE2.hook_slot(
+            ptr,
+            slots::DEV_CREATE_COMMITTED_RESOURCE2,
+            hk_dev_create_committed_resource2 as *const () as *mut c_void,
+        );
+        T_DEV_CREATE_PLACED_RESOURCE1.hook_slot(
+            ptr,
+            slots::DEV_CREATE_PLACED_RESOURCE1,
+            hk_dev_create_placed_resource1 as *const () as *mut c_void,
+        );
+    }
+}
+
+/// Patches `ID3D12Device9` (`CreateCommandQueue1`, slot 75) on a validated vtable.
+unsafe fn hook_device9_slots(ptr: *mut c_void) {
+    if ptr.is_null() {
+        return;
+    }
+    // SAFETY: Caller validated `ptr` implements `ID3D12Device9` (>=76 slots).
+    unsafe {
+        hook_device8_slots(ptr);
+        T_DEV_CREATE_COMMAND_QUEUE1.hook_slot(
+            ptr,
+            slots::DEV_CREATE_COMMAND_QUEUE1,
+            hk_dev_create_command_queue1 as *const () as *mut c_void,
+        );
+    }
+}
+
+unsafe fn hook_device_locked(obj: *mut c_void) {
+    // SAFETY: Caller guarantees `obj` is a live COM pointer.
+    let dev = unsafe { qi_raw(obj, &IID_ID3D12_DEVICE) };
+    if dev.is_null() {
+        return;
+    }
+    pin_self();
+    // Never patch `obj`'s vtable as a device vtable unless the validated
+    // `ID3D12Device` QI actually shares that pointer/vtable (non-device QI
+    // results such as DXGI interfaces must stay untouched).
+    // SAFETY: `obj` and `dev` are live COM interface pointers; `vtable_ptr` only
+    // reads the leading vtable pointer word of each.
+    let direct_ok = obj == dev || unsafe { vtable_ptr(obj) == vtable_ptr(dev) };
+
+    // SAFETY: `QI(ID3D12Device)` succeeded on `dev`, so it exposes at least the
+    // 44-slot `ID3D12Device` vtable and slot 0 QueryInterface. `obj` is only
+    // patched when it is the same pointer/vtable as the validated `dev`.
+    unsafe {
+        hook_dev_query_interface_slot(dev);
+        hook_device_base_slots(dev);
+        if direct_ok {
+            hook_dev_query_interface_slot(obj);
+            hook_device_base_slots(obj);
+        }
+    }
+
+    // Query each optional device interface; only the slots validated by a positive QI
+    // are patched on the QI pointers (and on the direct object vtable only when it is
+    // the validated device vtable).
+    // SAFETY: Each QI result is a live interface reference released after patching.
+    unsafe {
+        let dev1 = qi_raw(obj, &IID_ID3D12_DEVICE1);
+        if !dev1.is_null() {
+            hook_dev_query_interface_slot(dev1);
+            hook_device1_slots(dev1);
+            if direct_ok {
+                hook_device1_slots(obj);
+            }
+            release_raw(dev1);
+        }
+        let dev2 = qi_raw(obj, &IID_ID3D12_DEVICE2);
+        if !dev2.is_null() {
+            hook_dev_query_interface_slot(dev2);
+            hook_device2_slots(dev2);
+            if direct_ok {
+                hook_device2_slots(obj);
+            }
+            release_raw(dev2);
+        }
+        let dev4 = qi_raw(obj, &IID_ID3D12_DEVICE4);
+        if !dev4.is_null() {
+            hook_dev_query_interface_slot(dev4);
+            hook_device4_slots(dev4);
+            if direct_ok {
+                hook_device4_slots(obj);
+            }
+            release_raw(dev4);
+        }
+        let dev8 = qi_raw(obj, &IID_ID3D12_DEVICE8);
+        if !dev8.is_null() {
+            hook_dev_query_interface_slot(dev8);
+            hook_device8_slots(dev8);
+            if direct_ok {
+                hook_device8_slots(obj);
+            }
+            release_raw(dev8);
+        }
+        let dev9 = qi_raw(obj, &IID_ID3D12_DEVICE9);
+        if !dev9.is_null() {
+            hook_dev_query_interface_slot(dev9);
+            hook_device9_slots(dev9);
+            if direct_ok {
+                hook_device9_slots(obj);
+            }
+            release_raw(dev9);
+        }
+        // DirectX-Headers / Agility SDK define Device10..Device17; all inherit Device9.
+        // Newer runtime interfaces beyond these are still covered on the fly by
+        // `hk_dev_query_interface` (filtered by `riid_is_device_qi`).
+        for iid in [
+            &IID_ID3D12_DEVICE10,
+            &IID_ID3D12_DEVICE11,
+            &IID_ID3D12_DEVICE12,
+            &IID_ID3D12_DEVICE13,
+            &IID_ID3D12_DEVICE14,
+            &IID_ID3D12_DEVICE15,
+            &IID_ID3D12_DEVICE16,
+            &IID_ID3D12_DEVICE17,
+        ] {
+            let dq = qi_raw(obj, iid);
+            if !dq.is_null() {
+                hook_dev_query_interface_slot(dq);
+                hook_device9_slots(dq);
+                if direct_ok {
+                    hook_device9_slots(obj);
+                }
+                release_raw(dq);
+            }
+        }
+
+        // Probe native 16-bit shader ops capability via the unhooked original.
+        if let Some(cf) = orig_fn::<FnDevCheckFeatureSupport>(&T_DEV_CHECK_FEATURE_SUPPORT, dev) {
+            let mut o4 = D3D12FeatureDataD3D12Options4::default();
+            let hr = cf(
+                dev as *mut ID3D12Device,
+                D3D12_FEATURE_D3D12_OPTIONS4,
+                &mut o4 as *mut _ as *mut c_void,
+                size_of::<D3D12FeatureDataD3D12Options4>() as u32,
+            );
+            if hr >= 0 {
+                let n16 = o4.native_16bit_shader_ops_supported != 0;
+                NATIVE_16BIT_OPS.store(n16, Ordering::Release);
+                mh_emu::set_device_native16(dev as *mut ID3D12Device, n16);
+            }
+        }
+
+        mh_emu::on_device_created(dev as *mut ID3D12Device);
+
+        release_raw(dev);
+    }
+}
+
 /// Hooks COM vtable slots on a newly created `ID3D12Device*` hierarchy.
 ///
 /// # Safety
@@ -470,167 +1135,9 @@ pub unsafe fn hook_device(obj: *mut c_void) {
         return;
     }
     let _ = std::panic::catch_unwind(|| {
+        let _guard = ThreadGuard::enter(&DEV_QI_GUARD);
         // SAFETY: Caller guarantees `obj` is a live COM pointer.
-        let dev = unsafe { qi_raw(obj, &IID_ID3D12_DEVICE) };
-        if dev.is_null() {
-            return;
-        }
-        pin_self();
-
-        // SAFETY: `dev` is a live `ID3D12Device` with verified vtable slot indices.
-        unsafe {
-            T_DEV_CREATE_COMMAND_QUEUE.hook_slot(
-                dev,
-                slots::DEV_CREATE_COMMAND_QUEUE,
-                hk_dev_create_command_queue as *const () as *mut c_void,
-            );
-            T_DEV_CREATE_GRAPHICS_PSO.hook_slot(
-                dev,
-                slots::DEV_CREATE_GRAPHICS_PIPELINE_STATE,
-                hk_dev_create_graphics_pso as *const () as *mut c_void,
-            );
-            T_DEV_CREATE_COMPUTE_PSO.hook_slot(
-                dev,
-                slots::DEV_CREATE_COMPUTE_PIPELINE_STATE,
-                hk_dev_create_compute_pso as *const () as *mut c_void,
-            );
-            T_DEV_CREATE_COMMAND_LIST.hook_slot(
-                dev,
-                slots::DEV_CREATE_COMMAND_LIST,
-                hk_dev_create_command_list as *const () as *mut c_void,
-            );
-            T_DEV_CHECK_FEATURE_SUPPORT.hook_slot(
-                dev,
-                slots::DEV_CHECK_FEATURE_SUPPORT,
-                hk_dev_check_feature_support as *const () as *mut c_void,
-            );
-            T_DEV_CREATE_DESCRIPTOR_HEAP.hook_slot(
-                dev,
-                slots::DEV_CREATE_DESCRIPTOR_HEAP,
-                hk_dev_create_descriptor_heap as *const () as *mut c_void,
-            );
-            T_DEV_CREATE_ROOT_SIGNATURE.hook_slot(
-                dev,
-                slots::DEV_CREATE_ROOT_SIGNATURE,
-                hk_dev_create_root_signature as *const () as *mut c_void,
-            );
-            T_DEV_CREATE_CBV.hook_slot(
-                dev,
-                slots::DEV_CREATE_CONSTANT_BUFFER_VIEW,
-                hk_dev_create_constant_buffer_view as *const () as *mut c_void,
-            );
-            T_DEV_CREATE_SRV.hook_slot(
-                dev,
-                slots::DEV_CREATE_SHADER_RESOURCE_VIEW,
-                hk_dev_create_srv as *const () as *mut c_void,
-            );
-            T_DEV_CREATE_UAV.hook_slot(
-                dev,
-                slots::DEV_CREATE_UNORDERED_ACCESS_VIEW,
-                hk_dev_create_uav as *const () as *mut c_void,
-            );
-            T_DEV_CREATE_COMMITTED_RESOURCE.hook_slot(
-                dev,
-                slots::DEV_CREATE_COMMITTED_RESOURCE,
-                hk_dev_create_committed_resource as *const () as *mut c_void,
-            );
-            T_DEV_CREATE_PLACED_RESOURCE.hook_slot(
-                dev,
-                slots::DEV_CREATE_PLACED_RESOURCE,
-                hk_dev_create_placed_resource as *const () as *mut c_void,
-            );
-            T_DEV_CREATE_RESERVED_RESOURCE.hook_slot(
-                dev,
-                slots::DEV_CREATE_RESERVED_RESOURCE,
-                hk_dev_create_reserved_resource as *const () as *mut c_void,
-            );
-            T_DEV_CREATE_COMMAND_SIGNATURE.hook_slot(
-                dev,
-                slots::DEV_CREATE_COMMAND_SIGNATURE,
-                hk_dev_create_command_signature as *const () as *mut c_void,
-            );
-        }
-
-        // SAFETY: Query optional higher device interfaces and patch their slots.
-        unsafe {
-            let dev1 = qi_raw(dev, &IID_ID3D12_DEVICE1);
-            if !dev1.is_null() {
-                T_DEV_CREATE_PIPELINE_LIBRARY.hook_slot(
-                    dev1,
-                    slots::DEV_CREATE_PIPELINE_LIBRARY,
-                    hk_dev_create_pipeline_library as *const () as *mut c_void,
-                );
-                release_raw(dev1);
-            }
-            let dev2 = qi_raw(dev, &IID_ID3D12_DEVICE2);
-            if !dev2.is_null() {
-                T_DEV_CREATE_PIPELINE_STATE.hook_slot(
-                    dev2,
-                    slots::DEV_CREATE_PIPELINE_STATE,
-                    hk_dev_create_pipeline_state as *const () as *mut c_void,
-                );
-                release_raw(dev2);
-            }
-            let dev4 = qi_raw(dev, &IID_ID3D12_DEVICE4);
-            if !dev4.is_null() {
-                T_DEV_CREATE_COMMAND_LIST1.hook_slot(
-                    dev4,
-                    slots::DEV_CREATE_COMMAND_LIST1,
-                    hk_dev_create_command_list1 as *const () as *mut c_void,
-                );
-                T_DEV_CREATE_COMMITTED_RESOURCE1.hook_slot(
-                    dev4,
-                    slots::DEV_CREATE_COMMITTED_RESOURCE1,
-                    hk_dev_create_committed_resource1 as *const () as *mut c_void,
-                );
-                release_raw(dev4);
-            }
-            let dev8 = qi_raw(dev, &IID_ID3D12_DEVICE8);
-            if !dev8.is_null() {
-                T_DEV_CREATE_COMMITTED_RESOURCE2.hook_slot(
-                    dev8,
-                    slots::DEV_CREATE_COMMITTED_RESOURCE2,
-                    hk_dev_create_committed_resource2 as *const () as *mut c_void,
-                );
-                T_DEV_CREATE_PLACED_RESOURCE1.hook_slot(
-                    dev8,
-                    slots::DEV_CREATE_PLACED_RESOURCE1,
-                    hk_dev_create_placed_resource1 as *const () as *mut c_void,
-                );
-                release_raw(dev8);
-            }
-            let dev9 = qi_raw(dev, &IID_ID3D12_DEVICE9);
-            if !dev9.is_null() {
-                T_DEV_CREATE_COMMAND_QUEUE1.hook_slot(
-                    dev9,
-                    slots::DEV_CREATE_COMMAND_QUEUE1,
-                    hk_dev_create_command_queue1 as *const () as *mut c_void,
-                );
-                release_raw(dev9);
-            }
-
-            // Probe native 16-bit shader ops capability via the unhooked original.
-            if let Some(cf) =
-                orig_fn::<FnDevCheckFeatureSupport>(&T_DEV_CHECK_FEATURE_SUPPORT, dev)
-            {
-                let mut o4 = D3D12FeatureDataD3D12Options4::default();
-                let hr = cf(
-                    dev as *mut ID3D12Device,
-                    D3D12_FEATURE_D3D12_OPTIONS4,
-                    &mut o4 as *mut _ as *mut c_void,
-                    size_of::<D3D12FeatureDataD3D12Options4>() as u32,
-                );
-                if hr >= 0 {
-                    let n16 = o4.native_16bit_shader_ops_supported != 0;
-                    NATIVE_16BIT_OPS.store(n16, Ordering::Release);
-                    mh_emu::set_device_native16(dev as *mut ID3D12Device, n16);
-                }
-            }
-
-            mh_emu::on_device_created(dev as *mut ID3D12Device);
-
-            release_raw(dev);
-        }
+        unsafe { hook_device_locked(obj) };
     });
 }
 
@@ -907,7 +1414,158 @@ unsafe fn hook_cl_release_slot(obj: *mut c_void) {
     }
 }
 
-/// Hooks `ID3D12GraphicsCommandList` (and `DispatchMesh` on `GraphicsCommandList6`).
+#[inline]
+unsafe fn hook_cl_query_interface_slot(obj: *mut c_void) {
+    if obj.is_null() {
+        return;
+    }
+    // SAFETY: Caller guarantees `obj` is a live COM interface pointer whose slot 0 is IUnknown::QueryInterface.
+    unsafe {
+        T_CL_QUERY_INTERFACE.hook_slot(
+            obj,
+            slots::UNKNOWN_QUERY_INTERFACE,
+            hk_cl_query_interface as *const () as *mut c_void,
+        );
+    }
+}
+
+#[inline]
+unsafe fn hook_cl_render_pass_slots(obj: *mut c_void) {
+    if obj.is_null() {
+        return;
+    }
+    // SAFETY: Caller validated `ID3D12GraphicsCommandList4` (>=77 slots) for `obj`.
+    unsafe {
+        T_CL_BEGIN_RENDER_PASS.hook_slot(
+            obj,
+            slots::CL_BEGIN_RENDER_PASS,
+            hk_cl_begin_render_pass as *const () as *mut c_void,
+        );
+        T_CL_END_RENDER_PASS.hook_slot(
+            obj,
+            slots::CL_END_RENDER_PASS,
+            hk_cl_end_render_pass as *const () as *mut c_void,
+        );
+    }
+}
+
+#[inline]
+unsafe fn hook_cl_dispatch_mesh_slot(obj: *mut c_void) {
+    if obj.is_null() {
+        return;
+    }
+    // SAFETY: Caller validated `ID3D12GraphicsCommandList6` (>=80 slots) for `obj`.
+    unsafe {
+        T_CL_DISPATCH_MESH.hook_slot(
+            obj,
+            slots::CL_DISPATCH_MESH,
+            hk_cl_dispatch_mesh as *const () as *mut c_void,
+        );
+    }
+}
+
+#[inline]
+unsafe fn hook_cl_barrier_slot(obj: *mut c_void) {
+    if obj.is_null() {
+        return;
+    }
+    // SAFETY: Caller validated `ID3D12GraphicsCommandList7` (>=81 slots) for `obj`.
+    unsafe {
+        T_CL_BARRIER.hook_slot(
+            obj,
+            slots::CL_BARRIER,
+            hk_cl_barrier as *const () as *mut c_void,
+        );
+    }
+}
+
+/// Patches the full graphics command-list hook chain for `ptr`, limited to the
+/// interfaces validated by positive QI earlier for this object.
+unsafe fn hook_graphics_cl_ptr(
+    ptr: *mut c_void,
+    has_list4: bool,
+    has_list6: bool,
+    has_list7: bool,
+) {
+    if ptr.is_null() {
+        return;
+    }
+    // SAFETY: Caller validated `ptr` is a graphics command list (>=60 slots) and
+    // each higher interface flag only enables slots within that validated vtable range.
+    unsafe {
+        hook_cl_query_interface_slot(ptr);
+        hook_cl_release_slot(ptr);
+        hook_base_cl_slots(ptr);
+        if has_list4 {
+            hook_cl_render_pass_slots(ptr);
+        }
+        if has_list6 {
+            hook_cl_dispatch_mesh_slot(ptr);
+        }
+        if has_list7 {
+            hook_cl_barrier_slot(ptr);
+        }
+    }
+}
+
+unsafe fn hook_command_list_locked(obj: *mut c_void) {
+    // SAFETY: Caller guarantees `obj` is a live COM pointer; slots 0 and 2 are
+    // IUnknown::QueryInterface/Release on every COM interface.
+    unsafe {
+        hook_cl_query_interface_slot(obj);
+        hook_cl_release_slot(obj);
+    }
+
+    // Validate each interface before touching its slots (out-of-range safety).
+    // SAFETY: Caller guarantees `obj` is a live COM pointer; guarded QI avoids recursion.
+    let l = unsafe { cl_qi_guarded(obj, &IID_ID3D12_GRAPHICS_COMMAND_LIST) };
+    if l.is_null() {
+        // Non-graphics list (COPY/VIDEO_*): IUnknown QI/Release hooks are all that apply.
+        return;
+    }
+    // SAFETY: `obj` is a live COM pointer; guarded QI avoids recursion.
+    let l4 = unsafe { cl_qi_guarded(obj, &IID_ID3D12_GRAPHICS_COMMAND_LIST4) };
+    // SAFETY: `obj` is a live COM pointer; guarded QI avoids recursion.
+    let l6 = unsafe { cl_qi_guarded(obj, &IID_ID3D12_GRAPHICS_COMMAND_LIST6) };
+    // SAFETY: `obj` is a live COM pointer; guarded QI avoids recursion.
+    let l7 = unsafe { cl_qi_guarded(obj, &IID_ID3D12_GRAPHICS_COMMAND_LIST7) };
+    let has_l7 = !l7.is_null();
+    let has_l6 = !l6.is_null() || has_l7;
+    let has_l4 = !l4.is_null() || has_l6;
+    // Only patch graphics slots on the direct `obj` vtable if the validated
+    // `ID3D12GraphicsCommandList` QI shares the same pointer/vtable; otherwise
+    // patch only the validated QI interface pointers (l/l4/l6/l7).
+    // SAFETY: `l` and `obj` are live COM interface pointers; `vtable_ptr` only
+    // reads the leading vtable pointer word of each.
+    let direct_graphics_ok = l == obj || unsafe { vtable_ptr(l) == vtable_ptr(obj) };
+
+    // SAFETY: All QI results are live interface references; slots 0/2 on `obj` are
+    // safe for every COM interface. Graphics slots are only patched on the validated
+    // QI pointers, and on `obj` only when it shares the validated graphics vtable.
+    unsafe {
+        if direct_graphics_ok {
+            hook_graphics_cl_ptr(obj, has_l4, has_l6, has_l7);
+        } else {
+            hook_graphics_cl_ptr(l, false, false, false);
+        }
+        if has_l4 {
+            hook_graphics_cl_ptr(l4, true, false, false);
+            release_raw(l4);
+        }
+        if has_l6 {
+            hook_graphics_cl_ptr(l6, true, true, false);
+            release_raw(l6);
+        }
+        if has_l7 {
+            hook_graphics_cl_ptr(l7, true, true, true);
+            release_raw(l7);
+        }
+        release_raw(l);
+    }
+}
+
+/// Hooks `ID3D12GraphicsCommandList` (and `DispatchMesh`/`Barrier` on
+/// `GraphicsCommandList6`/`7` when supported by positive QI).
 ///
 /// # Safety
 /// `obj` must be null or a live COM interface pointer.
@@ -917,39 +1575,9 @@ pub unsafe fn hook_command_list(obj: *mut c_void) {
     }
     let _ = std::panic::catch_unwind(|| {
         pin_self();
-        // SAFETY: Caller guarantees `obj` is a live COM pointer whose IUnknown::Release slot is at index 2.
-        unsafe { hook_cl_release_slot(obj) };
+        let _guard = ThreadGuard::enter(&CL_QI_GUARD);
         // SAFETY: Caller guarantees `obj` is a live COM pointer.
-        unsafe {
-            let l6 = qi_raw(obj, &IID_ID3D12_GRAPHICS_COMMAND_LIST6);
-            if !l6.is_null() {
-                hook_cl_release_slot(l6);
-                hook_base_cl_slots(l6);
-                T_CL_BEGIN_RENDER_PASS.hook_slot(
-                    l6,
-                    slots::CL_BEGIN_RENDER_PASS,
-                    hk_cl_begin_render_pass as *const () as *mut c_void,
-                );
-                T_CL_END_RENDER_PASS.hook_slot(
-                    l6,
-                    slots::CL_END_RENDER_PASS,
-                    hk_cl_end_render_pass as *const () as *mut c_void,
-                );
-                T_CL_DISPATCH_MESH.hook_slot(
-                    l6,
-                    slots::CL_DISPATCH_MESH,
-                    hk_cl_dispatch_mesh as *const () as *mut c_void,
-                );
-                release_raw(l6);
-                return;
-            }
-            let l = qi_raw(obj, &IID_ID3D12_GRAPHICS_COMMAND_LIST);
-            if !l.is_null() {
-                hook_cl_release_slot(l);
-                hook_base_cl_slots(l);
-                release_raw(l);
-            }
-        }
+        unsafe { hook_command_list_locked(obj) };
     });
 }
 
@@ -975,6 +1603,14 @@ pub unsafe fn hook_factory(obj: *mut c_void) {
                 slots::FACTORY_CREATE_DEVICE,
                 hk_fac_create_device as *const () as *mut c_void,
             );
+            // Patch the direct pointer only when it shares the validated factory vtable.
+            if obj == fac || vtable_ptr(obj) == vtable_ptr(fac) {
+                T_FAC_CREATE_DEVICE.hook_slot(
+                    obj,
+                    slots::FACTORY_CREATE_DEVICE,
+                    hk_fac_create_device as *const () as *mut c_void,
+                );
+            }
             release_raw(fac);
         }
     });
@@ -1002,6 +1638,13 @@ pub unsafe fn hook_sdk_config(obj: *mut c_void) {
                 slots::SDK_CREATE_DEVICE_FACTORY,
                 hk_sdk_create_device_factory as *const () as *mut c_void,
             );
+            if obj == cfg || vtable_ptr(obj) == vtable_ptr(cfg) {
+                T_SDK_CREATE_DEVICE_FACTORY.hook_slot(
+                    obj,
+                    slots::SDK_CREATE_DEVICE_FACTORY,
+                    hk_sdk_create_device_factory as *const () as *mut c_void,
+                );
+            }
             release_raw(cfg);
         }
     });
@@ -1151,6 +1794,23 @@ type FnDevCreateCommandQueue1 = unsafe extern "system" fn(
 ) -> HRESULT;
 
 type FnIUnknownRelease = unsafe extern "system" fn(*mut IUnknown) -> u32;
+type FnIUnknownQueryInterface = unsafe extern "system" fn(
+    *mut IUnknown,
+    *const GUID,
+    *mut *mut c_void,
+) -> HRESULT;
+type FnClBarrier = unsafe extern "system" fn(
+    *mut ID3D12GraphicsCommandList7,
+    u32,
+    *const D3D12BarrierGroup,
+);
+#[cfg(test)]
+type FnDevCreateCommandAllocator = unsafe extern "system" fn(
+    *mut ID3D12Device,
+    D3D12CommandListType,
+    *const GUID,
+    *mut *mut c_void,
+) -> HRESULT;
 
 type FnQExecuteCommandLists =
     unsafe extern "system" fn(*mut ID3D12CommandQueue, u32, *const *mut ID3D12CommandList);
@@ -1257,6 +1917,35 @@ type FnSdkCreateDeviceFactory = unsafe extern "system" fn(
 // ---------------------------------------------------------------------------
 // Device hooks
 // ---------------------------------------------------------------------------
+unsafe extern "system" fn hk_dev_query_interface(
+    this: *mut IUnknown,
+    riid: *const GUID,
+    ppv: *mut *mut c_void,
+) -> HRESULT {
+    // SAFETY: `this` is a live device interface whose slot 0 was hooked from T_DEV_QUERY_INTERFACE.
+    let Some(o) =
+        (unsafe { orig_fn::<FnIUnknownQueryInterface>(&T_DEV_QUERY_INTERFACE, this as *mut _) })
+    else {
+        return E_FAIL;
+    };
+    // SAFETY: Forwards exact QueryInterface arguments to the original implementation.
+    let hr = unsafe { o(this, riid, ppv) };
+    if hr >= 0 && !ppv.is_null() && !riid.is_null() && !DEV_QI_GUARD.with(|g| g.get()) {
+        // SAFETY: Succeeded and `ppv` is a valid non-null output cell.
+        let out = unsafe { *ppv };
+        // SAFETY: `riid` is non-null and readable per COM QueryInterface contract.
+        let is_device = riid_is_device_qi(unsafe { &*riid });
+        if is_device && !out.is_null() {
+            // Caller owns the returned reference: `hook_device` validates via QI(ID3D12Device)
+            // and patches in place without releasing it (covers Device15+ and future interfaces).
+            // Non-device interfaces (DXGI and other subobjects) are never touched.
+            // SAFETY: `out` is a live COM interface pointer returned by QueryInterface.
+            unsafe { hook_device(out) };
+        }
+    }
+    hr
+}
+
 unsafe extern "system" fn hk_dev_create_command_queue(
     self_: *mut ID3D12Device,
     desc: *const D3D12CommandQueueDesc,
@@ -1383,12 +2072,30 @@ unsafe extern "system" fn hk_dev_create_command_list(
     // SAFETY: Forwards exact caller arguments to the original COM method.
     let hr = unsafe { o(self_, node_mask, typ, allocator, real_init, riid, pp_cl) };
     if hr >= 0 && !pp_cl.is_null() && should_hook_command_list(typ) {
-        // SAFETY: Succeeded and `pp_cl` is non-null.
+        // SAFETY: Succeeded and `pp_cl` is a non-null output cell.
         let cl = unsafe { *pp_cl };
         if !cl.is_null() {
+            let trace = trace_cl_enabled();
+            // SAFETY: `cl` is the newly returned command list.
+            let before_vt = if trace { unsafe { vtable_ptr(cl) } } else { 0 };
             // SAFETY: `cl` is the newly returned command list.
             unsafe { hook_command_list(cl) };
             track::on_cmd_reset(cl as usize, initial_state as usize);
+            if trace {
+                // SAFETY: `cl` is a live command list.
+                let (after_vt, (has6, has7, hooked)) =
+                    unsafe { (vtable_ptr(cl), cl_trace_flags(cl)) };
+                emit_cl_trace(
+                    "create_command_list",
+                    cl as usize,
+                    before_vt,
+                    after_vt,
+                    typ,
+                    has6,
+                    has7,
+                    hooked,
+                );
+            }
         }
     }
     hr
@@ -1409,12 +2116,30 @@ unsafe extern "system" fn hk_dev_create_command_list1(
     // SAFETY: Forwards exact caller arguments to the original COM method.
     let hr = unsafe { o(self_, node_mask, typ, flags, riid, pp_cl) };
     if hr >= 0 && !pp_cl.is_null() && should_hook_command_list(typ) {
-        // SAFETY: Succeeded and `pp_cl` is non-null.
+        // SAFETY: Succeeded and `pp_cl` is a non-null output cell.
         let cl = unsafe { *pp_cl };
         if !cl.is_null() {
+            let trace = trace_cl_enabled();
+            // SAFETY: `cl` is the newly returned (closed) command list.
+            let before_vt = if trace { unsafe { vtable_ptr(cl) } } else { 0 };
             // SAFETY: `cl` is the newly returned command list.
             unsafe { hook_command_list(cl) };
             track::on_cmd_reset(cl as usize, 0);
+            if trace {
+                // SAFETY: `cl` is a live command list.
+                let (after_vt, (has6, has7, hooked)) =
+                    unsafe { (vtable_ptr(cl), cl_trace_flags(cl)) };
+                emit_cl_trace(
+                    "create_command_list1",
+                    cl as usize,
+                    before_vt,
+                    after_vt,
+                    typ,
+                    has6,
+                    has7,
+                    hooked,
+                );
+            }
         }
     }
     hr
@@ -2214,6 +2939,18 @@ unsafe extern "system" fn hk_q_execute_command_lists(
     // SAFETY: `self_` is a live `ID3D12CommandQueue`.
     if let Some(o) = unsafe { orig_fn::<FnQExecuteCommandLists>(&T_Q_EXECUTE_COMMAND_LISTS, self_ as *mut _) } {
         let handled = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            // Re-arm command-list hooks if D3D12Core swapped any list vtable after
+            // Reset/Close/reuse before submitting it to the GPU.
+            if !lists.is_null() && num > 0 {
+                for i in 0..num as usize {
+                    // SAFETY: `lists` holds `num` readable command-list pointers per contract.
+                    let cl = unsafe { *lists.add(i) };
+                    if !cl.is_null() {
+                        // SAFETY: `cl` is a live command list about to be submitted.
+                        unsafe { ensure_command_list_hooked(cl as *mut c_void) };
+                    }
+                }
+            }
             // SAFETY: Forwards exact caller arguments with unhooked `o`.
             unsafe { mh_emu::handle_execute_command_lists(self_, num, lists, o) };
         }));
@@ -2235,6 +2972,32 @@ unsafe fn maybe_flush_pending(cl: *mut ID3D12GraphicsCommandList) {
         // SAFETY: Flushes deferred Barrier Fusion dispatches before incompatible command.
         unsafe { mh_emu::flush_pending_dispatches(cl, &ops) };
     }
+}
+
+unsafe extern "system" fn hk_cl_query_interface(
+    this: *mut IUnknown,
+    riid: *const GUID,
+    ppv: *mut *mut c_void,
+) -> HRESULT {
+    // SAFETY: `this` is a live COM interface whose slot 0 was hooked from T_CL_QUERY_INTERFACE.
+    let Some(o) = (unsafe { orig_fn::<FnIUnknownQueryInterface>(&T_CL_QUERY_INTERFACE, this as *mut _) })
+    else {
+        return E_FAIL;
+    };
+    // SAFETY: Forwards exact QueryInterface arguments to the original implementation.
+    let hr = unsafe { o(this, riid, ppv) };
+    if hr >= 0 && !ppv.is_null() && !riid.is_null() && !CL_QI_GUARD.with(|g| g.get()) {
+        // SAFETY: Succeeded and `ppv` is a valid non-null output cell.
+        let out = unsafe { *ppv };
+        // SAFETY: `riid` is non-null and readable per COM QueryInterface contract.
+        let hookable = riid_is_hookable_cl_qi(unsafe { &*riid });
+        if !out.is_null() && hookable {
+            // Caller owns the returned reference: patch its vtable in place, never Release it.
+            // SAFETY: `out` is a live COM interface pointer returned by QueryInterface.
+            unsafe { hook_command_list(out) };
+        }
+    }
+    hr
 }
 
 // Hito 10 (v0.10.1): limpieza de estado al destruir una CL sin haberla enviado.
@@ -2260,7 +3023,11 @@ unsafe extern "system" fn hk_cl_close(self_: *mut ID3D12GraphicsCommandList) -> 
         return E_FAIL;
     };
     // SAFETY: Passthrough to original COM method.
-    unsafe { o(self_) }
+    let hr = unsafe { o(self_) };
+    // D3D12Core may swap the vtable on OPEN -> CLOSED; re-hook the current vtable.
+    // SAFETY: `self_` is still a live command list after Close.
+    unsafe { hook_command_list(self_ as *mut c_void) };
+    hr
 }
 
 unsafe extern "system" fn hk_cl_reset(
@@ -2268,6 +3035,13 @@ unsafe extern "system" fn hk_cl_reset(
     alloc: *mut c_void,
     init_pso: *mut c_void,
 ) -> HRESULT {
+    let trace = trace_cl_enabled();
+    // SAFETY: `self_` is a live command list.
+    let before_vt = if trace {
+        unsafe { vtable_ptr(self_ as *mut c_void) }
+    } else {
+        0
+    };
     // SAFETY: `self_` is a live command list.
     let Some(o) = (unsafe { orig_fn::<FnClReset>(&T_CL_RESET, self_ as *mut _) }) else {
         return E_FAIL;
@@ -2283,6 +3057,29 @@ unsafe extern "system" fn hk_cl_reset(
     if hr >= 0 {
         mh_emu::on_cl_reset(self_ as *mut c_void);
         track::on_cmd_reset(self_ as usize, init_pso as usize);
+        // D3D12Core may swap the vtable on CLOSED -> OPEN: re-hook the current vtable.
+        // SAFETY: `self_` is a live command list after a successful Reset.
+        unsafe { hook_command_list(self_ as *mut c_void) };
+        if trace {
+            // SAFETY: `self_` is a live command list.
+            let after_vt = unsafe { vtable_ptr(self_ as *mut c_void) };
+            if before_vt != after_vt {
+                // SAFETY: `self_` is a live command list.
+                let (has6, has7, hooked) = unsafe { cl_trace_flags(self_ as *mut c_void) };
+                // SAFETY: `self_` is a live command list.
+                let typ = unsafe { cl_get_type(self_ as *mut c_void) };
+                emit_cl_trace(
+                    "reset_vtable_change",
+                    self_ as usize,
+                    before_vt,
+                    after_vt,
+                    typ,
+                    has6,
+                    has7,
+                    hooked,
+                );
+            }
+        }
     }
     hr
 }
@@ -2847,6 +3644,36 @@ unsafe extern "system" fn hk_cl_resource_barrier(
     }
 }
 
+unsafe extern "system" fn hk_cl_barrier(
+    self_: *mut ID3D12GraphicsCommandList7,
+    num_groups: u32,
+    groups: *const D3D12BarrierGroup,
+) {
+    // SAFETY: Flush deferred Barrier Fusion dispatches and restore emu state before
+    // an Enhanced Barrier so the GPU barrier is not reordered across emulated work.
+    unsafe { maybe_flush_pending(self_ as *mut ID3D12GraphicsCommandList) };
+    if track::any_emu_active() {
+        // SAFETY: `self_` is a live hooked command list.
+        let ops = unsafe { make_emu_cl_ops(self_ as *mut c_void) };
+        // SAFETY: Restores game state if an emulated dispatch left emu state active.
+        unsafe { mh_emu::flush_emu_state_if_active(self_ as *mut ID3D12GraphicsCommandList, &ops) };
+    }
+    // SAFETY: Caller passes `num_groups` readable `D3D12_BARRIER_GROUP` entries (or null).
+    unsafe {
+        scan_barrier_groups(
+            groups,
+            num_groups,
+            || mh_emu::notify_resource_mutated(0),
+            mh_emu::notify_resource_mutated,
+        );
+    }
+    // SAFETY: `self_` is a live hooked `ID3D12GraphicsCommandList7`.
+    if let Some(o) = unsafe { orig_fn::<FnClBarrier>(&T_CL_BARRIER, self_ as *mut _) } {
+        // SAFETY: Forwards exact arguments to the original Barrier implementation.
+        unsafe { o(self_, num_groups, groups) };
+    }
+}
+
 unsafe extern "system" fn hk_cl_set_compute_rs(
     self_: *mut ID3D12GraphicsCommandList,
     rs: *mut c_void,
@@ -3205,11 +4032,30 @@ unsafe extern "system" fn hk_fac_create_device(
         }
     }
     if hr >= 0 && !pp_dev.is_null() {
-        // SAFETY: Succeeded and `pp_dev` is non-null.
+        // SAFETY: Succeeded and `pp_dev` is a non-null output cell.
         let dev = unsafe { *pp_dev };
         if !dev.is_null() {
+            let trace = trace_cl_enabled();
+            // SAFETY: `dev` is the newly created device.
+            let before_vt = if trace { unsafe { vtable_ptr(dev) } } else { 0 };
             // SAFETY: `dev` is the newly created device.
             unsafe { hook_device(dev) };
+            if trace {
+                // SAFETY: `dev` is a live device interface.
+                let after_vt = unsafe { vtable_ptr(dev) };
+                // SAFETY: `dev` is a live device interface.
+                let hooked = unsafe { device_direct_hooks_installed(dev) };
+                emit_cl_trace(
+                    "device_factory_create_device",
+                    dev as usize,
+                    before_vt,
+                    after_vt,
+                    u32::MAX,
+                    false,
+                    false,
+                    hooked,
+                );
+            }
         }
     }
     hr
@@ -3273,24 +4119,66 @@ mod tests {
         }
     }
 
+    use mh_d3d12_raw::guids::guid_eq;
+    use mh_d3d12_raw::types::{
+        D3D12BarrierGroupUnion, D3D12_BARRIER_ACCESS_SHADER_RESOURCE, E_NOINTERFACE,
+    };
+
     #[repr(C)]
     struct FakeComObject {
         vtbl: *const c_void,
+        caps: u32,
+        alt: *mut FakeComObject,
+        swap_to: *const c_void,
     }
 
+    const CAP_GRAPHICS: u32 = 1;
+    const CAP_LIST4: u32 = 2;
+    const CAP_LIST6: u32 = 4;
+    const CAP_LIST7: u32 = 8;
+
     static FAKE_QI_CALLS: AtomicUsize = AtomicUsize::new(0);
+    static FAKE_BARRIER_CALLS: AtomicUsize = AtomicUsize::new(0);
 
     unsafe extern "system" fn fake_query_interface(
         this: *mut IUnknown,
-        _riid: *const GUID,
+        riid: *const GUID,
         ppv: *mut *mut c_void,
     ) -> HRESULT {
         FAKE_QI_CALLS.fetch_add(1, Ordering::Relaxed);
-        if ppv.is_null() {
+        if ppv.is_null() || riid.is_null() {
             return E_FAIL;
         }
+        // SAFETY: Fake objects passed to the hooks start with `FakeComObject`.
+        let (caps, alt) = unsafe {
+            let obj = this as *const FakeComObject;
+            ((*obj).caps, (*obj).alt)
+        };
+        // SAFETY: `riid` is non-null and readable per COM QueryInterface contract.
+        let iid = unsafe { &*riid };
+        let ok = if guid_eq(iid, &IID_IUNKNOWN) {
+            true
+        } else if guid_eq(iid, &IID_ID3D12_GRAPHICS_COMMAND_LIST) {
+            caps & (CAP_GRAPHICS | CAP_LIST4 | CAP_LIST6 | CAP_LIST7) != 0
+        } else if guid_eq(iid, &IID_ID3D12_GRAPHICS_COMMAND_LIST4) {
+            caps & (CAP_LIST4 | CAP_LIST6 | CAP_LIST7) != 0
+        } else if guid_eq(iid, &IID_ID3D12_GRAPHICS_COMMAND_LIST6) {
+            caps & (CAP_LIST6 | CAP_LIST7) != 0
+        } else if guid_eq(iid, &IID_ID3D12_GRAPHICS_COMMAND_LIST7) {
+            caps & CAP_LIST7 != 0
+        } else {
+            false
+        };
+        if !ok {
+            return E_NOINTERFACE;
+        }
+        let out = if alt.is_null() {
+            this as *mut c_void
+        } else {
+            alt as *mut c_void
+        };
         // SAFETY: Caller passed a writable out-pointer per the COM QueryInterface contract.
-        unsafe { *ppv = this as *mut c_void };
+        unsafe { *ppv = out };
         0
     }
 
@@ -3304,24 +4192,65 @@ mod tests {
 
     unsafe extern "system" fn fake_unused_slot() {}
 
-    #[test]
-    fn hook_command_list_installs_every_graphics_cl_hook() {
-        const SLOT_COUNT: usize = 80;
-        // Leak the fake vtable: SlotTab caches raw vtable addresses for the process lifetime.
-        let vtbl: &'static mut [*mut c_void; SLOT_COUNT] =
-            Box::leak(Box::new([fake_unused_slot as *const () as *mut c_void; SLOT_COUNT]));
+    unsafe extern "system" fn fake_orig_barrier(
+        _this: *mut ID3D12GraphicsCommandList7,
+        _num_groups: u32,
+        _groups: *const D3D12BarrierGroup,
+    ) {
+        FAKE_BARRIER_CALLS.fetch_add(1, Ordering::Relaxed);
+    }
+
+    unsafe extern "system" fn fake_orig_reset(
+        this: *mut ID3D12GraphicsCommandList,
+        _alloc: *mut c_void,
+        _pso: *mut c_void,
+    ) -> HRESULT {
+        // SAFETY: Fake command lists are `FakeComObject` values with `vtbl` at offset 0.
+        unsafe {
+            let obj = this as *mut FakeComObject;
+            let next = (*obj).swap_to;
+            if !next.is_null() {
+                (*obj).vtbl = next;
+                (*obj).swap_to = ptr::null();
+            }
+        }
+        0
+    }
+
+    fn make_vtable() -> &'static mut [*mut c_void; 81] {
+        let vtbl: &'static mut [*mut c_void; 81] =
+            Box::leak(Box::new([fake_unused_slot as *const () as *mut c_void; 81]));
         vtbl[0] = fake_query_interface as *const () as *mut c_void;
         vtbl[1] = fake_add_ref as *const () as *mut c_void;
         vtbl[2] = fake_release as *const () as *mut c_void;
+        vtbl
+    }
 
-        let mut obj = FakeComObject {
-            vtbl: vtbl.as_ptr() as *const c_void,
-        };
-        // SAFETY: `obj` is a live COM-like object with an 80-slot writable vtable; only our
+    fn fake_cl(vtbl: *const c_void, caps: u32) -> FakeComObject {
+        FakeComObject {
+            vtbl,
+            caps,
+            alt: ptr::null_mut(),
+            swap_to: ptr::null(),
+        }
+    }
+
+    #[test]
+    fn hook_command_list_installs_every_graphics_cl_hook() {
+        let vtbl = make_vtable();
+        let mut obj = fake_cl(
+            vtbl.as_ptr() as *const c_void,
+            CAP_GRAPHICS | CAP_LIST4 | CAP_LIST6 | CAP_LIST7,
+        );
+        // SAFETY: `obj` is a live COM-like object with an 81-slot writable vtable; only our
         // fake QueryInterface/AddRef/Release implementations are invoked during hooking.
         unsafe { hook_command_list(&mut obj as *mut FakeComObject as *mut c_void) };
 
         let hook_of = |f: *const ()| f as *mut c_void;
+        assert_eq!(
+            vtbl[slots::UNKNOWN_QUERY_INTERFACE],
+            hook_of(hk_cl_query_interface as *const ())
+        );
         assert_eq!(
             vtbl[slots::UNKNOWN_RELEASE],
             hook_of(hk_cl_release as *const ())
@@ -3356,7 +4285,534 @@ mod tests {
             vtbl[slots::CL_DISPATCH_MESH],
             hook_of(hk_cl_dispatch_mesh as *const ())
         );
+        assert_eq!(
+            vtbl[slots::CL_BARRIER],
+            hook_of(hk_cl_barrier as *const ())
+        );
         assert!(FAKE_QI_CALLS.load(Ordering::Relaxed) >= 1);
+    }
+
+    #[test]
+    fn barrier_hook_only_installed_with_list7_and_invokes_original() {
+        let vt6 = make_vtable();
+        let mut obj6 = fake_cl(vt6.as_ptr() as *const c_void, CAP_GRAPHICS | CAP_LIST4 | CAP_LIST6);
+        // SAFETY: Fake list with a live 81-slot vtable.
+        unsafe { hook_command_list(&mut obj6 as *mut FakeComObject as *mut c_void) };
+        assert_eq!(
+            vt6[slots::CL_DISPATCH_MESH],
+            hk_cl_dispatch_mesh as *const () as *mut c_void
+        );
+        assert_eq!(
+            vt6[slots::CL_BARRIER],
+            fake_unused_slot as *const () as *mut c_void,
+            "Barrier slot 80 must remain untouched when List7 QI fails"
+        );
+
+        let vt7 = make_vtable();
+        vt7[slots::CL_BARRIER] = fake_orig_barrier as *const () as *mut c_void;
+        let mut obj7 = fake_cl(vt7.as_ptr() as *const c_void, CAP_GRAPHICS | CAP_LIST4 | CAP_LIST6 | CAP_LIST7);
+        // SAFETY: Fake list with a live 81-slot vtable; slot 80 has a valid original.
+        unsafe { hook_command_list(&mut obj7 as *mut FakeComObject as *mut c_void) };
+        assert_eq!(
+            vt7[slots::CL_BARRIER],
+            hk_cl_barrier as *const () as *mut c_void
+        );
+
+        // SAFETY: Slot 80 was patched to `hk_cl_barrier`, whose ABI matches `FnClBarrier`.
+        let barrier_fn: FnClBarrier = unsafe { core::mem::transmute(vt7[slots::CL_BARRIER]) };
+        let before = FAKE_BARRIER_CALLS.load(Ordering::Relaxed);
+        // SAFETY: Passing zero groups/null is valid per Barrier contract.
+        unsafe {
+            barrier_fn(
+                &mut obj7 as *mut FakeComObject as *mut ID3D12GraphicsCommandList7,
+                0,
+                ptr::null(),
+            )
+        };
+        assert_eq!(FAKE_BARRIER_CALLS.load(Ordering::Relaxed), before + 1);
+    }
+
+    #[test]
+    fn cl_qi_hook_patches_higher_interface_vtable_on_the_fly() {
+        let vt_main = make_vtable();
+        let vt_alt = make_vtable();
+        let mut alt = fake_cl(vt_alt.as_ptr() as *const c_void, CAP_GRAPHICS | CAP_LIST4 | CAP_LIST6 | CAP_LIST7);
+        let mut main = fake_cl(vt_main.as_ptr() as *const c_void, CAP_GRAPHICS | CAP_LIST4 | CAP_LIST6 | CAP_LIST7);
+
+        // SAFETY: Fake list with a live 81-slot vtable.
+        unsafe { hook_command_list(&mut main as *mut FakeComObject as *mut c_void) };
+        assert_eq!(
+            vt_alt[slots::CL_DISPATCH_MESH],
+            fake_unused_slot as *const () as *mut c_void
+        );
+
+        // Now make QI return a distinct higher-interface pointer/vtable.
+        main.alt = &mut alt as *mut FakeComObject;
+        // SAFETY: Slot 0 is the patched QueryInterface hook with valid GUID/out pointers.
+        let qi_fn: FnIUnknownQueryInterface =
+            unsafe { core::mem::transmute(vt_main[slots::UNKNOWN_QUERY_INTERFACE]) };
+        let mut out: *mut c_void = ptr::null_mut();
+        // SAFETY: `main` is alive and `out` is writable.
+        let hr = unsafe {
+            qi_fn(
+                &mut main as *mut FakeComObject as *mut IUnknown,
+                &IID_ID3D12_GRAPHICS_COMMAND_LIST7,
+                &mut out,
+            )
+        };
+        assert_eq!(hr, 0);
+        assert_eq!(out, &mut alt as *mut FakeComObject as *mut c_void);
+        assert_eq!(
+            vt_alt[slots::CL_DISPATCH_MESH],
+            hk_cl_dispatch_mesh as *const () as *mut c_void
+        );
+        assert_eq!(
+            vt_alt[slots::CL_BARRIER],
+            hk_cl_barrier as *const () as *mut c_void
+        );
+    }
+
+    #[test]
+    fn reset_rehooks_new_vtable_after_vtable_swap() {
+        let vt_old = make_vtable();
+        let vt_new = make_vtable();
+        vt_old[slots::CL_RESET] = fake_orig_reset as *const () as *mut c_void;
+        let mut obj = fake_cl(vt_old.as_ptr() as *const c_void, CAP_GRAPHICS | CAP_LIST4 | CAP_LIST6 | CAP_LIST7);
+        obj.swap_to = vt_new.as_ptr() as *const c_void;
+
+        // SAFETY: Fake list with a live 81-slot vtable and a valid fake Reset original.
+        unsafe { hook_command_list(&mut obj as *mut FakeComObject as *mut c_void) };
+        assert_eq!(
+            vt_old[slots::CL_RESET],
+            hk_cl_reset as *const () as *mut c_void
+        );
+
+        // SAFETY: Slot 10 is patched to `hk_cl_reset`, matching `FnClReset`.
+        let reset_fn: FnClReset = unsafe { core::mem::transmute(vt_old[slots::CL_RESET]) };
+        // SAFETY: Null allocator/state are fine for the fake original.
+        let hr = unsafe {
+            reset_fn(
+                &mut obj as *mut FakeComObject as *mut ID3D12GraphicsCommandList,
+                ptr::null_mut(),
+                ptr::null_mut(),
+            )
+        };
+        assert_eq!(hr, 0);
+        assert_eq!(obj.vtbl, vt_new.as_ptr() as *const c_void);
+        assert_eq!(
+            vt_new[slots::UNKNOWN_QUERY_INTERFACE],
+            hk_cl_query_interface as *const () as *mut c_void
+        );
+        assert_eq!(
+            vt_new[slots::UNKNOWN_RELEASE],
+            hk_cl_release as *const () as *mut c_void
+        );
+        assert_eq!(
+            vt_new[slots::CL_CLOSE],
+            hk_cl_close as *const () as *mut c_void
+        );
+        assert_eq!(
+            vt_new[slots::CL_RESET],
+            hk_cl_reset as *const () as *mut c_void
+        );
+        assert_eq!(
+            vt_new[slots::CL_DISPATCH_MESH],
+            hk_cl_dispatch_mesh as *const () as *mut c_void
+        );
+        assert_eq!(
+            vt_new[slots::CL_BARRIER],
+            hk_cl_barrier as *const () as *mut c_void
+        );
+    }
+
+    #[test]
+    fn scan_barrier_groups_detects_global_write_and_buffer_resources() {
+        assert!(!barrier_access_has_write(D3D12_BARRIER_ACCESS_SHADER_RESOURCE));
+        assert!(barrier_access_has_write(D3D12_BARRIER_ACCESS_UNORDERED_ACCESS));
+        assert!(barrier_access_has_write(D3D12_BARRIER_ACCESS_COPY_DEST));
+
+        let globals = [
+            D3D12GlobalBarrier {
+                sync_before: 0,
+                sync_after: 0,
+                access_before: 0,
+                access_after: D3D12_BARRIER_ACCESS_SHADER_RESOURCE,
+            },
+            D3D12GlobalBarrier {
+                sync_before: 0,
+                sync_after: 0,
+                access_before: 0,
+                access_after: D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
+            },
+        ];
+        let buffers = [
+            D3D12BufferBarrier {
+                sync_before: 0,
+                sync_after: 0,
+                access_before: 0,
+                access_after: 0,
+                p_resource: 0x1234usize as *mut c_void,
+                offset: 0,
+                size: 64,
+            },
+            D3D12BufferBarrier {
+                sync_before: 0,
+                sync_after: 0,
+                access_before: 0,
+                access_after: 0,
+                p_resource: ptr::null_mut(),
+                offset: 0,
+                size: 64,
+            },
+        ];
+        let groups = [
+            D3D12BarrierGroup {
+                typ: D3D12_BARRIER_TYPE_GLOBAL,
+                num_barriers: globals.len() as u32,
+                barriers: D3D12BarrierGroupUnion {
+                    p_global_barriers: globals.as_ptr(),
+                },
+            },
+            D3D12BarrierGroup {
+                typ: D3D12_BARRIER_TYPE_BUFFER,
+                num_barriers: buffers.len() as u32,
+                barriers: D3D12BarrierGroupUnion {
+                    p_buffer_barriers: buffers.as_ptr(),
+                },
+            },
+        ];
+
+        let mut global_calls = 0usize;
+        let mut resources: Vec<usize> = Vec::new();
+        // SAFETY: `groups` and the arrays referenced by its unions are live on this stack.
+        unsafe {
+            scan_barrier_groups(
+                groups.as_ptr(),
+                groups.len() as u32,
+                || global_calls += 1,
+                |res| resources.push(res),
+            );
+        }
+        assert_eq!(global_calls, 1);
+        assert_eq!(resources, vec![0x1234usize]);
+
+        // A GLOBAL group without write/UAV AccessAfter must not invalidate globally.
+        let read_only = [D3D12BarrierGroup {
+            typ: D3D12_BARRIER_TYPE_GLOBAL,
+            num_barriers: 1,
+            barriers: D3D12BarrierGroupUnion {
+                p_global_barriers: globals.as_ptr(),
+            },
+        }];
+        let mut ro_global_calls = 0usize;
+        // SAFETY: `read_only` references the first (read-only) global barrier entry.
+        unsafe {
+            scan_barrier_groups(
+                read_only.as_ptr(),
+                1,
+                || ro_global_calls += 1,
+                |_| {},
+            );
+        }
+        assert_eq!(ro_global_calls, 0);
+    }
+
+    #[test]
+    fn device_qi_filter_only_accepts_device_interfaces() {
+        for iid in [
+            &IID_ID3D12_DEVICE,
+            &IID_ID3D12_DEVICE1,
+            &IID_ID3D12_DEVICE2,
+            &mh_d3d12_raw::guids::IID_ID3D12_DEVICE3,
+            &IID_ID3D12_DEVICE4,
+            &mh_d3d12_raw::guids::IID_ID3D12_DEVICE5,
+            &mh_d3d12_raw::guids::IID_ID3D12_DEVICE6,
+            &mh_d3d12_raw::guids::IID_ID3D12_DEVICE7,
+            &IID_ID3D12_DEVICE8,
+            &IID_ID3D12_DEVICE9,
+            &IID_ID3D12_DEVICE10,
+            &IID_ID3D12_DEVICE14,
+            &IID_ID3D12_DEVICE15,
+            &IID_ID3D12_DEVICE16,
+            &IID_ID3D12_DEVICE17,
+        ] {
+            assert!(riid_is_device_qi(iid), "device IID must be accepted");
+        }
+        for iid in [
+            &IID_IUNKNOWN,
+            &IID_ID3D12_OBJECT,
+            &IID_ID3D12_RESOURCE,
+            &IID_ID3D12_COMMAND_LIST,
+        ] {
+            assert!(!riid_is_device_qi(iid), "non-device IID must be rejected");
+        }
+    }
+
+    #[repr(C)]
+    struct FakeDevObj {
+        vtbl: *const c_void,
+        other: *mut FakeDevObj,
+    }
+
+    const FAKE_DEV_VTBL_SLOTS: usize = 96;
+
+    unsafe extern "system" fn fake_dev_qi(
+        this: *mut IUnknown,
+        riid: *const GUID,
+        ppv: *mut *mut c_void,
+    ) -> HRESULT {
+        if riid.is_null() || ppv.is_null() {
+            return E_FAIL;
+        }
+        // SAFETY: Fake device objects start with `FakeDevObj` (vtable pointer first).
+        let other = unsafe { (*(this as *const FakeDevObj)).other };
+        // SAFETY: `riid` is non-null and readable per COM QueryInterface contract.
+        let iid = unsafe { &*riid };
+        if guid_eq(iid, &IID_ID3D12_DEVICE) {
+            // SAFETY: `ppv` is non-null and writable.
+            unsafe { *ppv = this as *mut c_void };
+            return 0;
+        }
+        if guid_eq(iid, &IID_ID3D12_RESOURCE) {
+            // SAFETY: `ppv` is non-null and writable.
+            unsafe { *ppv = other as *mut c_void };
+            return 0;
+        }
+        E_NOINTERFACE
+    }
+
+    #[test]
+    fn dev_query_interface_hook_does_not_patch_non_device_vtable() {
+        let dev_vt: &'static mut [*mut c_void; FAKE_DEV_VTBL_SLOTS] = Box::leak(Box::new(
+            [fake_unused_slot as *const () as *mut c_void; FAKE_DEV_VTBL_SLOTS],
+        ));
+        let other_vt: &'static mut [*mut c_void; FAKE_DEV_VTBL_SLOTS] = Box::leak(Box::new(
+            [fake_unused_slot as *const () as *mut c_void; FAKE_DEV_VTBL_SLOTS],
+        ));
+        dev_vt[0] = fake_dev_qi as *const () as *mut c_void;
+        dev_vt[1] = fake_add_ref as *const () as *mut c_void;
+        dev_vt[2] = fake_release as *const () as *mut c_void;
+        other_vt[0] = fake_unused_slot as *const () as *mut c_void;
+
+        let mut other = FakeDevObj {
+            vtbl: other_vt.as_ptr() as *const c_void,
+            other: ptr::null_mut(),
+        };
+        let mut dev = FakeDevObj {
+            vtbl: dev_vt.as_ptr() as *const c_void,
+            other: &mut other as *mut FakeDevObj,
+        };
+
+        // Install only the device QI hook (no full device slot patching).
+        // SAFETY: Fake object has a live vtable with enough slots and QI slot 0.
+        unsafe { hook_dev_query_interface_slot(&mut dev as *mut FakeDevObj as *mut c_void) };
+        assert_eq!(
+            dev_vt[slots::UNKNOWN_QUERY_INTERFACE],
+            hk_dev_query_interface as *const () as *mut c_void
+        );
+
+        // SAFETY: Slot 0 is the hooked QueryInterface matching `FnIUnknownQueryInterface`.
+        let qi_fn: FnIUnknownQueryInterface =
+            unsafe { core::mem::transmute(dev_vt[slots::UNKNOWN_QUERY_INTERFACE]) };
+        let mut out: *mut c_void = ptr::null_mut();
+        // SAFETY: `dev` is alive, `IID_ID3D12_RESOURCE` is a readable GUID, `out` writable.
+        let hr = unsafe {
+            qi_fn(
+                &mut dev as *mut FakeDevObj as *mut IUnknown,
+                &IID_ID3D12_RESOURCE,
+                &mut out,
+            )
+        };
+        assert_eq!(hr, 0);
+        assert_eq!(out, &mut other as *mut FakeDevObj as *mut c_void);
+        assert_eq!(
+            other_vt[slots::UNKNOWN_QUERY_INTERFACE],
+            fake_unused_slot as *const () as *mut c_void,
+            "non-device QI result vtable must not be patched"
+        );
+        assert_eq!(
+            other_vt[slots::DEV_CREATE_COMMAND_LIST],
+            fake_unused_slot as *const () as *mut c_void,
+            "device method slots must not be written into a non-device vtable"
+        );
+    }
+
+    #[test]
+    fn factory_device_and_barrier_slot_contract() {
+        assert_eq!(slots::FACTORY_CREATE_DEVICE, 9);
+        assert_eq!(slots::DEV_CREATE_COMMAND_LIST, 12);
+        assert_eq!(slots::DEV_CREATE_COMMAND_LIST1, 51);
+        assert_eq!(slots::UNKNOWN_QUERY_INTERFACE, 0);
+        assert_eq!(slots::CL_BARRIER, 80);
+    }
+
+    #[test]
+    fn gpu_hook_device_closed_list_reset_rehooks_and_close_ok() {
+        use mh_d3d12_raw::guids::{
+            IID_ID3D12_COMMAND_ALLOCATOR, IID_ID3D12_GRAPHICS_COMMAND_LIST,
+        };
+        use mh_d3d12_raw::vtables::{ID3D12Device4, ID3D12GraphicsCommandList};
+        use mh_d3d12_raw::{ComPtr, RealD3D12};
+
+        let d3d = RealD3D12::load(ptr::null_mut()).expect("load System32\\d3d12.dll");
+        let create = d3d.create_device.expect("D3D12CreateDevice export");
+
+        let mut dev_raw: *mut c_void = ptr::null_mut();
+        let mut hr = E_FAIL;
+        for fl in [
+            D3D_FEATURE_LEVEL_12_2,
+            D3D_FEATURE_LEVEL_12_1,
+            mh_d3d12_raw::types::D3D_FEATURE_LEVEL_12_0,
+        ] {
+            // SAFETY: `create` resolved from System32\d3d12.dll; IID matches ID3D12Device.
+            hr = unsafe { create(ptr::null_mut(), fl, &IID_ID3D12_DEVICE, &mut dev_raw) };
+            if hr >= 0 && !dev_raw.is_null() {
+                break;
+            }
+        }
+        assert!(
+            hr >= 0 && !dev_raw.is_null(),
+            "D3D12CreateDevice failed: 0x{:08x}",
+            hr as u32
+        );
+        // SAFETY: create succeeded with an owning ID3D12Device reference.
+        let dev = unsafe { ComPtr::<ID3D12Device>::from_raw(dev_raw as *mut ID3D12Device) }
+            .expect("non-null ID3D12Device");
+
+        // SAFETY: `dev` is a live device pointer.
+        unsafe { hook_device(dev.as_ptr() as *mut c_void) };
+
+        // DeviceFactory-independent path: QI Device4 and call CreateCommandList1 (slot 51).
+        // SAFETY: IID matches ID3D12Device4; QI returns an owning reference on success.
+        let dev4: ComPtr<ID3D12Device4> =
+            unsafe { dev.query_interface(&IID_ID3D12_DEVICE4) }.expect("QI ID3D12Device4");
+
+        // SAFETY: Slot 9 is ID3D12Device::CreateCommandAllocator; signature matches.
+        let create_alloc: FnDevCreateCommandAllocator = unsafe {
+            core::mem::transmute((*(*dev.as_ptr()).vtbl).create_command_allocator)
+        };
+        let mut alloc_raw: *mut c_void = ptr::null_mut();
+        // SAFETY: Valid device, IID matches ID3D12CommandAllocator, output writable.
+        let hr = unsafe {
+            create_alloc(
+                dev.as_ptr(),
+                D3D12_COMMAND_LIST_TYPE_DIRECT,
+                &IID_ID3D12_COMMAND_ALLOCATOR,
+                &mut alloc_raw,
+            )
+        };
+        assert!(
+            hr >= 0 && !alloc_raw.is_null(),
+            "CreateCommandAllocator failed: 0x{:08x}",
+            hr as u32
+        );
+        // SAFETY: Owning IUnknown-compatible reference; Drop calls Release via slot 2.
+        let alloc = unsafe { ComPtr::<IUnknown>::from_raw(alloc_raw as *mut IUnknown) }
+            .expect("non-null allocator");
+
+        let mut cl_raw: *mut c_void = ptr::null_mut();
+        // SAFETY: CreateCommandList1 creates a CLOSED list with the requested interface.
+        let hr = unsafe {
+            ((*(*dev4.as_ptr()).vtbl).create_command_list1)(
+                dev4.as_ptr(),
+                0,
+                D3D12_COMMAND_LIST_TYPE_DIRECT,
+                0,
+                &IID_ID3D12_GRAPHICS_COMMAND_LIST,
+                &mut cl_raw,
+            )
+        };
+        assert!(
+            hr >= 0 && !cl_raw.is_null(),
+            "CreateCommandList1 failed: 0x{:08x}",
+            hr as u32
+        );
+        // SAFETY: Owning graphics command-list reference from CreateCommandList1.
+        let cl = unsafe {
+            ComPtr::<ID3D12GraphicsCommandList>::from_raw(cl_raw as *mut ID3D12GraphicsCommandList)
+        }
+        .expect("non-null command list");
+
+        // Reset with a valid allocator (and null PSO) opens the CLOSED list.
+        // SAFETY: `cl` is live, `alloc` is a valid command allocator, PSO null is allowed.
+        let hr = unsafe {
+            ((*(*cl.as_ptr()).vtbl).reset)(
+                cl.as_ptr(),
+                alloc.as_ptr() as *mut c_void,
+                ptr::null_mut(),
+            )
+        };
+        assert_eq!(hr, 0, "Reset failed: 0x{:08x}", hr as u32);
+
+        // Direct vtable after Reset must remain hooked.
+        // SAFETY: `cl` is live; `vtable_ptr` reads its current vtable word.
+        let direct_vt = unsafe { vtable_ptr(cl.as_ptr() as *mut c_void) } as *const *mut c_void;
+        assert_eq!(
+            unsafe { *direct_vt.add(slots::CL_CLOSE) },
+            hk_cl_close as *const () as *mut c_void
+        );
+        assert_eq!(
+            // SAFETY: `direct_vt` is the live 81-slot command-list vtable; slot 10 is in range.
+            unsafe { *direct_vt.add(slots::CL_RESET) },
+            hk_cl_reset as *const () as *mut c_void
+        );
+        assert_eq!(
+            // SAFETY: `direct_vt` is the live 81-slot command-list vtable; slot 0 is in range.
+            unsafe { *direct_vt.add(slots::UNKNOWN_QUERY_INTERFACE) },
+            hk_cl_query_interface as *const () as *mut c_void
+        );
+
+        // List6 (DispatchMesh slot 79) if the runtime supports it.
+        // SAFETY: QI on live command list; returned reference released after checks.
+        let l6 = unsafe {
+            cl_qi_guarded(
+                cl.as_ptr() as *mut c_void,
+                &IID_ID3D12_GRAPHICS_COMMAND_LIST6,
+            )
+        };
+        if !l6.is_null() {
+            // SAFETY: `l6` is a live ID3D12GraphicsCommandList6-compatible interface.
+            let l6_vt = unsafe { vtable_ptr(l6) } as *const *mut c_void;
+            assert_eq!(
+                unsafe { *l6_vt.add(slots::CL_DISPATCH_MESH) },
+                hk_cl_dispatch_mesh as *const () as *mut c_void
+            );
+            assert_eq!(
+                // SAFETY: `direct_vt` is the live command-list vtable; List6 validated slot 79.
+                unsafe { *direct_vt.add(slots::CL_DISPATCH_MESH) },
+                hk_cl_dispatch_mesh as *const () as *mut c_void
+            );
+            // SAFETY: Owned temporary QI reference.
+            unsafe { release_raw(l6) };
+        }
+        // List7 (Enhanced Barrier slot 80) if the runtime supports it.
+        // SAFETY: QI on live command list; returned reference released after checks.
+        let l7 = unsafe {
+            cl_qi_guarded(
+                cl.as_ptr() as *mut c_void,
+                &IID_ID3D12_GRAPHICS_COMMAND_LIST7,
+            )
+        };
+        if !l7.is_null() {
+            // SAFETY: `l7` is a live ID3D12GraphicsCommandList7-compatible interface.
+            let l7_vt = unsafe { vtable_ptr(l7) } as *const *mut c_void;
+            assert_eq!(
+                unsafe { *l7_vt.add(slots::CL_BARRIER) },
+                hk_cl_barrier as *const () as *mut c_void
+            );
+            assert_eq!(
+                // SAFETY: `direct_vt` is the live command-list vtable; List7 validated slot 80.
+                unsafe { *direct_vt.add(slots::CL_BARRIER) },
+                hk_cl_barrier as *const () as *mut c_void
+            );
+            // SAFETY: Owned temporary QI reference.
+            unsafe { release_raw(l7) };
+        }
+
+        // Close must succeed (S_OK) now that hooks survived Reset.
+        // SAFETY: `cl` is live; current vtable slot 9 is Close (hooked).
+        let hr = unsafe { ((*(*cl.as_ptr()).vtbl).close)(cl.as_ptr()) };
+        assert_eq!(hr, 0, "Close failed: 0x{:08x}", hr as u32);
     }
 
     #[test]

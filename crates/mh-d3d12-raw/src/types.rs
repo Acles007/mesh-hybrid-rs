@@ -484,6 +484,175 @@ pub struct D3D12ResourceBarrier {
     pub data: D3D12ResourceBarrierUnion,
 }
 
+// ---------------------------------------------------------------------------
+// Enhanced Barriers (ID3D12GraphicsCommandList7::Barrier)
+// Verified against Windows SDK 10.0.26100.0 `d3d12.h`.
+// ---------------------------------------------------------------------------
+pub type D3D12BarrierLayout = u32;
+pub const D3D12_BARRIER_LAYOUT_UNDEFINED: D3D12BarrierLayout = 0xffff_ffff;
+pub const D3D12_BARRIER_LAYOUT_COMMON: D3D12BarrierLayout = 0;
+pub const D3D12_BARRIER_LAYOUT_PRESENT: D3D12BarrierLayout = 0;
+pub const D3D12_BARRIER_LAYOUT_GENERIC_READ: D3D12BarrierLayout = 1;
+pub const D3D12_BARRIER_LAYOUT_RENDER_TARGET: D3D12BarrierLayout = 2;
+pub const D3D12_BARRIER_LAYOUT_UNORDERED_ACCESS: D3D12BarrierLayout = 3;
+pub const D3D12_BARRIER_LAYOUT_DEPTH_STENCIL_WRITE: D3D12BarrierLayout = 4;
+pub const D3D12_BARRIER_LAYOUT_DEPTH_STENCIL_READ: D3D12BarrierLayout = 5;
+pub const D3D12_BARRIER_LAYOUT_SHADER_RESOURCE: D3D12BarrierLayout = 6;
+pub const D3D12_BARRIER_LAYOUT_COPY_SOURCE: D3D12BarrierLayout = 7;
+pub const D3D12_BARRIER_LAYOUT_COPY_DEST: D3D12BarrierLayout = 8;
+pub const D3D12_BARRIER_LAYOUT_RESOLVE_SOURCE: D3D12BarrierLayout = 9;
+pub const D3D12_BARRIER_LAYOUT_RESOLVE_DEST: D3D12BarrierLayout = 10;
+pub const D3D12_BARRIER_LAYOUT_SHADING_RATE_SOURCE: D3D12BarrierLayout = 11;
+pub const D3D12_BARRIER_LAYOUT_VIDEO_DECODE_READ: D3D12BarrierLayout = 12;
+pub const D3D12_BARRIER_LAYOUT_VIDEO_DECODE_WRITE: D3D12BarrierLayout = 13;
+pub const D3D12_BARRIER_LAYOUT_VIDEO_PROCESS_READ: D3D12BarrierLayout = 14;
+pub const D3D12_BARRIER_LAYOUT_VIDEO_PROCESS_WRITE: D3D12BarrierLayout = 15;
+pub const D3D12_BARRIER_LAYOUT_VIDEO_ENCODE_READ: D3D12BarrierLayout = 16;
+pub const D3D12_BARRIER_LAYOUT_VIDEO_ENCODE_WRITE: D3D12BarrierLayout = 17;
+pub const D3D12_BARRIER_LAYOUT_DIRECT_QUEUE_COMMON: D3D12BarrierLayout = 18;
+pub const D3D12_BARRIER_LAYOUT_DIRECT_QUEUE_GENERIC_READ: D3D12BarrierLayout = 19;
+pub const D3D12_BARRIER_LAYOUT_DIRECT_QUEUE_UNORDERED_ACCESS: D3D12BarrierLayout = 20;
+pub const D3D12_BARRIER_LAYOUT_DIRECT_QUEUE_SHADER_RESOURCE: D3D12BarrierLayout = 21;
+pub const D3D12_BARRIER_LAYOUT_DIRECT_QUEUE_COPY_SOURCE: D3D12BarrierLayout = 22;
+pub const D3D12_BARRIER_LAYOUT_DIRECT_QUEUE_COPY_DEST: D3D12BarrierLayout = 23;
+pub const D3D12_BARRIER_LAYOUT_COMPUTE_QUEUE_COMMON: D3D12BarrierLayout = 24;
+pub const D3D12_BARRIER_LAYOUT_COMPUTE_QUEUE_GENERIC_READ: D3D12BarrierLayout = 25;
+pub const D3D12_BARRIER_LAYOUT_COMPUTE_QUEUE_UNORDERED_ACCESS: D3D12BarrierLayout = 26;
+pub const D3D12_BARRIER_LAYOUT_COMPUTE_QUEUE_SHADER_RESOURCE: D3D12BarrierLayout = 27;
+pub const D3D12_BARRIER_LAYOUT_COMPUTE_QUEUE_COPY_SOURCE: D3D12BarrierLayout = 28;
+pub const D3D12_BARRIER_LAYOUT_COMPUTE_QUEUE_COPY_DEST: D3D12BarrierLayout = 29;
+pub const D3D12_BARRIER_LAYOUT_VIDEO_QUEUE_COMMON: D3D12BarrierLayout = 30;
+
+pub type D3D12BarrierSync = u32;
+pub const D3D12_BARRIER_SYNC_NONE: D3D12BarrierSync = 0;
+pub const D3D12_BARRIER_SYNC_ALL: D3D12BarrierSync = 0x1;
+pub const D3D12_BARRIER_SYNC_DRAW: D3D12BarrierSync = 0x2;
+pub const D3D12_BARRIER_SYNC_INDEX_INPUT: D3D12BarrierSync = 0x4;
+pub const D3D12_BARRIER_SYNC_VERTEX_SHADING: D3D12BarrierSync = 0x8;
+pub const D3D12_BARRIER_SYNC_PIXEL_SHADING: D3D12BarrierSync = 0x10;
+pub const D3D12_BARRIER_SYNC_DEPTH_STENCIL: D3D12BarrierSync = 0x20;
+pub const D3D12_BARRIER_SYNC_RENDER_TARGET: D3D12BarrierSync = 0x40;
+pub const D3D12_BARRIER_SYNC_COMPUTE_SHADING: D3D12BarrierSync = 0x80;
+pub const D3D12_BARRIER_SYNC_RAYTRACING: D3D12BarrierSync = 0x100;
+pub const D3D12_BARRIER_SYNC_COPY: D3D12BarrierSync = 0x200;
+pub const D3D12_BARRIER_SYNC_RESOLVE: D3D12BarrierSync = 0x400;
+pub const D3D12_BARRIER_SYNC_EXECUTE_INDIRECT: D3D12BarrierSync = 0x800;
+pub const D3D12_BARRIER_SYNC_PREDICATION: D3D12BarrierSync = 0x800;
+pub const D3D12_BARRIER_SYNC_ALL_SHADING: D3D12BarrierSync = 0x1000;
+pub const D3D12_BARRIER_SYNC_NON_PIXEL_SHADING: D3D12BarrierSync = 0x2000;
+pub const D3D12_BARRIER_SYNC_EMIT_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO:
+    D3D12BarrierSync = 0x4000;
+pub const D3D12_BARRIER_SYNC_CLEAR_UNORDERED_ACCESS_VIEW: D3D12BarrierSync = 0x8000;
+pub const D3D12_BARRIER_SYNC_VIDEO_DECODE: D3D12BarrierSync = 0x10_0000;
+pub const D3D12_BARRIER_SYNC_VIDEO_PROCESS: D3D12BarrierSync = 0x20_0000;
+pub const D3D12_BARRIER_SYNC_VIDEO_ENCODE: D3D12BarrierSync = 0x40_0000;
+pub const D3D12_BARRIER_SYNC_BUILD_RAYTRACING_ACCELERATION_STRUCTURE:
+    D3D12BarrierSync = 0x80_0000;
+pub const D3D12_BARRIER_SYNC_COPY_RAYTRACING_ACCELERATION_STRUCTURE:
+    D3D12BarrierSync = 0x100_0000;
+pub const D3D12_BARRIER_SYNC_SPLIT: D3D12BarrierSync = 0x8000_0000;
+
+pub type D3D12BarrierAccess = u32;
+pub const D3D12_BARRIER_ACCESS_COMMON: D3D12BarrierAccess = 0;
+pub const D3D12_BARRIER_ACCESS_VERTEX_BUFFER: D3D12BarrierAccess = 0x1;
+pub const D3D12_BARRIER_ACCESS_CONSTANT_BUFFER: D3D12BarrierAccess = 0x2;
+pub const D3D12_BARRIER_ACCESS_INDEX_BUFFER: D3D12BarrierAccess = 0x4;
+pub const D3D12_BARRIER_ACCESS_RENDER_TARGET: D3D12BarrierAccess = 0x8;
+pub const D3D12_BARRIER_ACCESS_UNORDERED_ACCESS: D3D12BarrierAccess = 0x10;
+pub const D3D12_BARRIER_ACCESS_DEPTH_STENCIL_WRITE: D3D12BarrierAccess = 0x20;
+pub const D3D12_BARRIER_ACCESS_DEPTH_STENCIL_READ: D3D12BarrierAccess = 0x40;
+pub const D3D12_BARRIER_ACCESS_SHADER_RESOURCE: D3D12BarrierAccess = 0x80;
+pub const D3D12_BARRIER_ACCESS_STREAM_OUTPUT: D3D12BarrierAccess = 0x100;
+pub const D3D12_BARRIER_ACCESS_INDIRECT_ARGUMENT: D3D12BarrierAccess = 0x200;
+pub const D3D12_BARRIER_ACCESS_PREDICATION: D3D12BarrierAccess = 0x200;
+pub const D3D12_BARRIER_ACCESS_COPY_DEST: D3D12BarrierAccess = 0x400;
+pub const D3D12_BARRIER_ACCESS_COPY_SOURCE: D3D12BarrierAccess = 0x800;
+pub const D3D12_BARRIER_ACCESS_RESOLVE_DEST: D3D12BarrierAccess = 0x1000;
+pub const D3D12_BARRIER_ACCESS_RESOLVE_SOURCE: D3D12BarrierAccess = 0x2000;
+pub const D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_READ:
+    D3D12BarrierAccess = 0x4000;
+pub const D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_WRITE:
+    D3D12BarrierAccess = 0x8000;
+pub const D3D12_BARRIER_ACCESS_SHADING_RATE_SOURCE: D3D12BarrierAccess = 0x1_0000;
+pub const D3D12_BARRIER_ACCESS_VIDEO_DECODE_READ: D3D12BarrierAccess = 0x2_0000;
+pub const D3D12_BARRIER_ACCESS_VIDEO_DECODE_WRITE: D3D12BarrierAccess = 0x4_0000;
+pub const D3D12_BARRIER_ACCESS_VIDEO_PROCESS_READ: D3D12BarrierAccess = 0x8_0000;
+pub const D3D12_BARRIER_ACCESS_VIDEO_PROCESS_WRITE: D3D12BarrierAccess = 0x10_0000;
+pub const D3D12_BARRIER_ACCESS_VIDEO_ENCODE_READ: D3D12BarrierAccess = 0x20_0000;
+pub const D3D12_BARRIER_ACCESS_VIDEO_ENCODE_WRITE: D3D12BarrierAccess = 0x40_0000;
+pub const D3D12_BARRIER_ACCESS_NO_ACCESS: D3D12BarrierAccess = 0x8000_0000;
+
+pub type D3D12BarrierType = u32;
+pub const D3D12_BARRIER_TYPE_GLOBAL: D3D12BarrierType = 0;
+pub const D3D12_BARRIER_TYPE_TEXTURE: D3D12BarrierType = 1;
+pub const D3D12_BARRIER_TYPE_BUFFER: D3D12BarrierType = 2;
+
+pub type D3D12TextureBarrierFlags = u32;
+pub const D3D12_TEXTURE_BARRIER_FLAG_NONE: D3D12TextureBarrierFlags = 0;
+pub const D3D12_TEXTURE_BARRIER_FLAG_DISCARD: D3D12TextureBarrierFlags = 0x1;
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct D3D12BarrierSubresourceRange {
+    pub index_or_first_mip_level: u32,
+    pub num_mip_levels: u32,
+    pub first_array_slice: u32,
+    pub num_array_slices: u32,
+    pub first_plane: u32,
+    pub num_planes: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct D3D12GlobalBarrier {
+    pub sync_before: D3D12BarrierSync,
+    pub sync_after: D3D12BarrierSync,
+    pub access_before: D3D12BarrierAccess,
+    pub access_after: D3D12BarrierAccess,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct D3D12TextureBarrier {
+    pub sync_before: D3D12BarrierSync,
+    pub sync_after: D3D12BarrierSync,
+    pub access_before: D3D12BarrierAccess,
+    pub access_after: D3D12BarrierAccess,
+    pub layout_before: D3D12BarrierLayout,
+    pub layout_after: D3D12BarrierLayout,
+    pub p_resource: *mut c_void,
+    pub subresources: D3D12BarrierSubresourceRange,
+    pub flags: D3D12TextureBarrierFlags,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct D3D12BufferBarrier {
+    pub sync_before: D3D12BarrierSync,
+    pub sync_after: D3D12BarrierSync,
+    pub access_before: D3D12BarrierAccess,
+    pub access_after: D3D12BarrierAccess,
+    pub p_resource: *mut c_void,
+    pub offset: u64,
+    pub size: u64,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub union D3D12BarrierGroupUnion {
+    pub p_global_barriers: *const D3D12GlobalBarrier,
+    pub p_texture_barriers: *const D3D12TextureBarrier,
+    pub p_buffer_barriers: *const D3D12BufferBarrier,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct D3D12BarrierGroup {
+    pub typ: D3D12BarrierType,
+    pub num_barriers: u32,
+    pub barriers: D3D12BarrierGroupUnion,
+}
+
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct D3D12DescriptorHeapDesc {
@@ -864,6 +1033,27 @@ mod tests {
         assert_eq!(size_of::<D3D12ResourceUavBarrier>(), 8);
         assert_eq!(size_of::<D3D12ResourceBarrier>(), 32);
         assert_eq!(offset_of!(D3D12ResourceBarrier, data), 8);
+        assert_eq!(size_of::<D3D12BarrierSubresourceRange>(), 24);
+        assert_eq!(size_of::<D3D12GlobalBarrier>(), 16);
+        assert_eq!(offset_of!(D3D12GlobalBarrier, access_after), 12);
+        assert_eq!(size_of::<D3D12TextureBarrier>(), 64);
+        assert_eq!(offset_of!(D3D12TextureBarrier, p_resource), 24);
+        assert_eq!(offset_of!(D3D12TextureBarrier, subresources), 32);
+        assert_eq!(offset_of!(D3D12TextureBarrier, flags), 56);
+        assert_eq!(size_of::<D3D12BufferBarrier>(), 40);
+        assert_eq!(offset_of!(D3D12BufferBarrier, p_resource), 16);
+        assert_eq!(offset_of!(D3D12BufferBarrier, offset), 24);
+        assert_eq!(offset_of!(D3D12BufferBarrier, size), 32);
+        assert_eq!(size_of::<D3D12BarrierGroupUnion>(), 8);
+        assert_eq!(size_of::<D3D12BarrierGroup>(), 16);
+        assert_eq!(offset_of!(D3D12BarrierGroup, barriers), 8);
+        assert_eq!(D3D12_BARRIER_TYPE_GLOBAL, 0);
+        assert_eq!(D3D12_BARRIER_TYPE_TEXTURE, 1);
+        assert_eq!(D3D12_BARRIER_TYPE_BUFFER, 2);
+        assert_eq!(D3D12_BARRIER_ACCESS_UNORDERED_ACCESS, 0x10);
+        assert_eq!(D3D12_BARRIER_ACCESS_NO_ACCESS, 0x8000_0000);
+        assert_eq!(D3D12_BARRIER_SYNC_ALL, 0x1);
+        assert_eq!(D3D12_BARRIER_LAYOUT_UNDEFINED, 0xffff_ffff);
         assert_eq!(size_of::<D3D12DescriptorHeapDesc>(), 16);
         assert_eq!(size_of::<D3D12IndirectArgumentDesc>(), 16);
         assert_eq!(offset_of!(D3D12IndirectArgumentDesc, data), 4);

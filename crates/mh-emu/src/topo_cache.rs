@@ -270,6 +270,16 @@ static GLOBAL_DESC_GEN: AtomicU64 = AtomicU64::new(0);
 static GLOBAL_TABLE_BUF_GEN: AtomicU64 = AtomicU64::new(0);
 static GLOBAL_PENDING_SEQ: AtomicU64 = AtomicU64::new(0);
 
+/// Bumps every global invalidation generation. Used by `GLOBAL` barriers
+/// (`notify_resource_mutated(0)`) and as a conservative fail-safe when a
+/// targeted resource mutation cannot be resolved.
+#[inline]
+fn bump_global_all_invalidation() {
+    GLOBAL_ALL_GEN.fetch_add(1, Ordering::Release);
+    GLOBAL_TABLE_BUF_GEN.fetch_add(1, Ordering::Release);
+    GLOBAL_PENDING_SEQ.fetch_add(1, Ordering::Release);
+}
+
 /// Records a newly created buffer's GPU VA range and heap type.
 pub fn register_tracked_buffer(res_ptr: usize, gpu_va: u64, size_bytes: u64, is_upload_heap: bool) {
     if !topo_cache_enabled() {
@@ -287,9 +297,7 @@ pub fn register_tracked_buffer(res_ptr: usize, gpu_va: u64, size_bytes: u64, is_
         // overflow so `is_upload_heap_va` conservatively returns true.
         q.buffers.clear();
         q.overflow = true;
-        GLOBAL_ALL_GEN.fetch_add(1, Ordering::Release);
-        GLOBAL_TABLE_BUF_GEN.fetch_add(1, Ordering::Release);
-        GLOBAL_PENDING_SEQ.fetch_add(1, Ordering::Release);
+        bump_global_all_invalidation();
     }
     q.buffers.insert(res_ptr, (gpu_va, size_bytes, is_upload_heap));
 }
@@ -334,27 +342,43 @@ pub fn is_upload_heap_va(va: u64) -> bool {
 }
 
 /// Notifies the topology cache that a game resource may have been mutated
-/// (via `CopyBufferRegion`, `CopyResource`, UAV barrier, or transition from
-/// `UNORDERED_ACCESS`/`COPY_DEST`). Passing `res_ptr == 0` invalidates all.
+/// (via `CopyBufferRegion`, `CopyResource`, UAV barrier, legacy transition from
+/// `UNORDERED_ACCESS`/`COPY_DEST`, or an Enhanced Barrier).
+///
+/// - `res_ptr == 0` (Enhanced Barrier `D3D12_BARRIER_TYPE_GLOBAL` with
+///   write/UAV access): bumps `GLOBAL_ALL_GEN`, `GLOBAL_TABLE_BUF_GEN` and
+///   `GLOBAL_PENDING_SEQ`, invalidating every cached entry on next sync.
+/// - `res_ptr != 0` (including `D3D12_BARRIER_TYPE_BUFFER`): queues the tracked
+///   buffer's full GPU VA range `(gpu_va, size)` for `invalidate_va_range`
+///   (buffer-barrier subranges are conservatively widened to the whole
+///   resource) and bumps `GLOBAL_TABLE_BUF_GEN` + `GLOBAL_PENDING_SEQ`.
+///   Untracked resources conservatively bump `GLOBAL_TABLE_BUF_GEN`.
 pub fn notify_resource_mutated(res_ptr: usize) {
     if !topo_cache_enabled() {
         return;
     }
     if res_ptr == 0 {
-        GLOBAL_ALL_GEN.fetch_add(1, Ordering::Release);
-        GLOBAL_TABLE_BUF_GEN.fetch_add(1, Ordering::Release);
-        GLOBAL_PENDING_SEQ.fetch_add(1, Ordering::Release);
+        bump_global_all_invalidation();
         return;
     }
-    if let Ok(mut q) = inv_queue().lock() {
-        if let Some(&(va, size, _)) = q.buffers.get(&res_ptr) {
-            q.pending_ranges.push((va, size));
-            GLOBAL_TABLE_BUF_GEN.fetch_add(1, Ordering::Release);
-            GLOBAL_PENDING_SEQ.fetch_add(1, Ordering::Release);
-        } else {
-            // Unknown resource mutated (e.g. created before tracking): conservatively
-            // bump table_buf_gen so table-backed entries refresh without hurting direct SRV caches.
-            GLOBAL_TABLE_BUF_GEN.fetch_add(1, Ordering::Release);
+    match inv_queue().lock() {
+        Ok(mut q) => {
+            if let Some(&(va, size, _)) = q.buffers.get(&res_ptr) {
+                if va != 0 && size != 0 {
+                    q.pending_ranges.push((va, size));
+                }
+                GLOBAL_TABLE_BUF_GEN.fetch_add(1, Ordering::Release);
+                GLOBAL_PENDING_SEQ.fetch_add(1, Ordering::Release);
+            } else {
+                // Unknown resource mutated (e.g. created before tracking): conservatively
+                // bump table_buf_gen so table-backed entries refresh without hurting direct SRV caches.
+                GLOBAL_TABLE_BUF_GEN.fetch_add(1, Ordering::Release);
+            }
+        }
+        Err(_) => {
+            // Lock poisoned: cannot resolve the tracked VA range; fail safe by
+            // invalidating everything instead of returning with stale entries.
+            bump_global_all_invalidation();
         }
     }
 }
@@ -471,6 +495,14 @@ impl<V> TopoCacheStore<V> {
             for pk in psos {
                 self.invalidate_pso(pk);
             }
+        }
+        // Re-check `GLOBAL_ALL_GEN` after draining pending ranges so a global
+        // barrier racing between the two loads above cannot leave entries
+        // valid for this sync round.
+        let all_gen_post = GLOBAL_ALL_GEN.load(Ordering::Acquire);
+        if all_gen_post != self.seen_all_gen {
+            self.seen_all_gen = all_gen_post;
+            self.invalidate_all();
         }
     }
 
@@ -995,6 +1027,15 @@ void cs_scatter(uint3 gid : SV_GroupID, uint3 tid : SV_GroupThreadID) {
 mod tests {
     use super::*;
 
+    /// Serializes tests that mutate the process-global invalidation bus/generations.
+    static GLOBAL_STATE_LOCK: Mutex<()> = Mutex::new(());
+
+    fn lock_global_state() -> std::sync::MutexGuard<'static, ()> {
+        GLOBAL_STATE_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
     fn mk_key(pso: u64, nx: u32, ny: u32, deps: u64) -> TopologyCacheKey {
         TopologyCacheKey {
             pso_key: pso,
@@ -1040,6 +1081,7 @@ mod tests {
 
     #[test]
     fn invalidation_on_va_range_pso_and_descriptor_gen() {
+        let _guard = lock_global_state();
         let mut store: TopoCacheStore<u32> = TopoCacheStore::new(8192);
         let inv = current_inv_snapshot();
         let k_a = mk_key(1, 9, 9, 10);
@@ -1129,6 +1171,7 @@ mod tests {
 
     #[test]
     fn tracked_buffer_unregister() {
+        let _guard = lock_global_state();
         let ptr = 0x5A5A_1000usize;
         let va = 0x7A00_0010_0000u64;
         let sz = 0x2000u64;
@@ -1283,5 +1326,114 @@ mod tests {
         assert_eq!(tbl.fence_value(h.slot, h.token), 10);
         assert!(!tbl.discard_unsubmitted(h.slot, h.token));
         assert!(tbl.owns(h.slot, h.token));
+    }
+
+    #[test]
+    fn enhanced_barrier_tracked_buffer_range_invalidates_targeted_entries() {
+        let _guard = lock_global_state();
+
+        let ptr = 0x5E11_0100usize;
+        let base_va = 0x7E11_0000_2000u64;
+        let size = 0x4000u64;
+        register_tracked_buffer(ptr, base_va, size, false);
+
+        let mut store: TopoCacheStore<u32> = TopoCacheStore::new(16384);
+        let inv = current_inv_snapshot();
+        let k_hit = mk_key(101, 9, 9, 1001);
+        let k_other = mk_key(102, 9, 9, 1002);
+        let k_table = mk_key(103, 9, 9, 1003);
+
+        // Root SRV inside the tracked resource range (offset VA, not the base).
+        store.insert(k_hit, 1, vec![base_va + 0x100], false, 1024, inv);
+        store.insert(
+            k_other,
+            2,
+            vec![base_va + size + 0x1000],
+            false,
+            1024,
+            inv,
+        );
+        store.insert(k_table, 3, vec![], true, 1024, inv);
+        assert_eq!(*store.get_mut(&k_hit).unwrap(), 1);
+        assert_eq!(*store.get_mut(&k_other).unwrap(), 2);
+        assert_eq!(*store.get_mut(&k_table).unwrap(), 3);
+
+        let before = current_inv_snapshot();
+        let seq_before = GLOBAL_PENDING_SEQ.load(Ordering::Acquire);
+        // Equivalent to `ID3D12GraphicsCommandList7::Barrier` BUFFER barrier on a
+        // tracked resource: `notify_resource_mutated(p_resource as usize)`.
+        notify_resource_mutated(ptr);
+        let after = current_inv_snapshot();
+        assert_eq!(
+            after.all_gen, before.all_gen,
+            "targeted buffer barrier must not bump all_gen"
+        );
+        assert!(after.table_buf_gen > before.table_buf_gen);
+        assert!(GLOBAL_PENDING_SEQ.load(Ordering::Acquire) > seq_before);
+
+        // Table-backed entries reject stale generations on lookup, even before sync.
+        assert!(store.get_mut(&k_table).is_none());
+
+        // Direct SRV entry inside the tracked range is dropped by sync via
+        // `invalidate_va_range`; an unrelated VA remains cached.
+        store.sync_global_invalidations();
+        assert!(store.get_mut(&k_hit).is_none());
+        assert_eq!(*store.get_mut(&k_other).unwrap(), 2);
+
+        // Direct `invalidate_va_range` also covers offset VAs in `[va, va + size)`.
+        let k_offset = mk_key(104, 9, 9, 1004);
+        store.insert(
+            k_offset,
+            4,
+            vec![base_va + size - 4],
+            false,
+            1024,
+            current_inv_snapshot(),
+        );
+        store.invalidate_va_range(base_va, size);
+        assert!(store.get_mut(&k_offset).is_none());
+
+        unregister_tracked_buffer(ptr);
+        store.sync_global_invalidations();
+    }
+
+    #[test]
+    fn enhanced_barrier_global_mutation_bumps_generations_and_invalidates_all() {
+        let _guard = lock_global_state();
+
+        let mut store: TopoCacheStore<u32> = TopoCacheStore::new(16384);
+        let inv = current_inv_snapshot();
+        let k_direct = mk_key(201, 9, 9, 2001);
+        let k_table = mk_key(202, 9, 9, 2002);
+        store.insert(k_direct, 11, vec![0x7E22_0000_2000], false, 1024, inv);
+        store.insert(k_table, 22, vec![], true, 1024, inv);
+        assert_eq!(store.len(), 2);
+
+        let before = current_inv_snapshot();
+        let seq_before = GLOBAL_PENDING_SEQ.load(Ordering::Acquire);
+        // Equivalent to `Barrier` global barrier with UAV/write access:
+        // `notify_resource_mutated(0)`.
+        notify_resource_mutated(0);
+        let after = current_inv_snapshot();
+        assert!(after.all_gen > before.all_gen);
+        assert!(after.table_buf_gen > before.table_buf_gen);
+        assert!(GLOBAL_PENDING_SEQ.load(Ordering::Acquire) > seq_before);
+
+        store.sync_global_invalidations();
+        assert_eq!(store.len(), 0);
+        assert!(store.get_mut(&k_direct).is_none());
+        assert!(store.get_mut(&k_table).is_none());
+
+        // Entries inserted after the barrier with the fresh snapshot stay valid.
+        let k_new = mk_key(203, 9, 9, 2003);
+        store.insert(
+            k_new,
+            33,
+            vec![0x7E22_0000_2000],
+            true,
+            1024,
+            current_inv_snapshot(),
+        );
+        assert_eq!(*store.get_mut(&k_new).unwrap(), 33);
     }
 }
