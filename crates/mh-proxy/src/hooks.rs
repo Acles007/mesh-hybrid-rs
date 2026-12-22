@@ -27,8 +27,7 @@ use mh_d3d12_raw::types::{
     D3D12IndexBufferView, D3D12MeshShaderTier, D3D12PipelineStateStreamDesc,
     D3D12PrimitiveTopology, D3D12Rect, D3D12ResourceBarrier, D3D12ResourceDesc,
     D3D12ResourceDesc1, D3D12ResourceFlags, D3D12ResourceStates, D3D12VertexBufferView,
-    D3DFeatureLevel, D3D12_COMMAND_LIST_TYPE_BUNDLE, D3D12_COMMAND_LIST_TYPE_COMPUTE,
-    D3D12_COMMAND_LIST_TYPE_DIRECT, D3D12_FEATURE_D3D12_OPTIONS4, D3D12_FEATURE_D3D12_OPTIONS7,
+    D3DFeatureLevel, D3D12_FEATURE_D3D12_OPTIONS4, D3D12_FEATURE_D3D12_OPTIONS7,
     D3D12_FEATURE_FEATURE_LEVELS, D3D12_FEATURE_MESH_SHADER_TIER_SENTINEL,
     D3D12_FEATURE_SHADER_MODEL, D3D12_HEAP_FLAG_NONE, D3D12_HEAP_TYPE_DEFAULT,
     D3D12_HEAP_TYPE_UPLOAD, D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH_MESH,
@@ -194,11 +193,16 @@ unsafe fn release_raw(obj: *mut c_void) {
     }
 }
 
+/// Policy for `ID3D12Device::CreateCommandList` / `ID3D12Device4::CreateCommandList1`:
+/// every non-null returned command list is offered to [`hook_command_list`], regardless
+/// of its `D3D12_COMMAND_LIST_TYPE` (DIRECT, COMPUTE, BUNDLE, COPY, VIDEO_* or future
+/// values). This guarantees bundles and all graphics-capable lists receive every
+/// `ID3D12GraphicsCommandList*` hook. `hook_command_list` probes
+/// `ID3D12GraphicsCommandList6` / `ID3D12GraphicsCommandList` via `QueryInterface`, so
+/// non-graphics lists (COPY/VIDEO_*) only get the harmless `IUnknown::Release` hook.
 #[inline]
-fn is_graphics_list_type(t: D3D12CommandListType) -> bool {
-    t == D3D12_COMMAND_LIST_TYPE_DIRECT
-        || t == D3D12_COMMAND_LIST_TYPE_BUNDLE
-        || t == D3D12_COMMAND_LIST_TYPE_COMPUTE
+fn should_hook_command_list(_typ: D3D12CommandListType) -> bool {
+    true
 }
 
 // ---------------------------------------------------------------------------
@@ -888,6 +892,21 @@ unsafe fn hook_base_cl_slots(obj: *mut c_void) {
     }
 }
 
+#[inline]
+unsafe fn hook_cl_release_slot(obj: *mut c_void) {
+    if obj.is_null() {
+        return;
+    }
+    // SAFETY: Caller guarantees `obj` is a live COM interface pointer whose slot 2 is IUnknown::Release.
+    unsafe {
+        T_CL_RELEASE.hook_slot(
+            obj,
+            slots::UNKNOWN_RELEASE,
+            hk_cl_release as *const () as *mut c_void,
+        );
+    }
+}
+
 /// Hooks `ID3D12GraphicsCommandList` (and `DispatchMesh` on `GraphicsCommandList6`).
 ///
 /// # Safety
@@ -899,17 +918,12 @@ pub unsafe fn hook_command_list(obj: *mut c_void) {
     let _ = std::panic::catch_unwind(|| {
         pin_self();
         // SAFETY: Caller guarantees `obj` is a live COM pointer whose IUnknown::Release slot is at index 2.
-        unsafe {
-            T_CL_RELEASE.hook_slot(
-                obj,
-                slots::UNKNOWN_RELEASE,
-                hk_cl_release as *const () as *mut c_void,
-            );
-        }
+        unsafe { hook_cl_release_slot(obj) };
         // SAFETY: Caller guarantees `obj` is a live COM pointer.
         unsafe {
             let l6 = qi_raw(obj, &IID_ID3D12_GRAPHICS_COMMAND_LIST6);
             if !l6.is_null() {
+                hook_cl_release_slot(l6);
                 hook_base_cl_slots(l6);
                 T_CL_BEGIN_RENDER_PASS.hook_slot(
                     l6,
@@ -931,6 +945,7 @@ pub unsafe fn hook_command_list(obj: *mut c_void) {
             }
             let l = qi_raw(obj, &IID_ID3D12_GRAPHICS_COMMAND_LIST);
             if !l.is_null() {
+                hook_cl_release_slot(l);
                 hook_base_cl_slots(l);
                 release_raw(l);
             }
@@ -1367,7 +1382,7 @@ unsafe extern "system" fn hk_dev_create_command_list(
     };
     // SAFETY: Forwards exact caller arguments to the original COM method.
     let hr = unsafe { o(self_, node_mask, typ, allocator, real_init, riid, pp_cl) };
-    if hr >= 0 && !pp_cl.is_null() && is_graphics_list_type(typ) {
+    if hr >= 0 && !pp_cl.is_null() && should_hook_command_list(typ) {
         // SAFETY: Succeeded and `pp_cl` is non-null.
         let cl = unsafe { *pp_cl };
         if !cl.is_null() {
@@ -1393,7 +1408,7 @@ unsafe extern "system" fn hk_dev_create_command_list1(
     };
     // SAFETY: Forwards exact caller arguments to the original COM method.
     let hr = unsafe { o(self_, node_mask, typ, flags, riid, pp_cl) };
-    if hr >= 0 && !pp_cl.is_null() && is_graphics_list_type(typ) {
+    if hr >= 0 && !pp_cl.is_null() && should_hook_command_list(typ) {
         // SAFETY: Succeeded and `pp_cl` is non-null.
         let cl = unsafe { *pp_cl };
         if !cl.is_null() {
@@ -1510,6 +1525,35 @@ unsafe extern "system" fn hk_dev_create_descriptor_heap(
     unsafe { o(self_, desc, riid, pp_heap) }
 }
 
+/// Which auxiliary root-signature variants to request from the real device.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct AuxVariantPlan {
+    gfx: bool,
+    compute: bool,
+}
+
+/// Pure decision helper: auxiliary variants are only built when the rewrite
+/// requires a GFX variant and its rewritten blob is non-empty. The compute
+/// variant is only requested if `compute_blob` is also non-empty.
+#[inline]
+fn aux_variant_plan(rw: Option<&RootSigRewrite>) -> AuxVariantPlan {
+    match rw {
+        Some(r) if r.rewrite_gfx && !r.gfx_blob.is_empty() => AuxVariantPlan {
+            gfx: true,
+            compute: !r.compute_blob.is_empty(),
+        },
+        _ => AuxVariantPlan::default(),
+    }
+}
+
+/// Pure trigger for the host-blob fallback: the original blob is only retried
+/// with a sanitized host blob when the original `CreateRootSignature` failed
+/// and original bytes are available.
+#[inline]
+fn should_retry_with_host_blob(orig_hr: HRESULT, slice_len: usize) -> bool {
+    orig_hr < 0 && slice_len > 0
+}
+
 unsafe extern "system" fn hk_dev_create_root_signature(
     self_: *mut ID3D12Device,
     node_mask: u32,
@@ -1522,13 +1566,70 @@ unsafe extern "system" fn hk_dev_create_root_signature(
     let Some(o) = (unsafe { orig_fn::<FnDevCreateRootSignature>(&T_DEV_CREATE_ROOT_SIGNATURE, self_ as *mut _) }) else {
         return E_FAIL;
     };
-    let mut rw: Option<RootSigRewrite> = None;
+    // REGLA DE ORO: siempre crear primero la root signature original del juego.
+    // SAFETY: Forwards exact caller arguments to original COM method.
+    let orig_hr = unsafe { o(self_, node_mask, blob, len, riid, pp_rs) };
+
     let slice: &[u8] = if !blob.is_null() && len > 0 {
         // SAFETY: Caller guarantees `blob` is readable for `len` bytes.
         unsafe { core::slice::from_raw_parts(blob as *const u8, len) }
     } else {
         &[]
     };
+
+    let mut hr = orig_hr;
+    let mut rs_host: *mut c_void = ptr::null_mut();
+
+    if hr >= 0 {
+        if !pp_rs.is_null() {
+            // SAFETY: Succeeded and `pp_rs` is non-null.
+            rs_host = unsafe { *pp_rs };
+        }
+        if rs_host.is_null() {
+            return hr;
+        }
+    } else {
+        // Driver rejected the original blob (e.g. GPU without MESH shader support).
+        // Retry once with the sanitized host blob (no MESH visibility / space999),
+        // still keeping the original bytes for emu registration.
+        if !should_retry_with_host_blob(orig_hr, slice.len()) {
+            return orig_hr;
+        }
+        let host_blob = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            mh_emu::build_host_root_signature_blob(slice)
+        }))
+        .ok()
+        .flatten();
+        let Some(host_blob) = host_blob else {
+            return orig_hr;
+        };
+        if host_blob.is_empty() {
+            return orig_hr;
+        }
+        // SAFETY: `host_blob` is a valid non-empty blob alive across the call;
+        // forwards exact caller args except for the sanitized blob.
+        let retry_hr = unsafe {
+            o(
+                self_,
+                node_mask,
+                host_blob.as_ptr() as *const c_void,
+                host_blob.len(),
+                riid,
+                pp_rs,
+            )
+        };
+        if retry_hr < 0 || pp_rs.is_null() {
+            return orig_hr;
+        }
+        // SAFETY: Retry succeeded and `pp_rs` is non-null.
+        rs_host = unsafe { *pp_rs };
+        if rs_host.is_null() {
+            return orig_hr;
+        }
+        hr = retry_hr;
+    }
+
+    let mut rw: Option<RootSigRewrite> = None;
     if !slice.is_empty() {
         if let Ok(built) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             mh_emu::build_root_signature_variants(slice, false)
@@ -1537,66 +1638,82 @@ unsafe extern "system" fn hk_dev_create_root_signature(
         }
     }
 
-    let mut hr = -1;
-    let mut used_rewrite = false;
-    if let Some(ref mut r) = rw {
-        if r.rewrite_gfx && !r.gfx_blob.is_empty() {
-            // SAFETY: Rewritten blob is valid and lives across this call.
-            hr = unsafe {
+    let plan = aux_variant_plan(rw.as_ref());
+    let default_rw = RootSigRewrite::default();
+    let rw_used: &RootSigRewrite = if plan.gfx {
+        rw.as_ref().unwrap_or(&default_rw)
+    } else {
+        &default_rw
+    };
+
+    let mut gfx_aux: *mut c_void = ptr::null_mut();
+    let mut compute_aux: *mut c_void = ptr::null_mut();
+    let mut transferred = false;
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        if plan.gfx {
+            // Aux variants must be created with IID_ID3D12_ROOT_SIGNATURE (never the
+            // caller's `riid`), and never touch `*pp_rs`. `rw_used` blobs already come
+            // from the original `slice` via `build_root_signature_variants`.
+            // SAFETY: `rw_used.gfx_blob` is valid across the call; `gfx_aux` is writable.
+            let ghr = unsafe {
                 o(
                     self_,
                     node_mask,
-                    r.gfx_blob.as_ptr() as *const c_void,
-                    r.gfx_blob.len(),
-                    riid,
-                    pp_rs,
+                    rw_used.gfx_blob.as_ptr() as *const c_void,
+                    rw_used.gfx_blob.len(),
+                    &IID_ID3D12_ROOT_SIGNATURE,
+                    &mut gfx_aux,
                 )
             };
-            if hr >= 0 {
-                used_rewrite = true;
-            } else {
-                r.rewrite_gfx = false;
+            if ghr < 0 || gfx_aux.is_null() {
+                gfx_aux = ptr::null_mut();
             }
-        }
-    }
-    if !used_rewrite {
-        // SAFETY: Fallback/passthrough with original caller blob.
-        hr = unsafe { o(self_, node_mask, blob, len, riid, pp_rs) };
-    }
-    if hr >= 0 && !pp_rs.is_null() {
-        // SAFETY: Call succeeded and `pp_rs` is non-null.
-        let rs = unsafe { *pp_rs };
-        if !rs.is_null() {
-            let mut compute_rs: *mut c_void = ptr::null_mut();
-            let rw_ref = rw.unwrap_or_default();
-            if !rw_ref.compute_blob.is_empty() {
-                // SAFETY: Compute variant blob is valid and lives across this call.
+            if plan.compute {
+                // SAFETY: `rw_used.compute_blob` is valid across the call; `compute_aux` is writable.
                 let chr = unsafe {
                     o(
                         self_,
                         node_mask,
-                        rw_ref.compute_blob.as_ptr() as *const c_void,
-                        rw_ref.compute_blob.len(),
+                        rw_used.compute_blob.as_ptr() as *const c_void,
+                        rw_used.compute_blob.len(),
                         &IID_ID3D12_ROOT_SIGNATURE,
-                        &mut compute_rs,
+                        &mut compute_aux,
                     )
                 };
-                if chr < 0 {
-                    compute_rs = ptr::null_mut();
+                if chr < 0 || compute_aux.is_null() {
+                    compute_aux = ptr::null_mut();
                 }
             }
-            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                // SAFETY: `rs` is the newly created RS; ownership of `compute_rs` transfers.
-                unsafe {
-                    mh_emu::register_root_signature(
-                        rs,
-                        node_mask,
-                        slice,
-                        &rw_ref,
-                        compute_rs as *mut ID3D12RootSignature,
-                    );
-                }
-            }));
+        }
+        // Mark ownership as transferred immediately before the registration call:
+        // `register_root_signature_ext` adopts one ref on each aux (or null) and
+        // registers `rs_host` with emulation disabled if any aux is null.
+        transferred = true;
+        // SAFETY: `rs_host` is the live RS returned by the original/retried method;
+        // `slice` is always the original blob; `rw_used` outlives the call; aux
+        // pointers own exactly one ref each (or are null).
+        unsafe {
+            mh_emu::register_root_signature_ext(
+                rs_host as *mut ID3D12RootSignature,
+                node_mask,
+                slice,
+                rw_used,
+                gfx_aux as *mut ID3D12RootSignature,
+                compute_aux as *mut ID3D12RootSignature,
+            );
+        }
+    }));
+
+    if !transferred {
+        // Aux creation/registration panicked before ownership transfer: release any aux refs.
+        // SAFETY: Each non-null pointer is an owning root-signature reference created above.
+        unsafe {
+            if !gfx_aux.is_null() {
+                release_raw(gfx_aux);
+            }
+            if !compute_aux.is_null() {
+                release_raw(compute_aux);
+            }
         }
     }
     hr
@@ -2459,6 +2576,12 @@ unsafe extern "system" fn hk_cl_execute_bundle(
 ) {
     // SAFETY: Flush pending dispatches before ExecuteBundle.
     unsafe { maybe_flush_pending(self_) };
+    if bundle.is_null() || mh_emu::is_emu_pso(bundle) {
+        // Never forward null or a lightweight `EmuStandInPso*` into the real D3D12 runtime.
+        // A real bundle is a command list created through CreateCommandList/CreateCommandList1
+        // and therefore already hooked by `hook_command_list` (not a PSO).
+        return;
+    }
     // SAFETY: `self_` is a live command list.
     if let Some(o) = unsafe { orig_fn::<FnClExecuteBundle>(&T_CL_EXECUTE_BUNDLE, self_ as *mut _) }
     {
@@ -3116,4 +3239,164 @@ unsafe extern "system" fn hk_sdk_create_device_factory(
         }
     }
     hr
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use core::sync::atomic::AtomicUsize;
+    use mh_d3d12_raw::types::{
+        D3D12_COMMAND_LIST_TYPE_BUNDLE, D3D12_COMMAND_LIST_TYPE_COMPUTE,
+        D3D12_COMMAND_LIST_TYPE_COPY, D3D12_COMMAND_LIST_TYPE_DIRECT,
+    };
+
+    #[test]
+    fn create_command_list1_slot_contract_and_type_policy() {
+        // Windows SDK 10.0.26100.0 `d3d12.h`: ID3D12Device4::CreateCommandList1 is slot 51.
+        assert_eq!(slots::DEV_CREATE_COMMAND_LIST1, 51);
+        // Every list type (DIRECT/COMPUTE/BUNDLE/COPY/VIDEO_*/future) is offered to
+        // hook_command_list; graphics capability is decided by QueryInterface there.
+        for typ in [
+            D3D12_COMMAND_LIST_TYPE_DIRECT,
+            D3D12_COMMAND_LIST_TYPE_BUNDLE,
+            D3D12_COMMAND_LIST_TYPE_COMPUTE,
+            D3D12_COMMAND_LIST_TYPE_COPY,
+            4,
+            5,
+            6,
+            u32::MAX,
+        ] {
+            assert!(
+                should_hook_command_list(typ),
+                "command list type {typ} must be offered to hook_command_list"
+            );
+        }
+    }
+
+    #[repr(C)]
+    struct FakeComObject {
+        vtbl: *const c_void,
+    }
+
+    static FAKE_QI_CALLS: AtomicUsize = AtomicUsize::new(0);
+
+    unsafe extern "system" fn fake_query_interface(
+        this: *mut IUnknown,
+        _riid: *const GUID,
+        ppv: *mut *mut c_void,
+    ) -> HRESULT {
+        FAKE_QI_CALLS.fetch_add(1, Ordering::Relaxed);
+        if ppv.is_null() {
+            return E_FAIL;
+        }
+        // SAFETY: Caller passed a writable out-pointer per the COM QueryInterface contract.
+        unsafe { *ppv = this as *mut c_void };
+        0
+    }
+
+    unsafe extern "system" fn fake_add_ref(_this: *mut IUnknown) -> u32 {
+        2
+    }
+
+    unsafe extern "system" fn fake_release(_this: *mut IUnknown) -> u32 {
+        1
+    }
+
+    unsafe extern "system" fn fake_unused_slot() {}
+
+    #[test]
+    fn hook_command_list_installs_every_graphics_cl_hook() {
+        const SLOT_COUNT: usize = 80;
+        // Leak the fake vtable: SlotTab caches raw vtable addresses for the process lifetime.
+        let vtbl: &'static mut [*mut c_void; SLOT_COUNT] =
+            Box::leak(Box::new([fake_unused_slot as *const () as *mut c_void; SLOT_COUNT]));
+        vtbl[0] = fake_query_interface as *const () as *mut c_void;
+        vtbl[1] = fake_add_ref as *const () as *mut c_void;
+        vtbl[2] = fake_release as *const () as *mut c_void;
+
+        let mut obj = FakeComObject {
+            vtbl: vtbl.as_ptr() as *const c_void,
+        };
+        // SAFETY: `obj` is a live COM-like object with an 80-slot writable vtable; only our
+        // fake QueryInterface/AddRef/Release implementations are invoked during hooking.
+        unsafe { hook_command_list(&mut obj as *mut FakeComObject as *mut c_void) };
+
+        let hook_of = |f: *const ()| f as *mut c_void;
+        assert_eq!(
+            vtbl[slots::UNKNOWN_RELEASE],
+            hook_of(hk_cl_release as *const ())
+        );
+        assert_eq!(vtbl[slots::CL_CLOSE], hook_of(hk_cl_close as *const ()));
+        assert_eq!(vtbl[slots::CL_RESET], hook_of(hk_cl_reset as *const ()));
+        assert_eq!(
+            vtbl[slots::CL_CLEAR_STATE],
+            hook_of(hk_cl_clear_state as *const ())
+        );
+        assert_eq!(
+            vtbl[slots::CL_SET_PIPELINE_STATE],
+            hook_of(hk_cl_set_pipeline_state as *const ())
+        );
+        assert_eq!(
+            vtbl[slots::CL_EXECUTE_BUNDLE],
+            hook_of(hk_cl_execute_bundle as *const ())
+        );
+        assert_eq!(
+            vtbl[slots::CL_EXECUTE_INDIRECT],
+            hook_of(hk_cl_execute_indirect as *const ())
+        );
+        assert_eq!(
+            vtbl[slots::CL_BEGIN_RENDER_PASS],
+            hook_of(hk_cl_begin_render_pass as *const ())
+        );
+        assert_eq!(
+            vtbl[slots::CL_END_RENDER_PASS],
+            hook_of(hk_cl_end_render_pass as *const ())
+        );
+        assert_eq!(
+            vtbl[slots::CL_DISPATCH_MESH],
+            hook_of(hk_cl_dispatch_mesh as *const ())
+        );
+        assert!(FAKE_QI_CALLS.load(Ordering::Relaxed) >= 1);
+    }
+
+    #[test]
+    fn host_blob_retry_only_triggers_on_original_failure() {
+        let e_fail: HRESULT = 0x8000_4005u32 as i32;
+        assert!(should_retry_with_host_blob(e_fail, 64));
+        assert!(!should_retry_with_host_blob(0, 64));
+        assert!(!should_retry_with_host_blob(e_fail, 0));
+    }
+
+    #[test]
+    fn aux_variant_plan_only_requests_for_gfx_rewrite() {
+        let none = aux_variant_plan(None);
+        assert_eq!(none, AuxVariantPlan::default());
+
+        let default_rw = RootSigRewrite::default();
+        assert_eq!(
+            aux_variant_plan(Some(&default_rw)),
+            AuxVariantPlan::default()
+        );
+
+        let mut rw = RootSigRewrite {
+            rewrite_gfx: true,
+            gfx_blob: vec![1, 2, 3],
+            ..RootSigRewrite::default()
+        };
+        let gfx_only = aux_variant_plan(Some(&rw));
+        assert!(gfx_only.gfx);
+        assert!(!gfx_only.compute);
+
+        rw.compute_blob = vec![4, 5];
+        let both = aux_variant_plan(Some(&rw));
+        assert!(both.gfx);
+        assert!(both.compute);
+
+        rw.gfx_blob.clear();
+        assert_eq!(
+            aux_variant_plan(Some(&rw)),
+            AuxVariantPlan::default(),
+            "empty gfx_blob must disable auxiliary creation"
+        );
+    }
 }

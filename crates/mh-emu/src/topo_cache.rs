@@ -765,6 +765,9 @@ pub struct TopoGpuEntry {
     pub args_offset: u64,
     pub dims_res: ComPtr<ID3D12Resource>,
     pub dims_va: u64,
+    /// GPU VA of the 256-byte slot base holding `[ox,oy,oz,nx,ny,nz]` at +0
+    /// (compact-mode `b0` root CBV, 256-byte aligned).
+    pub off_va: u64,
     /// Known exact live index count (`Some(n)` for `no_degenerates`, or once the
     /// async readback of `COMPACT_IB_HLSL`'s count completes).
     pub resolved_index_count: Option<u32>,

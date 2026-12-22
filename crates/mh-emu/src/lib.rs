@@ -51,7 +51,8 @@ pub use engine::{
     PfnQueueExecuteCommandLists,
 };
 pub use root_sig::{
-    build_root_signature_variants, canonicalize_root_signature, register_root_signature,
+    build_host_root_signature_blob, build_root_signature_variants,
+    canonicalize_root_signature, register_root_signature, register_root_signature_ext,
     set_root_sig_api, RootSigRewrite,
 };
 pub use stream::{AlignedStreamBuf, StreamView};

@@ -9,10 +9,11 @@ use core::ptr;
 use std::path::{Path, PathBuf};
 
 use windows_sys::core::{GUID, HRESULT};
-use windows_sys::Win32::Foundation::HMODULE;
+use windows_sys::Win32::Foundation::{FreeLibrary, HMODULE};
 use windows_sys::Win32::System::LibraryLoader::{
-    GetProcAddress, LoadLibraryExW, LOAD_LIBRARY_SEARCH_DEFAULT_DIRS,
-    LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR,
+    GetModuleFileNameW, GetModuleHandleExW, GetProcAddress, LoadLibraryExW, LoadLibraryW,
+    GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+    LOAD_LIBRARY_SEARCH_DEFAULT_DIRS, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR,
 };
 
 use crate::com::{ComInterface, ComPtr};
@@ -24,6 +25,9 @@ use crate::loader::PfnDxcCreateInstance;
 
 const DXC_CP_UTF8: u32 = 65001;
 const DXC_VALIDATOR_FLAGS_IN_PLACE_EDIT: u32 = 1;
+const REFS_DXC_DIR: &str = r"refs\mesh-hybrid-cpp\third_party\dxc";
+const LEGACY_WINDOWS_KITS_FALLBACK: &str =
+    r"C:\Program Files (x86)\Windows Kits\10\bin\10.0.26100.0\x64";
 
 #[repr(C)]
 struct DxcBuffer {
@@ -181,6 +185,154 @@ fn load_dll(path: &Path) -> HMODULE {
     }
 }
 
+fn get_module_dir(module: HMODULE) -> Option<PathBuf> {
+    let mut buf = vec![0u16; 32768];
+    // SAFETY: `buf` is writable for `buf.len()` UTF-16 code units; `module` may be null
+    // to query the path of the host executable (`GetModuleFileNameW(NULL)`).
+    let n = unsafe { GetModuleFileNameW(module, buf.as_mut_ptr(), buf.len() as u32) } as usize;
+    if n == 0 || n >= buf.len() {
+        return None;
+    }
+    let path = PathBuf::from(String::from_utf16_lossy(&buf[..n]));
+    path.parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .map(Path::to_path_buf)
+}
+
+fn current_module_dir() -> Option<PathBuf> {
+    let mut module: HMODULE = ptr::null_mut();
+    // SAFETY: `current_module_dir` is a code address inside this module, valid for
+    // `GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS`; `UNCHANGED_REFCOUNT` avoids a leaked module ref.
+    let ok = unsafe {
+        GetModuleHandleExW(
+            GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+            current_module_dir as *const () as *const u16,
+            &mut module,
+        )
+    };
+    if ok == 0 || module.is_null() {
+        return None;
+    }
+    get_module_dir(module)
+}
+
+fn host_exe_dir() -> Option<PathBuf> {
+    // GetModuleFileNameW(NULL) returns the path of the host executable (no GetModuleHandleEx).
+    get_module_dir(ptr::null_mut())
+}
+
+fn dir_key(path: &Path) -> String {
+    path.to_string_lossy()
+        .replace('/', "\\")
+        .trim_end_matches('\\')
+        .to_ascii_lowercase()
+}
+
+/// Builds the ordered, de-duplicated DXC candidate directory list.
+///
+/// Exact priority order:
+/// 1. `MESH_HYBRID_DXC_DIR` (`env_dir`)
+/// 2. directory of the current module (proxy `d3d12.dll` / crate)
+/// 3. directory of the host `.exe`
+/// 4. directory of a `dxcompiler.dll` loaded via standard `LoadLibraryW`
+/// 5. fallback dirs (`refs\mesh-hybrid-cpp\third_party\dxc` + Windows Kits)
+fn build_candidate_dirs(
+    env_dir: Option<&Path>,
+    module_dir: Option<&Path>,
+    exe_dir: Option<&Path>,
+    loaded_dxc_dir: Option<&Path>,
+    fallback_dirs: &[PathBuf],
+) -> Vec<PathBuf> {
+    let mut out: Vec<PathBuf> = Vec::new();
+    let mut seen: Vec<String> = Vec::new();
+    let mut push = |dir: Option<&Path>| {
+        let Some(dir) = dir else {
+            return;
+        };
+        if dir.as_os_str().is_empty() {
+            return;
+        }
+        let key = dir_key(dir);
+        if key.is_empty() || seen.iter().any(|k| k == &key) {
+            return;
+        }
+        seen.push(key);
+        out.push(dir.to_path_buf());
+    };
+    push(env_dir);
+    push(module_dir);
+    push(exe_dir);
+    push(loaded_dxc_dir);
+    for dir in fallback_dirs {
+        push(Some(dir.as_path()));
+    }
+    out
+}
+
+fn probe_default_search_dxc() -> Option<(HMODULE, PathBuf)> {
+    let name: Vec<u16> = "dxcompiler.dll\0".encode_utf16().collect();
+    // SAFETY: `name` is a NUL-terminated UTF-16 DLL name; LoadLibraryW uses the standard
+    // DLL search order (application dir / current dir / PATH) with zero static imports.
+    let module = unsafe { LoadLibraryW(name.as_ptr()) };
+    if module.is_null() {
+        return None;
+    }
+    match get_module_dir(module) {
+        Some(dir) => Some((module, dir)),
+        None => {
+            // SAFETY: `module` was just loaded by LoadLibraryW and is no longer needed.
+            unsafe { FreeLibrary(module) };
+            None
+        }
+    }
+}
+
+fn windows_kits_dirs() -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    if let Ok(pf) = std::env::var("ProgramFiles(x86)") {
+        let kits = PathBuf::from(pf).join(r"Windows Kits\10\bin");
+        if let Ok(entries) = std::fs::read_dir(&kits) {
+            let mut vers: Vec<PathBuf> = entries
+                .filter_map(|e| e.ok().map(|e| e.path().join("x64")))
+                .filter(|p| p.join("dxcompiler.dll").is_file())
+                .collect();
+            vers.sort();
+            vers.reverse();
+            dirs.extend(vers);
+        }
+    }
+    dirs.push(PathBuf::from(LEGACY_WINDOWS_KITS_FALLBACK));
+    dirs
+}
+
+fn fallback_candidate_dirs() -> Vec<PathBuf> {
+    let mut dirs = vec![PathBuf::from(REFS_DXC_DIR)];
+    dirs.extend(windows_kits_dirs());
+    dirs
+}
+
+fn try_load_candidate(
+    dir: &Path,
+    attempted: &mut Vec<String>,
+    last_err: &mut String,
+) -> Option<DxcSession> {
+    let key = dir_key(dir);
+    if key.is_empty() || attempted.iter().any(|k| k == &key) {
+        return None;
+    }
+    attempted.push(key);
+    if !dir.join("dxcompiler.dll").is_file() {
+        return None;
+    }
+    match DxcSession::load_from_dir(dir) {
+        Ok(session) => Some(session),
+        Err(e) => {
+            *last_err = e;
+            None
+        }
+    }
+}
+
 fn resolve_dxc_create(module: HMODULE) -> Option<PfnDxcCreateInstance> {
     if module.is_null() {
         return None;
@@ -278,16 +430,25 @@ impl DxcSession {
         if !comp_path.is_file() {
             return Err(format!("dxcompiler.dll not found in {}", dir.display()));
         }
+        let comp_mod = load_dll(&comp_path);
+        if comp_mod.is_null() {
+            return Err(format!("failed to load {}", comp_path.display()));
+        }
+        Self::from_loaded_compiler(comp_mod, dir)
+    }
+
+    /// Wraps an already-loaded `dxcompiler.dll` module and loads `dxil.dll` from
+    /// the same directory when present.
+    fn from_loaded_compiler(comp_mod: HMODULE, dir: &Path) -> Result<Self, String> {
+        if comp_mod.is_null() {
+            return Err("dxcompiler.dll module handle is null".to_string());
+        }
         let dxil_path = dir.join("dxil.dll");
         let dxil_mod = if dxil_path.is_file() {
             load_dll(&dxil_path)
         } else {
             ptr::null_mut()
         };
-        let comp_mod = load_dll(&comp_path);
-        if comp_mod.is_null() {
-            return Err(format!("failed to load {}", comp_path.display()));
-        }
         let create_comp = resolve_dxc_create(comp_mod)
             .ok_or_else(|| "dxcompiler.dll missing DxcCreateInstance".to_string())?;
         let create_dxil = resolve_dxc_create(dxil_mod).unwrap_or(create_comp);
@@ -300,38 +461,63 @@ impl DxcSession {
         })
     }
 
-    /// Discovers DXC in `MESH_HYBRID_DXC_DIR`, `refs/mesh-hybrid-cpp/third_party/dxc`,
-    /// or the Windows 10 SDK `10.0.26100.0\x64` folder.
+    /// Discovers DXC in this exact order:
+    /// 1. `MESH_HYBRID_DXC_DIR`
+    /// 2. directory of the current module (`d3d12.dll` / crate)
+    /// 3. directory of the host `.exe`
+    /// 4. `LoadLibraryW("dxcompiler.dll")` standard search (use `dxil.dll` from its dir)
+    /// 5. `refs/mesh-hybrid-cpp/third_party/dxc` and Windows Kits
     pub fn discover() -> Result<Self, String> {
-        let mut candidates: Vec<PathBuf> = Vec::new();
-        if let Ok(env_dir) = std::env::var("MESH_HYBRID_DXC_DIR") {
-            if !env_dir.is_empty() {
-                candidates.push(PathBuf::from(env_dir));
-            }
-        }
-        candidates.push(PathBuf::from(r"refs\mesh-hybrid-cpp\third_party\dxc"));
-        candidates.push(PathBuf::from(
-            r"C:\Program Files (x86)\Windows Kits\10\bin\10.0.26100.0\x64",
-        ));
-        if let Ok(pf) = std::env::var("ProgramFiles(x86)") {
-            let kits = PathBuf::from(pf).join(r"Windows Kits\10\bin");
-            if let Ok(entries) = std::fs::read_dir(&kits) {
-                let mut vers: Vec<PathBuf> = entries
-                    .filter_map(|e| e.ok().map(|e| e.path().join("x64")))
-                    .filter(|p| p.join("dxcompiler.dll").is_file())
-                    .collect();
-                vers.sort();
-                vers.reverse();
-                candidates.extend(vers);
-            }
-        }
+        let env_dir = std::env::var("MESH_HYBRID_DXC_DIR")
+            .ok()
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from);
+        let module_dir = current_module_dir();
+        let exe_dir = host_exe_dir();
+        let fallback_dirs = fallback_candidate_dirs();
+
+        let mut attempted: Vec<String> = Vec::new();
         let mut last_err = "no dxcompiler.dll candidate found".to_string();
-        for dir in candidates {
-            if dir.join("dxcompiler.dll").is_file() {
-                match Self::load_from_dir(&dir) {
-                    Ok(s) => return Ok(s),
-                    Err(e) => last_err = e,
+
+        // Steps 1-3: explicit directories (env, own module dir, host exe dir).
+        let early = build_candidate_dirs(
+            env_dir.as_deref(),
+            module_dir.as_deref(),
+            exe_dir.as_deref(),
+            None,
+            &[],
+        );
+        for dir in early {
+            if let Some(session) = try_load_candidate(&dir, &mut attempted, &mut last_err) {
+                return Ok(session);
+            }
+        }
+
+        // Step 4: LoadLibraryW(L"dxcompiler.dll") standard search, then locate
+        // dxil.dll in the same directory as the loaded module.
+        if let Some((module, loaded_dir)) = probe_default_search_dxc() {
+            let key = dir_key(&loaded_dir);
+            if key.is_empty() || attempted.iter().any(|k| k == &key) {
+                // SAFETY: Probe reference is not adopted by a session.
+                unsafe { FreeLibrary(module) };
+            } else {
+                attempted.push(key);
+                match Self::from_loaded_compiler(module, &loaded_dir) {
+                    Ok(session) => return Ok(session),
+                    Err(e) => {
+                        last_err = e;
+                        // SAFETY: Failed to resolve DxcCreateInstance; release probe reference.
+                        unsafe { FreeLibrary(module) };
+                    }
                 }
+            }
+        }
+
+        // Step 5: refs/mesh-hybrid-cpp/third_party/dxc + Windows Kits.
+        let late = build_candidate_dirs(None, None, None, None, &fallback_dirs);
+        for dir in late {
+            if let Some(session) = try_load_candidate(&dir, &mut attempted, &mut last_err) {
+                return Ok(session);
             }
         }
         Err(last_err)
@@ -581,5 +767,49 @@ impl DxcSession {
         };
         let blob = get_op_result_blob(res.as_ptr(), "compile")?;
         Ok(blob_bytes(blob.as_ptr()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn candidate_dirs_follow_priority_order_1_to_5() {
+        let env = PathBuf::from(r"C:\test\env_dxc");
+        let module = PathBuf::from(r"C:\test\module_dir");
+        let exe = PathBuf::from(r"C:\test\exe_dir");
+        let loaded = PathBuf::from(r"C:\test\loaded_dxc_dir");
+        let refs = PathBuf::from(r"refs\mesh-hybrid-cpp\third_party\dxc");
+        let kits = PathBuf::from(r"C:\test\Windows Kits\10\bin\10.0.26100.0\x64");
+        let fallback = vec![refs.clone(), kits.clone()];
+
+        let got = build_candidate_dirs(
+            Some(&env),
+            Some(&module),
+            Some(&exe),
+            Some(&loaded),
+            &fallback,
+        );
+        assert_eq!(got, vec![env, module, exe, loaded, refs, kits]);
+    }
+
+    #[test]
+    fn candidate_dirs_ignore_empty_and_duplicate_paths() {
+        let same = PathBuf::from(r"C:\test\dxc");
+        let loaded = PathBuf::from(r"C:\test\loaded");
+        let got = build_candidate_dirs(
+            Some(Path::new("")),
+            Some(&same),
+            None,
+            Some(&loaded),
+            &[
+                PathBuf::new(),
+                PathBuf::from(r"C:\Test\DXC"),
+                same.clone(),
+                PathBuf::from(r"c:/test/loaded"),
+            ],
+        );
+        assert_eq!(got, vec![same, loaded]);
     }
 }

@@ -1,4 +1,4 @@
-#requires -Version 5.1
+﻿#requires -Version 5.1
 <#
 run_hito3_benchmark.ps1 — Reproducible end-to-end benchmark for mesh-hybrid-rs (Hito 3 / Hito 4 / Hito 5A / Hito 5B v0.9.0).
 
@@ -367,25 +367,61 @@ $CppWarmerExe = Join-Path $CppRepoRoot 'build\bin\Release\mesh_warmer.exe'
 $CppDxcDir = Join-Path $CppRepoRoot 'build\bin\Release'
 $MeshEmuProxyDll = Join-Path $CppBench 'work\meshemu_src\proxy\d3d12.dll'
 $MeshEmuConvSrc = Join-Path $CppBench 'work\meshemu_src\converter'
+function Resolve-FirstExisting {
+    param([string[]]$Candidates)
+    foreach ($c in $Candidates) {
+        if ($c -and (Test-Path $c)) { return $c }
+    }
+    return $Candidates[0]
+}
+
 $MeshEmuDumpSrc = Join-Path $CppBench 'runs\meshemu_cold\meshemu\dump'
-$MeshEmuCacheSrc = Join-Path $CppBench 'runs\meshemu_cold\meshemu\cache'
+$MeshEmuCacheSrc = Resolve-FirstExisting @(
+    (Join-Path $CppBench 'runs\meshemu_cold\meshemu\cache'),
+    (Join-Path $RepoRoot 'build\bench_hito6\runs\Standard\meshemu_vs\meshemu\cache')
+)
 $HarnessExe = Join-Path $CppBench 'work\bin\bench_harness.exe'
-$ShadersSrc = Join-Path $CppBench 'work\shaders'
-$AgilityCoreSrc = Join-Path $CppBench 'runs\mh_prewarmed\D3D12\D3D12Core.dll'
-$BundlesSrc = Join-Path $CppBench 'runs\mh_prewarmed\cache\translated\v11'
-$RegistrySrc = Join-Path $CppBench 'runs\mh_prewarmed\logs\mesh_registry.bin'
-$SidecarRsSrc = Join-Path $CppBench 'runs\mh_prep\logs\warmup_fast\rs'
-$SidecarShSrc = Join-Path $CppBench 'runs\mh_prep\logs\warmup_fast\shaders'
+$ShadersSrc = if (Test-Path (Join-Path $CppBench 'work\shaders\ps_simple_1.dxil')) {
+    Join-Path $CppBench 'work\shaders'
+} else {
+    Resolve-FirstExisting @(
+        (Join-Path $RepoRoot 'build\bench_hito6\runs\Standard\meshemu_vs'),
+        (Join-Path $CppBench 'work\shaders')
+    )
+}
+$AgilityCoreSrc = Resolve-FirstExisting @(
+    (Join-Path $CppBench 'runs\mh_prewarmed\D3D12\D3D12Core.dll'),
+    (Join-Path $RepoRoot 'build\bench_hito6\runs\Standard\meshemu_vs\D3D12\D3D12Core.dll')
+)
+$BundlesSrc = Resolve-FirstExisting @(
+    (Join-Path $CppBench 'runs\mh_prewarmed\cache\translated\v11'),
+    (Join-Path $RepoRoot 'build\bench_hito6\work\warm_inputs_cpp\cache\translated\v11')
+)
+$RegistrySrc = Resolve-FirstExisting @(
+    (Join-Path $CppBench 'runs\mh_prewarmed\logs\mesh_registry.bin'),
+    (Join-Path $RepoRoot 'build\bench_hito6\work\warm_inputs_cpp\logs\mesh_registry.bin')
+)
+$SidecarRsSrc = Resolve-FirstExisting @(
+    (Join-Path $CppBench 'runs\mh_prep\logs\warmup_fast\rs'),
+    (Join-Path $RepoRoot 'build\bench_hito6\work\warm_inputs_cpp\rs')
+)
+$SidecarShSrc = Resolve-FirstExisting @(
+    (Join-Path $CppBench 'runs\mh_prep\logs\warmup_fast\shaders'),
+    (Join-Path $RepoRoot 'build\bench_hito6\work\warm_inputs_cpp\shaders')
+)
 $RefScript = Join-Path $CppRepoRoot 'scripts\bench_reference.py'
 
-foreach ($p in @(
+$hasPrebuiltMeFb = (Test-Path (Join-Path $RepoRoot 'build\bench_v080\work\meshemu_fb_cache')) -or (Test-Path (Join-Path $CppBench 'work\meshemu_fb_cache'))
+$requiredInputs = @(
     $RsProxyDll, $RsWarmerExe, $CppProxyDll, $CppWarmerExe, $CppDxcDir,
-    $MeshEmuProxyDll, $MeshEmuConvSrc, $MeshEmuDumpSrc, $MeshEmuCacheSrc,
+    $MeshEmuProxyDll, $MeshEmuConvSrc, $MeshEmuCacheSrc,
     $HarnessExe, $ShadersSrc, $AgilityCoreSrc, $BundlesSrc, $RegistrySrc,
     $SidecarRsSrc, $SidecarShSrc, $RefScript,
     $RustBundlesSrc, $RustRegistrySrc, $RustSidecarRsSrc, $RustSidecarShSrc,
     $RustGfxStateSrc
-)) {
+)
+if (-not $hasPrebuiltMeFb) { $requiredInputs += $MeshEmuDumpSrc }
+foreach ($p in $requiredInputs) {
     Assert-True (Test-Path $p) "Required input not found: $p"
 }
 
@@ -1182,9 +1218,9 @@ if ($null -ne $resAsMs)          { $modesOut['AsMs'] = $resAsMs }
 if ($null -ne $resCold1)         { $modesOut['ColdStart'] = $resCold1 }
 if ($null -ne $resCold16)        { $modesOut['ColdStartHeavy'] = $resCold16 }
 $results = [ordered]@{
-    schema = 'mesh-hybrid-rs-bench-v0100'
-    milestone = 'Hito 6'
-    version = '0.10.0'
+    schema = 'mesh-hybrid-rs-bench-v0102'
+    milestone = 'Hito 6.2'
+    version = '0.10.2'
     generated_at_utc = (Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ')
     sanitized = $false
     host = [ordered]@{
@@ -1213,7 +1249,7 @@ $sanJson = Sanitize-Text -Text ($sanObj | ConvertTo-Json -Depth 20)
 Write-Utf8File -Path $sanPath -Text $sanJson
 
 $lines = New-Object System.Collections.Generic.List[string]
-$lines.Add('=== mesh-hybrid-rs v0.10.0 (Hito 6) Benchmark Summary ===')
+$lines.Add('=== mesh-hybrid-rs v0.10.2 (Hito 6.2) Benchmark Summary ===')
 $lines.Add(("UTC: {0} | GPU: {1} (MeshShaderTier={2}, SM={3}) | CPUs: {4} | Agility: {5}" -f $results.generated_at_utc, $gpuCaps.adapter_name, $gpuCaps.MeshShaderTier, $gpuCaps.HighestShaderModel, [Environment]::ProcessorCount, $agilityVer))
 $lines.Add(("d3d12.dll: Rust={0} B (exports={1}) | C++={2} B (exports={3}) | MeshEmu={4} B" -f $binInfo.rust_d3d12_dll.bytes, $binInfo.rust_d3d12_dll.export_count, $binInfo.cpp_d3d12_dll.bytes, $binInfo.cpp_d3d12_dll.export_count, $binInfo.meshemu_d3d12_dll.bytes))
 $lines.Add(("Rust d3d12.dll imports: {0}" -f ($binInfo.rust_d3d12_dll.imports -join ', ')))

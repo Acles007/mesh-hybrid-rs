@@ -1316,6 +1316,45 @@ mod tests {
     }
 
     #[test]
+    fn id3d12_device4_create_command_list1_contract() {
+        // Windows SDK 10.0.26100.0 `d3d12.h`: `ID3D12Device4Vtbl` inherits the
+        // 51 slots (0..=50) of `ID3D12Device3` and `CreateCommandList1` is slot 51.
+        assert_eq!(slots::DEV_CREATE_COMMAND_LIST1, 51);
+        assert_eq!(size_of::<ID3D12Device3Vtbl>(), 51 * PTR);
+        assert_eq!(
+            offset_of!(ID3D12Device3Vtbl, enqueue_make_resident) / PTR,
+            50
+        );
+        assert_eq!(
+            offset_of!(ID3D12Device4Vtbl, create_command_list1) / PTR,
+            51
+        );
+        assert_eq!(
+            offset_of!(ID3D12Device4Vtbl, create_protected_resource_session) / PTR,
+            52
+        );
+        assert_eq!(
+            offset_of!(ID3D12Device4Vtbl, create_committed_resource1) / PTR,
+            53
+        );
+
+        // Compile-time ABI check: slot 51 must be
+        // HRESULT (STDMETHODCALLTYPE *)(ID3D12Device4*, UINT, D3D12_COMMAND_LIST_TYPE,
+        //                               D3D12_COMMAND_LIST_FLAGS, REFIID, void**).
+        #[allow(dead_code)]
+        fn signature_matches(vtbl: &ID3D12Device4Vtbl) {
+            let _: unsafe extern "system" fn(
+                *mut ID3D12Device4,
+                u32,
+                D3D12CommandListType,
+                D3D12CommandListFlags,
+                *const GUID,
+                *mut *mut c_void,
+            ) -> HRESULT = vtbl.create_command_list1;
+        }
+    }
+
+    #[test]
     fn command_list_slot_offsets_match_proxy_cpp() {
         assert_eq!(offset_of!(ID3D12GraphicsCommandListVtbl, close) / PTR, slots::CL_CLOSE);
         assert_eq!(offset_of!(ID3D12GraphicsCommandListVtbl, reset) / PTR, slots::CL_RESET);
