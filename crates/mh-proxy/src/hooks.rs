@@ -23,14 +23,15 @@ use mh_d3d12_raw::types::{
     D3D12ComputePipelineStateDesc, D3D12CpuDescriptorHandle, D3D12DescriptorHeapDesc,
     D3D12Feature, D3D12FeatureDataD3D12Options4, D3D12FeatureDataD3D12Options7,
     D3D12FeatureDataFeatureLevels, D3D12FeatureDataShaderModel, D3D12GpuDescriptorHandle,
-    D3D12GpuVirtualAddress, D3D12HeapFlags, D3D12HeapProperties, D3D12HeapType,
+    D3D12GpuVirtualAddress, D3D12HeapDesc, D3D12HeapFlags, D3D12HeapProperties, D3D12HeapType,
     D3D12IndexBufferView, D3D12MeshShaderTier, D3D12PipelineStateStreamDesc,
     D3D12PrimitiveTopology, D3D12Rect, D3D12ResourceBarrier, D3D12ResourceDesc,
     D3D12ResourceDesc1, D3D12ResourceFlags, D3D12ResourceStates, D3D12VertexBufferView,
     D3DFeatureLevel, D3D12_COMMAND_LIST_TYPE_BUNDLE, D3D12_COMMAND_LIST_TYPE_COMPUTE,
     D3D12_COMMAND_LIST_TYPE_DIRECT, D3D12_FEATURE_D3D12_OPTIONS4, D3D12_FEATURE_D3D12_OPTIONS7,
     D3D12_FEATURE_FEATURE_LEVELS, D3D12_FEATURE_MESH_SHADER_TIER_SENTINEL,
-    D3D12_FEATURE_SHADER_MODEL, D3D12_HEAP_FLAG_NONE, D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH_MESH,
+    D3D12_FEATURE_SHADER_MODEL, D3D12_HEAP_FLAG_NONE, D3D12_HEAP_TYPE_DEFAULT,
+    D3D12_HEAP_TYPE_UPLOAD, D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH_MESH,
     D3D12_MESH_SHADER_TIER_1, D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_MS,
     D3D12_RESOURCE_DIMENSION_BUFFER, D3D12_TEXTURE_LAYOUT_ROW_MAJOR, D3D_FEATURE_LEVEL_12_1,
     D3D_FEATURE_LEVEL_12_2, D3D_SHADER_MODEL_6_5, E_FAIL,
@@ -38,7 +39,7 @@ use mh_d3d12_raw::types::{
 use mh_d3d12_raw::vtables::{
     slots, ID3D12CommandList, ID3D12CommandQueue, ID3D12Device, ID3D12Device1, ID3D12Device2,
     ID3D12Device4, ID3D12Device8, ID3D12Device9, ID3D12DeviceFactory, ID3D12GraphicsCommandList,
-    ID3D12GraphicsCommandList4, ID3D12GraphicsCommandList6, ID3D12PipelineLibrary,
+    ID3D12GraphicsCommandList4, ID3D12GraphicsCommandList6, ID3D12Heap, ID3D12PipelineLibrary,
     ID3D12PipelineLibrary1, ID3D12Resource, ID3D12RootSignature, ID3D12SDKConfiguration1,
     IUnknown,
 };
@@ -76,6 +77,7 @@ static T_DEV_CREATE_COMMAND_LIST: SlotTab = SlotTab::new();
 static T_DEV_CHECK_FEATURE_SUPPORT: SlotTab = SlotTab::new();
 static T_DEV_CREATE_DESCRIPTOR_HEAP: SlotTab = SlotTab::new();
 static T_DEV_CREATE_ROOT_SIGNATURE: SlotTab = SlotTab::new();
+static T_DEV_CREATE_CBV: SlotTab = SlotTab::new();
 static T_DEV_CREATE_SRV: SlotTab = SlotTab::new();
 static T_DEV_CREATE_UAV: SlotTab = SlotTab::new();
 static T_DEV_CREATE_COMMITTED_RESOURCE: SlotTab = SlotTab::new();
@@ -135,6 +137,9 @@ static T_CL_EXECUTE_INDIRECT: SlotTab = SlotTab::new();
 static T_CL_BEGIN_RENDER_PASS: SlotTab = SlotTab::new();
 static T_CL_END_RENDER_PASS: SlotTab = SlotTab::new();
 static T_CL_DISPATCH_MESH: SlotTab = SlotTab::new();
+static T_CL_RELEASE: SlotTab = SlotTab::new();
+
+static T_RES_RELEASE: SlotTab = SlotTab::new();
 
 static T_FAC_CREATE_DEVICE: SlotTab = SlotTab::new();
 static T_SDK_CREATE_DEVICE_FACTORY: SlotTab = SlotTab::new();
@@ -504,6 +509,11 @@ pub unsafe fn hook_device(obj: *mut c_void) {
                 dev,
                 slots::DEV_CREATE_ROOT_SIGNATURE,
                 hk_dev_create_root_signature as *const () as *mut c_void,
+            );
+            T_DEV_CREATE_CBV.hook_slot(
+                dev,
+                slots::DEV_CREATE_CONSTANT_BUFFER_VIEW,
+                hk_dev_create_constant_buffer_view as *const () as *mut c_void,
             );
             T_DEV_CREATE_SRV.hook_slot(
                 dev,
@@ -888,6 +898,14 @@ pub unsafe fn hook_command_list(obj: *mut c_void) {
     }
     let _ = std::panic::catch_unwind(|| {
         pin_self();
+        // SAFETY: Caller guarantees `obj` is a live COM pointer whose IUnknown::Release slot is at index 2.
+        unsafe {
+            T_CL_RELEASE.hook_slot(
+                obj,
+                slots::UNKNOWN_RELEASE,
+                hk_cl_release as *const () as *mut c_void,
+            );
+        }
         // SAFETY: Caller guarantees `obj` is a live COM pointer.
         unsafe {
             let l6 = qi_raw(obj, &IID_ID3D12_GRAPHICS_COMMAND_LIST6);
@@ -1010,6 +1028,8 @@ type FnDevCreateRootSignature = unsafe extern "system" fn(
     *const GUID,
     *mut *mut c_void,
 ) -> HRESULT;
+type FnDevCreateCbv =
+    unsafe extern "system" fn(*mut ID3D12Device, *const c_void, D3D12CpuDescriptorHandle);
 type FnDevCreateSrv =
     unsafe extern "system" fn(*mut ID3D12Device, *mut c_void, *const c_void, D3D12CpuDescriptorHandle);
 type FnDevCreateUav = unsafe extern "system" fn(
@@ -1114,6 +1134,8 @@ type FnDevCreateCommandQueue1 = unsafe extern "system" fn(
     *const GUID,
     *mut *mut c_void,
 ) -> HRESULT;
+
+type FnIUnknownRelease = unsafe extern "system" fn(*mut IUnknown) -> u32;
 
 type FnQExecuteCommandLists =
     unsafe extern "system" fn(*mut ID3D12CommandQueue, u32, *const *mut ID3D12CommandList);
@@ -1580,6 +1602,19 @@ unsafe extern "system" fn hk_dev_create_root_signature(
     hr
 }
 
+unsafe extern "system" fn hk_dev_create_constant_buffer_view(
+    self_: *mut ID3D12Device,
+    desc: *const c_void,
+    dest: D3D12CpuDescriptorHandle,
+) {
+    mh_emu::notify_descriptor_mutated();
+    // SAFETY: `self_` is a live `ID3D12Device`.
+    if let Some(o) = unsafe { orig_fn::<FnDevCreateCbv>(&T_DEV_CREATE_CBV, self_ as *mut _) } {
+        // SAFETY: Passthrough to original COM method.
+        unsafe { o(self_, desc, dest) };
+    }
+}
+
 unsafe extern "system" fn hk_dev_create_srv(
     self_: *mut ID3D12Device,
     res: *mut c_void,
@@ -1610,8 +1645,38 @@ unsafe extern "system" fn hk_dev_create_uav(
 }
 
 #[inline]
+fn heap_type_from_properties(hp: *const D3D12HeapProperties) -> D3D12HeapType {
+    if hp.is_null() {
+        return D3D12_HEAP_TYPE_DEFAULT;
+    }
+    // SAFETY: Caller passes a readable `D3D12HeapProperties*`.
+    unsafe { (*hp).typ }
+}
+
+#[inline]
+unsafe fn heap_type_from_heap(heap: *mut c_void) -> D3D12HeapType {
+    if heap.is_null() {
+        return D3D12_HEAP_TYPE_DEFAULT;
+    }
+    let h = heap as *mut ID3D12Heap;
+    // SAFETY: Caller guarantees `heap` is a live `ID3D12Heap*`.
+    let vtbl = unsafe { (*h).vtbl };
+    if vtbl.is_null() {
+        return D3D12_HEAP_TYPE_DEFAULT;
+    }
+    let mut hd = D3D12HeapDesc::default();
+    // SAFETY: `h` is live; MSVC x64 returns `D3D12_HEAP_DESC` via hidden out-pointer.
+    let ret = unsafe { ((*vtbl).get_desc)(h, &mut hd) };
+    if ret.is_null() {
+        D3D12_HEAP_TYPE_DEFAULT
+    } else {
+        hd.properties.typ
+    }
+}
+
+#[inline]
 unsafe fn track_created_buffer_if_any(
-    hp: *const D3D12HeapProperties,
+    heap_type: D3D12HeapType,
     dim: u32,
     width: u64,
     hr: HRESULT,
@@ -1627,13 +1692,43 @@ unsafe fn track_created_buffer_if_any(
     }
     // SAFETY: `raw` is a live buffer resource.
     let va = unsafe { ((*(*raw).vtbl).get_gpu_virtual_address)(raw) };
-    let is_upload = if !hp.is_null() {
-        // SAFETY: `hp` is a valid `D3D12HeapProperties*`.
-        unsafe { (*hp).typ == mh_d3d12_raw::types::D3D12_HEAP_TYPE_UPLOAD }
-    } else {
-        false
+    if va == 0 {
+        return;
+    }
+    mh_emu::register_tracked_buffer(
+        raw as usize,
+        va,
+        width,
+        heap_type == D3D12_HEAP_TYPE_UPLOAD,
+    );
+}
+
+unsafe extern "system" fn hk_res_release(self_: *mut IUnknown) -> u32 {
+    // SAFETY: `self_` is a live COM interface whose Release slot was hooked by `hook_resource_release`.
+    let Some(o) = (unsafe { orig_fn::<FnIUnknownRelease>(&T_RES_RELEASE, self_ as *mut _) }) else {
+        return 0;
     };
-    mh_emu::register_tracked_buffer(raw as usize, va, width, is_upload);
+    // SAFETY: Forwards the Release call to the original slot implementation.
+    let r = unsafe { o(self_) };
+    if r == 0 {
+        mh_emu::unregister_tracked_buffer(self_ as usize);
+    }
+    r
+}
+
+unsafe fn hook_resource_release(obj: *mut c_void) {
+    if obj.is_null() {
+        return;
+    }
+    pin_self();
+    // SAFETY: Caller guarantees `obj` is a live COM interface pointer with IUnknown::Release at slot 2.
+    unsafe {
+        T_RES_RELEASE.hook_slot(
+            obj,
+            slots::UNKNOWN_RELEASE,
+            hk_res_release as *const () as *mut c_void,
+        );
+    }
 }
 
 unsafe extern "system" fn hk_dev_create_committed_resource(
@@ -1652,11 +1747,20 @@ unsafe extern "system" fn hk_dev_create_committed_resource(
     };
     // SAFETY: Passthrough to original COM method.
     let hr = unsafe { o(self_, hp, hf, desc, state, clear, riid, pp_res) };
-    if !desc.is_null() {
-        // SAFETY: `desc` is readable.
-        let (dim, w) = unsafe { ((*desc).dimension, (*desc).width) };
-        // SAFETY: `hr` and `pp_res` come from `o`.
-        unsafe { track_created_buffer_if_any(hp, dim, w, hr, pp_res) };
+    if hr >= 0 && !pp_res.is_null() {
+        // SAFETY: Succeeded and `pp_res` is a non-null output cell.
+        let res = unsafe { *pp_res };
+        if !res.is_null() {
+            if !desc.is_null() {
+                // SAFETY: `desc` is readable.
+                let (dim, w) = unsafe { ((*desc).dimension, (*desc).width) };
+                let heap_type = heap_type_from_properties(hp);
+                // SAFETY: `hr` and `pp_res` come from `o`; `res` is the newly created resource.
+                unsafe { track_created_buffer_if_any(heap_type, dim, w, hr, pp_res) };
+            }
+            // SAFETY: `res` is the newly created resource with one caller-owned reference.
+            unsafe { hook_resource_release(res) };
+        }
     }
     hr
 }
@@ -1678,11 +1782,20 @@ unsafe extern "system" fn hk_dev_create_committed_resource1(
     };
     // SAFETY: Passthrough to original COM method.
     let hr = unsafe { o(self_, hp, hf, desc, state, clear, session, riid, pp_res) };
-    if !desc.is_null() {
-        // SAFETY: `desc` is readable.
-        let (dim, w) = unsafe { ((*desc).dimension, (*desc).width) };
-        // SAFETY: `hr` and `pp_res` come from `o`.
-        unsafe { track_created_buffer_if_any(hp, dim, w, hr, pp_res) };
+    if hr >= 0 && !pp_res.is_null() {
+        // SAFETY: Succeeded and `pp_res` is a non-null output cell.
+        let res = unsafe { *pp_res };
+        if !res.is_null() {
+            if !desc.is_null() {
+                // SAFETY: `desc` is readable.
+                let (dim, w) = unsafe { ((*desc).dimension, (*desc).width) };
+                let heap_type = heap_type_from_properties(hp);
+                // SAFETY: `hr` and `pp_res` come from `o`; `res` is the newly created resource.
+                unsafe { track_created_buffer_if_any(heap_type, dim, w, hr, pp_res) };
+            }
+            // SAFETY: `res` is the newly created resource with one caller-owned reference.
+            unsafe { hook_resource_release(res) };
+        }
     }
     hr
 }
@@ -1704,11 +1817,20 @@ unsafe extern "system" fn hk_dev_create_committed_resource2(
     };
     // SAFETY: Passthrough to original COM method.
     let hr = unsafe { o(self_, hp, hf, desc, state, clear, session, riid, pp_res) };
-    if !desc.is_null() {
-        // SAFETY: `desc` is readable.
-        let (dim, w) = unsafe { ((*desc).dimension, (*desc).width) };
-        // SAFETY: `hr` and `pp_res` come from `o`.
-        unsafe { track_created_buffer_if_any(hp, dim, w, hr, pp_res) };
+    if hr >= 0 && !pp_res.is_null() {
+        // SAFETY: Succeeded and `pp_res` is a non-null output cell.
+        let res = unsafe { *pp_res };
+        if !res.is_null() {
+            if !desc.is_null() {
+                // SAFETY: `desc` is readable.
+                let (dim, w) = unsafe { ((*desc).dimension, (*desc).width) };
+                let heap_type = heap_type_from_properties(hp);
+                // SAFETY: `hr` and `pp_res` come from `o`; `res` is the newly created resource.
+                unsafe { track_created_buffer_if_any(heap_type, dim, w, hr, pp_res) };
+            }
+            // SAFETY: `res` is the newly created resource with one caller-owned reference.
+            unsafe { hook_resource_release(res) };
+        }
     }
     hr
 }
@@ -1728,7 +1850,24 @@ unsafe extern "system" fn hk_dev_create_placed_resource(
         return E_FAIL;
     };
     // SAFETY: Passthrough to original COM method.
-    unsafe { o(self_, heap, offset, desc, state, clear, riid, pp_res) }
+    let hr = unsafe { o(self_, heap, offset, desc, state, clear, riid, pp_res) };
+    if hr >= 0 && !pp_res.is_null() {
+        // SAFETY: Succeeded and `pp_res` is a non-null output cell.
+        let res = unsafe { *pp_res };
+        if !res.is_null() {
+            if !desc.is_null() {
+                // SAFETY: `desc` is readable.
+                let (dim, w) = unsafe { ((*desc).dimension, (*desc).width) };
+                // SAFETY: `heap` is null or a live `ID3D12Heap*`.
+                let heap_type = unsafe { heap_type_from_heap(heap) };
+                // SAFETY: `hr` and `pp_res` come from `o`; `res` is the newly created resource.
+                unsafe { track_created_buffer_if_any(heap_type, dim, w, hr, pp_res) };
+            }
+            // SAFETY: `res` is the newly created resource with one caller-owned reference.
+            unsafe { hook_resource_release(res) };
+        }
+    }
+    hr
 }
 
 unsafe extern "system" fn hk_dev_create_placed_resource1(
@@ -1746,7 +1885,24 @@ unsafe extern "system" fn hk_dev_create_placed_resource1(
         return E_FAIL;
     };
     // SAFETY: Passthrough to original COM method.
-    unsafe { o(self_, heap, offset, desc, state, clear, riid, pp_res) }
+    let hr = unsafe { o(self_, heap, offset, desc, state, clear, riid, pp_res) };
+    if hr >= 0 && !pp_res.is_null() {
+        // SAFETY: Succeeded and `pp_res` is a non-null output cell.
+        let res = unsafe { *pp_res };
+        if !res.is_null() {
+            if !desc.is_null() {
+                // SAFETY: `desc` is readable.
+                let (dim, w) = unsafe { ((*desc).dimension, (*desc).width) };
+                // SAFETY: `heap` is null or a live `ID3D12Heap*`.
+                let heap_type = unsafe { heap_type_from_heap(heap) };
+                // SAFETY: `hr` and `pp_res` come from `o`; `res` is the newly created resource.
+                unsafe { track_created_buffer_if_any(heap_type, dim, w, hr, pp_res) };
+            }
+            // SAFETY: `res` is the newly created resource with one caller-owned reference.
+            unsafe { hook_resource_release(res) };
+        }
+    }
+    hr
 }
 
 unsafe extern "system" fn hk_dev_create_reserved_resource(
@@ -1762,7 +1918,16 @@ unsafe extern "system" fn hk_dev_create_reserved_resource(
         return E_FAIL;
     };
     // SAFETY: Passthrough to original COM method.
-    unsafe { o(self_, desc, state, clear, riid, pp_res) }
+    let hr = unsafe { o(self_, desc, state, clear, riid, pp_res) };
+    if hr >= 0 && !pp_res.is_null() {
+        // SAFETY: Succeeded and `pp_res` is a non-null output cell.
+        let res = unsafe { *pp_res };
+        if !res.is_null() {
+            // SAFETY: `res` is the newly created resource with one caller-owned reference.
+            unsafe { hook_resource_release(res) };
+        }
+    }
+    hr
 }
 
 unsafe extern "system" fn hk_dev_create_command_signature(
@@ -1953,6 +2118,21 @@ unsafe fn maybe_flush_pending(cl: *mut ID3D12GraphicsCommandList) {
         // SAFETY: Flushes deferred Barrier Fusion dispatches before incompatible command.
         unsafe { mh_emu::flush_pending_dispatches(cl, &ops) };
     }
+}
+
+// Hito 10 (v0.10.1): limpieza de estado al destruir una CL sin haberla enviado.
+// Solo se limpia cuando Release devuelve 0 (los releases temporales de QI no limpian).
+unsafe extern "system" fn hk_cl_release(self_: *mut IUnknown) -> u32 {
+    // SAFETY: `self_` is a live COM interface whose Release slot was hooked by `hook_command_list`.
+    let Some(o) = (unsafe { orig_fn::<FnIUnknownRelease>(&T_CL_RELEASE, self_ as *mut _) }) else {
+        return 0;
+    };
+    // SAFETY: Forwards the Release call to the original slot implementation.
+    let r = unsafe { o(self_) };
+    if r == 0 {
+        mh_emu::on_cl_destroyed(self_ as *mut c_void);
+    }
+    r
 }
 
 unsafe extern "system" fn hk_cl_close(self_: *mut ID3D12GraphicsCommandList) -> HRESULT {

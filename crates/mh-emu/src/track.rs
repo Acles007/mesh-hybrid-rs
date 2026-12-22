@@ -138,8 +138,9 @@ pub struct ClState {
     // Tuple: (sample_slot, nx, ny, nz, fused)
     pub prof_samples: Vec<(u32, u32, u32, u32, bool)>,
 
-    // Async readback slots for `TopologyCache` compaction live index counts.
-    pub topo_rb_slots: Vec<u32>,
+    // Async readback slots for `TopologyCache` compaction live index counts
+    // (`slot`, generation `token`) reserved by this recording.
+    pub topo_rb_slots: Vec<(u32, u64)>,
 }
 
 static NEXT_CL_ID: AtomicU64 = AtomicU64::new(1);
@@ -315,6 +316,15 @@ pub fn find_cl_state(cl: usize) -> Option<Arc<Mutex<ClState>>> {
     }
     let g = cl_map().read().ok()?;
     g.get(&cl).cloned()
+}
+
+pub fn on_cmd_destroyed(cl: usize) {
+    if cl == 0 {
+        return;
+    }
+    if let Ok(mut g) = cl_map().write() {
+        g.remove(&cl);
+    }
 }
 
 fn with_cl<F: FnOnce(&mut ClState)>(cl: usize, f: F) {

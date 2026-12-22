@@ -8,7 +8,7 @@ El proyecto unifica en un único workspace Cargo las mismas tres capas del origi
 2. **Precalentador offline de PSOs (`mh-warmer`, tipo SCSKiller):** implementado en el Hito 2 (`mesh_warmer.exe`, paralelismo con `rayon`, 6 etapas `CsFast`, `CsFallback`, `GfxFast`, `GfxFallback`, `AsCs`, `VsTier0`, `NullVs`, `--target-exe`, `pso_cache.bin` v2 y `pipeline_lib.bin` MHPL v1).
 3. **Emulación en runtime + registro de IDs (`mh-emu` / `mh-proxy`):** completado en el Hito 3 (`d3d12.dll` proxy 100 % Rust con hooks COM, `DispatchMesh`/`ExecuteIndirect(DISPATCH_MESH)` hasta 64 args, `FAST_R16`, `FALLBACK` con stride dinámico, `AS + MS`, `LINE`, `PipelineLibrary1`, `meta_index.bin` `MHMI` v1, *barrier fusion* y resolución O(1) sobre `mesh_registry.bin` ABI 11).
 
-Estado actual: **Hitos 0–6 completados (`v0.10.0` estable)**. `mh-abi` y `mh-dxil` están implementados al 100 % en Rust seguro (`#![forbid(unsafe_code)]`) con doc-tests; `mh-d3d12-raw` incluye `ComPtr<T>`, vtables D3D12/DXGI (`ID3D12QueryHeap`) y loaders dinámicos (`d3d12.dll`, `dxgi.dll`, `dxcompiler.dll`); `mh-warmer` (`mesh_warmer.exe`, **1 369 088 B**, **0** imports prohibidos) incluye `--prepare` end-to-end sobre `capture.jsonl`; y `mh-emu` + `mh-proxy` (`d3d12.dll`, **1 280 512 B**, **−5.1 %** vs C++ local `1 349 120 B`, **exactamente 70 exports**, **0** imports prohibidos) añaden **`Tier-0 Indexed` (`TopologyCache` VRAM + `static_topo`)**, pasan **4/4 samples oficiales `D3D12MeshShaders`** (`skip=0`, `MeshletRender` ~2.96×) y el benchmark completo de 8 modos ([`docs/BENCHMARK_HITO6.md`](docs/BENCHMARK_HITO6.md)).
+Estado actual: **Hitos 0–6 completados + parche de endurecimiento `v0.10.1` (estable)**. `mh-abi` y `mh-dxil` están implementados al 100 % en Rust seguro (`#![forbid(unsafe_code)]`) con doc-tests; `mh-d3d12-raw` incluye `ComPtr<T>`, vtables D3D12/DXGI (`ID3D12QueryHeap`) y loaders dinámicos (`d3d12.dll`, `dxgi.dll`, `dxcompiler.dll`); `mh-warmer` (`mesh_warmer.exe`, **1 369 088 B**, **0** imports prohibidos) incluye `--prepare` end-to-end sobre `capture.jsonl`; y `mh-emu` + `mh-proxy` (`d3d12.dll`, **1 288 192 B**, **exactamente 70 exports**, **0** imports prohibidos) añaden **`Tier-0 Indexed` (`TopologyCache` VRAM + `static_topo`)** con el endurecimiento `v0.10.1`, pasan **4/4 samples oficiales `D3D12MeshShaders`** (`skip=0`, `failed_files=0`) y el benchmark completo de 8 modos ([`docs/BENCHMARK_HITO6.md`](docs/BENCHMARK_HITO6.md)).
 
 ## Estructura del repositorio
 
@@ -36,6 +36,7 @@ Estado actual: **Hitos 0–6 completados (`v0.10.0` estable)**. `mh-abi` y `mh-d
 | Hito 5A — PSO *zero-parse* O(1) (`MHMI` v1 + `EmuStandInPso`) + *Barrier Fusion* (`v0.9.0-alpha.0`) | `mh-abi`, `mh-d3d12-raw`, `mh-emu`, `mh-proxy`, `mh-warmer` | ✅ Completado (pre-release) |
 | Hito 5B — Tier-0 pull-VS, Tier-1 packed FP16, stride FALLBACK dinámico (`v0.9.0`) | `mh-abi`, `mh-dxil`, `mh-emu`, `mh-proxy`, `mh-warmer` | ✅ Completado (estable) |
 | Hito 6 — `Tier-0 Indexed` (`TopologyCache` VRAM + `static_topo`), profiler GPU, magic `udiv`/DCE (`v0.10.0`) | `mh-d3d12-raw`, `mh-dxil`, `mh-emu`, `mh-proxy` | ✅ Completado (estable) |
+| Hito 6.1 — Endurecimiento `v0.10.1` (`pendingRb` con fence real, CBV/placed, LRU/GlobalInv, `dxc_validation` packed) | `mh-d3d12-raw`, `mh-dxil`, `mh-emu`, `mh-proxy` | ✅ Completado (estable) |
 
 ### Hito 6 verificado + Benchmark (`v0.10.0`, estable)
 
@@ -54,6 +55,14 @@ Estado actual: **Hitos 0–6 completados (`v0.10.0` estable)**. `mh-abi` y `mh-d
 - **`ColdStart` / `ColdStartHeavy`:** `rs_prewarmed` **0.477 ms** (**−52.31 %** vs `MeshEmu`, −9.53 % vs C++) y **3.379 ms** (**−68.77 %** vs `MeshEmu`, +2.93 % vs C++); sondas `dxil_parses=0`, `lib_hits=2/2` y `32/32`.
 - **Verificación:** `cargo clippy --workspace --all-targets -- -D warnings` (**0 warnings**), `cargo test --workspace --no-fail-fast` (**105/106 PASS**; único fallo pre-existente de Hito 5B: `dxc_validation.rs:263` `48 vs 36` con caché C++ `packed_attr=true`); `d3d12.dll` **1 280 512 B**, **70 exports exactos**, **0** imports prohibidos; `mesh_warmer.exe` **1 369 088 B**, **0** imports prohibidos; **4/4 samples oficiales** (`MeshletRender` ~2.96×: `1389` frames, `topo_hit=1386`).
 - Reporte y datos: [`docs/BENCHMARK_HITO6.md`](docs/BENCHMARK_HITO6.md), [`docs/benchmark_hito6_results.json`](docs/benchmark_hito6_results.json), diseño [`docs/HITO6_TIER0_INDEXED_DESIGN.md`](docs/HITO6_TIER0_INDEXED_DESIGN.md).
+
+### Parche `v0.10.1` — Endurecimiento (estable)
+
+- **Bloque 1 — `pendingRb` con `fenceValue` real (`mh-emu`/`mh-proxy`):** `TopoRbSlotTable` pura (token/`fenceValue`/`submitted`), `topo_fence` propia por dispositivo + contador atómico `AtomicU64`, `Signal` tras `ExecuteCommandLists` real, descarte limpio en Reset/Destroy de CL y promoción CPU no bloqueante (`submitted && completed >= fenceValue`). Tests de los 4 casos en `mh-emu`.
+- **Bloque 2 — Bajos de auditoría Hito 9:** anti doble draw parcial (`emitted_any`), hook `CreateConstantBufferView` + registro de placed resources, `TopoCacheStore::insert` no evicta si `cost > max_bytes`, `unregister_tracked_buffer` + hooks `Release` + tope `MAX_TRACKED_BUFFERS`, y logs `topo_cache` deterministas con `seq=` bajo captura.
+- **Bloque 3 — `dxc_validation`:** expectativa explícita de `vertex_bytes` `48` sin empaquetar y `36` con `VARIANT_FLAG_PACKED_ATTR` (paridad C++), 2/2 PASS.
+- **Verificación `v0.10.1`:** `cargo check --workspace` 0 warnings; `cargo test --workspace` 100 % PASS; `cargo clippy --workspace --all-targets -- -D warnings` 0 warnings; `d3d12.dll` **1 288 192 B**, **70 exports exactos** (69 nombres + `@99 NONAME`), **0** imports prohibidos; `mesh_warmer.exe` **1 369 088 B**, **0** imports prohibidos; **4/4 samples oficiales** (`skipped=0`, `failed_files=0`, `MeshletRender` `FAST=1395`, `topo_hit=1392/miss=3`, `MeshletInstancing` `FAST=466`, `hit=465/miss=1`); interop cruzada bidireccional `Rust v0.10.1 ↔ C++ v0.10.1` (`meta_index.bin`/`pso_cache.bin` byte a byte idénticos entre warmers, `meta_hits=1/1`, `dxil_parses=0`, `pixel_hash=0xc8ac65937b9d7649`, `out.rgba` SHA-256 `B3496243...21d9daaa`).
+- **Hashes `v0.10.1`:** `d3d12.dll` SHA-256 `8B29877E0E1689F32143A4432229CCAA01967D3F6DD838D7F6F466DD4813B345`; `mesh_warmer.exe` SHA-256 `FE25E5081B5417772B57C40E65BB88493103CDE3210D0335537C151EC4CDDC6B`.
 
 ### Hito 5B verificado + Benchmark (`v0.9.0`, estable)
 

@@ -21,7 +21,7 @@ use mh_dxil::meta::{
     validate_variant_basic, MetaFile, K_AS_HEADER_OFFSET, K_AS_PAYLOAD_POOL_OFFSET,
     K_AS_WORKLIST_OFFSET, K_DRAW_ARGS_OFFSET, K_META_HEADER_SIZE, K_META_MAGIC, K_META_VERSION,
     K_TRASH_OFFSET, VARIANT_FLAG_AVAILABLE, VARIANT_FLAG_INDEX_ONLY, VARIANT_FLAG_INDEX_R16,
-    VARIANT_FLAG_NAN_SANITIZED,
+    VARIANT_FLAG_NAN_SANITIZED, VARIANT_FLAG_PACKED_ATTR,
 };
 
 /// Resolve the validation samples directory:
@@ -258,11 +258,41 @@ fn real_sample_csos_roundtrip_and_cpp_v080_parity() {
         .try_into()
         .unwrap();
         let cpp_mf = MetaFile::from_le_bytes(&cpp_mr);
+        // `fb` was converted with `ConvertMsOptions::fallback(false, 0)`, i.e.
+        // packed_attr = false: the unpacked vertex layout is 48 bytes/stage.
+        assert!(!fb.meta.packed_attr);
+        assert_eq!(fb.meta.vertex_bytes, 48);
         assert_eq!(fb.meta.max_verts as u32, cpp_mf.fallback.max_verts);
         assert_eq!(fb.meta.max_prims as u32, cpp_mf.fallback.max_prims);
-        assert_eq!(fb.meta.vertex_bytes as u32, cpp_mf.fallback.vertex_bytes);
-        assert_eq!(fb.meta.max_groups as u32, cpp_mf.fallback.max_groups);
-        assert_eq!(fb.meta.idx_region as u32, cpp_mf.fallback.idx_region);
+        // The C++ MeshletRender meta.bin may have been generated with the
+        // Tier-1 packed-attribute layout (VARIANT_FLAG_PACKED_ATTR, 36 B).
+        let packed = if cpp_mf.fallback.flags & VARIANT_FLAG_PACKED_ATTR != 0 {
+            assert_eq!(cpp_mf.fallback.vertex_bytes, 36);
+            let packed_opts = ConvertMsOptions {
+                packed_attr: true,
+                ..ConvertMsOptions::fallback(false, 0)
+            };
+            let packed = convert_ms_from_dxbc(&mr_ms, Some(&mr_ps), &packed_opts)
+                .expect("convert MeshletRender MS -> PACKED_ATTR FALLBACK CS");
+            assert!(packed.meta.packed_attr);
+            assert_eq!(packed.meta.vertex_bytes as u32, cpp_mf.fallback.vertex_bytes);
+            let packed_dxil = dxc
+                .assemble_and_validate(&packed.ll)
+                .expect("DXC validate MeshletRender PACKED_ATTR FALLBACK CS");
+            assert!(DxbcContainer::parse(&packed_dxil).unwrap().verify_hash(&packed_dxil));
+            Some(packed)
+        } else {
+            assert_eq!(fb.meta.vertex_bytes as u32, cpp_mf.fallback.vertex_bytes);
+            None
+        };
+        // Scratch layout (max_groups / idx_region) depends on vertex_bytes, so
+        // parity is checked against whichever layout the C++ meta.bin records.
+        let (parity_max_groups, parity_idx_region) = match &packed {
+            Some(p) => (p.meta.max_groups as u32, p.meta.idx_region as u32),
+            None => (fb.meta.max_groups as u32, fb.meta.idx_region as u32),
+        };
+        assert_eq!(parity_max_groups, cpp_mf.fallback.max_groups);
+        assert_eq!(parity_idx_region, cpp_mf.fallback.idx_region);
         assert_eq!(cpp_mf.fallback.draw_args_offset, K_DRAW_ARGS_OFFSET);
         assert_eq!(cpp_mf.fallback.trash_offset, K_TRASH_OFFSET);
 

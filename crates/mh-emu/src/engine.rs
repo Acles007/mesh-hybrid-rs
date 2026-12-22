@@ -13,7 +13,7 @@ use core::ffi::c_void;
 use core::mem::size_of;
 use core::ptr;
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::Instant;
 
@@ -111,8 +111,9 @@ use crate::standin::{is_supported_pso_riid, EmuStandInPso};
 use crate::stream::{AlignedStreamBuf, StreamView};
 use crate::topo_cache::{
     build_topo_deps_key, current_inv_snapshot, is_upload_heap_va, notify_pso_released,
-    resolve_topo_deps, topo_cache_budget_bytes, topo_cache_enabled, TopoCacheStore, TopoCompactor,
-    TopoDeps, TopoGpuEntry, TopologyCacheKey, COMPACT_IB_HLSL, COMPACT_MAX_COUNT_SLOTS,
+    resolve_topo_deps, topo_cache_budget_bytes, topo_cache_enabled, try_promote_pending_rb,
+    TopoCacheStore, TopoCompactor, TopoDeps, TopoGpuEntry, TopoRbHandle, TopologyCacheKey,
+    COMPACT_IB_HLSL, COMPACT_MAX_COUNT_SLOTS,
 };
 use crate::track::{
     any_emu_active, any_pending_dispatches, find_cl_state, get_cl_state, set_emu_active,
@@ -128,6 +129,10 @@ const TIER0_MAX_GROUPS: u32 = 65535;
 const MAX_INDIRECT_COMMANDS: u32 = 4096;
 const MAX_INDIRECT_RECORD_STRIDE: u32 = 512;
 const INDIRECT_NORM_BYTES: u64 = (MAX_INDIRECT_COMMANDS as u64) * (MAX_INDIRECT_RECORD_STRIDE as u64);
+
+/// Monotonic event counter for `topo_cache=hit|miss` logs (suffix `seq=<n>`)
+/// so capture dedupe does not drop identical events.
+static TOPO_CACHE_SEQ: AtomicU64 = AtomicU64::new(0);
 const INDIRECT_DRAW_REC_BYTES: u64 = 1024;
 const INDIRECT_COUNT_THREADS: u32 = 64;
 const INDIRECT_COUNT_MAX_GROUPS: u32 = 65535;
@@ -886,6 +891,11 @@ struct EmuDevice {
     upload_va: u64,
     upload_ptr: *mut u32,
     fence: Option<ComPtr<ID3D12Fence>>,
+    /// Dedicated TopologyCache fence (readback compactor). Best-effort: if
+    /// creation failed it stays `None` and the compactor fails closed.
+    topo_fence: Option<ComPtr<ID3D12Fence>>,
+    /// Monotonic u64 counter for `topo_fence`; never 0.
+    topo_fence_next: AtomicU64,
     dispatch_sig: Option<ComPtr<ID3D12CommandSignature>>,
     draw_indexed_sig: Option<ComPtr<ID3D12CommandSignature>>,
     zero_blob: Option<ComPtr<ID3D12Resource>>,
@@ -985,6 +995,8 @@ unsafe fn get_or_create_emu_device(
                     upload_va: 0,
                     upload_ptr: ptr::null_mut(),
                     fence: None,
+                    topo_fence: None,
+                    topo_fence_next: AtomicU64::new(0),
                     dispatch_sig: None,
                     draw_indexed_sig: None,
                     zero_blob: None,
@@ -1114,6 +1126,35 @@ unsafe fn get_or_create_emu_device(
     // SAFETY: `CreateFence` succeeded.
     let fence = unsafe { ComPtr::from_raw(raw_fence as *mut ID3D12Fence) }?;
 
+    // 3b. Dedicated TopologyCache fence (best-effort; compactor fails closed if absent).
+    let mut raw_topo_fence: *mut c_void = ptr::null_mut();
+    // SAFETY: `dev` is live; IID matches `ID3D12Fence`.
+    let thr = unsafe {
+        ((*(*dev).vtbl).create_fence)(
+            dev,
+            0,
+            D3D12_FENCE_FLAG_NONE,
+            &IID_ID3D12_FENCE,
+            &mut raw_topo_fence,
+        )
+    };
+    let topo_fence = if thr >= 0 {
+        // SAFETY: `CreateFence` succeeded and returned an owning reference.
+        unsafe { ComPtr::from_raw(raw_topo_fence as *mut ID3D12Fence) }
+    } else {
+        if !raw_topo_fence.is_null() {
+            // SAFETY: Failed `CreateFence` may still return a non-null pointer; release it.
+            unsafe { drop(ComPtr::from_raw(raw_topo_fence as *mut ID3D12Fence)) };
+        }
+        None
+    };
+    if topo_fence.is_none() {
+        capture_log(
+            "warn",
+            "emu: CreateFence(topo) fallo; TopologyCache compactor deshabilitado fail-safe",
+        );
+    }
+
     // 4. Internal command signatures: {DISPATCH} (12 B) & {DRAW_INDEXED} (20 B)
     let da_disp = D3D12IndirectArgumentDesc {
         typ: D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH,
@@ -1240,6 +1281,7 @@ unsafe fn get_or_create_emu_device(
     d.upload_va = upload_va;
     d.upload_ptr = mapped as *mut u32;
     d.fence = Some(fence);
+    d.topo_fence = topo_fence;
     d.dispatch_sig = Some(dispatch_sig);
     d.draw_indexed_sig = Some(draw_indexed_sig);
     d.zero_blob = Some(zero_blob);
@@ -3627,7 +3669,7 @@ pub unsafe fn flush_emu_state_if_active(cl: *mut ID3D12GraphicsCommandList, ops:
     s.emu_dirty_reset();
 }
 
-pub fn on_cl_reset(cl: *mut c_void) {
+fn cleanup_emu_cl_unsubmitted(cl: *mut c_void) {
     let Some(arc) = find_cl_state(cl as usize) else {
         return;
     };
@@ -3635,40 +3677,58 @@ pub fn on_cl_reset(cl: *mut c_void) {
         return;
     };
     s.emu_dirty_reset();
-    if !s.emu_upload_slots.is_empty() {
+    s.prof_samples.clear();
+    s.clear_pending_dispatches();
+    let has_topo_rb = !s.topo_rb_slots.is_empty();
+    let has_upload = !s.emu_upload_slots.is_empty();
+    if has_topo_rb || has_upload {
         if let Some(slot) = find_emu_device(s.emu_device) {
             if let Ok(_rl) = slot.record_mu.lock() {
                 if let Ok(mut d) = slot.inner.lock() {
                     if profile_gpu_enabled() {
                         if let Some(fence) = d.fence.as_ref() {
                             // SAFETY: `fence` is live.
-                            let completed = unsafe { ((*(*fence.as_ptr()).vtbl).get_completed_value)(fence.as_ptr()) };
+                            let completed = unsafe {
+                                ((*(*fence.as_ptr()).vtbl).get_completed_value)(fence.as_ptr())
+                            };
                             let freq = d.profiler.freq;
                             // SAFETY: `d` lock is held.
                             unsafe { d.profiler.harvest(completed, freq) };
                         }
                     }
-                    let mut unexecuted = false;
-                    if let Ok(mut u) = d.upload_mu.lock() {
-                        let u = &mut *u;
-                        for r in &s.emu_upload_slots {
-                            if release_reserved_upload_slot(
-                                r.slot,
-                                r.reserva_id,
-                                &mut u.slot_pending,
-                                &mut u.slot_reserva_id,
-                            ) {
-                                unexecuted = true;
-                            }
+                    if has_topo_rb {
+                        // Readback slots reserved by this CL but never submitted:
+                        // free only if the token still matches and not submitted.
+                        for &(rb_slot, token) in &s.topo_rb_slots {
+                            let _ = d
+                                .topo_compactor
+                                .rb_slots
+                                .discard_unsubmitted(rb_slot, token);
                         }
                     }
-                    if unexecuted {
-                        d.scratch_state = d.committed_scratch_state;
-                        if s.emu_touched_norm {
-                            d.norm_state = d.committed_norm_state;
+                    if has_upload {
+                        let mut unexecuted = false;
+                        if let Ok(mut u) = d.upload_mu.lock() {
+                            let u = &mut *u;
+                            for r in &s.emu_upload_slots {
+                                if release_reserved_upload_slot(
+                                    r.slot,
+                                    r.reserva_id,
+                                    &mut u.slot_pending,
+                                    &mut u.slot_reserva_id,
+                                ) {
+                                    unexecuted = true;
+                                }
+                            }
                         }
-                        if s.emu_touched_draw_rec {
-                            d.draw_rec_state = d.committed_draw_rec_state;
+                        if unexecuted {
+                            d.scratch_state = d.committed_scratch_state;
+                            if s.emu_touched_norm {
+                                d.norm_state = d.committed_norm_state;
+                            }
+                            if s.emu_touched_draw_rec {
+                                d.draw_rec_state = d.committed_draw_rec_state;
+                            }
                         }
                     }
                 }
@@ -3676,6 +3736,15 @@ pub fn on_cl_reset(cl: *mut c_void) {
         }
     }
     s.emu_upload_reset();
+}
+
+pub fn on_cl_reset(cl: *mut c_void) {
+    cleanup_emu_cl_unsubmitted(cl);
+}
+
+pub fn on_cl_destroyed(cl: *mut c_void) {
+    cleanup_emu_cl_unsubmitted(cl);
+    crate::track::on_cmd_destroyed(cl as usize);
 }
 
 /// Wraps `ID3D12CommandQueue::ExecuteCommandLists` to signal the upload ring fence
@@ -3692,7 +3761,8 @@ pub unsafe fn handle_execute_command_lists(
 ) {
     let mut collected_slots: Vec<UploadSlotRef> = Vec::new();
     let mut collected_prof: Vec<(u32, u32, u32, u32, bool)> = Vec::new();
-    let mut collected_topo_rb: Vec<u32> = Vec::new();
+    let mut collected_topo: Vec<TopoRbHandle> = Vec::new();
+    let mut collected_states: Vec<Arc<Mutex<ClState>>> = Vec::new();
     let mut touched_scratch = None;
     let mut touched_norm = None;
     let mut touched_draw_rec = None;
@@ -3723,7 +3793,10 @@ pub unsafe fn handle_execute_command_lists(
             }
             collected_slots.extend_from_slice(&s.emu_upload_slots);
             if !s.topo_rb_slots.is_empty() {
-                collected_topo_rb.extend_from_slice(&s.topo_rb_slots);
+                collected_topo.reserve(s.topo_rb_slots.len());
+                for &(slot, token) in &s.topo_rb_slots {
+                    collected_topo.push(TopoRbHandle { slot, token });
+                }
             }
             if profile_gpu_enabled() && !s.prof_samples.is_empty() {
                 collected_prof.extend_from_slice(&s.prof_samples);
@@ -3737,6 +3810,7 @@ pub unsafe fn handle_execute_command_lists(
             if s.emu_touched_draw_rec {
                 touched_draw_rec = Some(s.emu_draw_rec_state_after);
             }
+            collected_states.push(Arc::clone(&arc));
         }
     }
 
@@ -3745,12 +3819,13 @@ pub unsafe fn handle_execute_command_lists(
         unsafe { orig(queue, num_lists, lists) };
         return;
     };
-    if collected_slots.is_empty() && collected_topo_rb.is_empty() {
-        // SAFETY: No upload slots to track; forward directly.
+    if collected_slots.is_empty() && collected_topo.is_empty() {
+        // SAFETY: No upload/topo slots to track; forward directly.
         unsafe { orig(queue, num_lists, lists) };
         return;
     }
 
+    let mut clear_topo_lists = false;
     let (signal_val, fence_ptr) = {
         let Ok(mut d) = ds.inner.lock() else {
             // SAFETY: Lock poisoned; still forward original execution.
@@ -3803,13 +3878,6 @@ pub unsafe fn handle_execute_command_lists(
             if let Some(st) = touched_draw_rec {
                 d.committed_draw_rec_state = st;
             }
-            if !collected_topo_rb.is_empty() && sv != 0 {
-                for &rb_slot in &collected_topo_rb {
-                    if let Some(fv) = d.topo_compactor.rb_fence.get_mut(rb_slot as usize) {
-                        *fv = sv;
-                    }
-                }
-            }
             if profile_gpu_enabled() && !collected_prof.is_empty() {
                 let pending_sv = if sv != 0 { sv } else { 0 };
                 if pending_sv != 0 {
@@ -3818,6 +3886,16 @@ pub unsafe fn handle_execute_command_lists(
                     }
                 }
             }
+        } else if !collected_topo.is_empty() {
+            // Multi-queue disabled: topo slots were never submitted; discard
+            // them cleanly (no topo fence signal) and clear the CL lists.
+            for h in &collected_topo {
+                let _ = d
+                    .topo_compactor
+                    .rb_slots
+                    .discard_unsubmitted(h.slot, h.token);
+            }
+            clear_topo_lists = true;
         }
         let fp = d.fence.as_ref().map(|f| f.as_ptr()).unwrap_or(ptr::null_mut());
         (sv, fp)
@@ -3825,10 +3903,75 @@ pub unsafe fn handle_execute_command_lists(
 
     // SAFETY: Execute the real command lists on the queue.
     unsafe { orig(queue, num_lists, lists) };
+    let topo_finish_needed = !collected_topo.is_empty() && !clear_topo_lists;
     if signal_val != 0 && !fence_ptr.is_null() {
         // SAFETY: `queue` and `fence_ptr` are valid live COM objects.
         unsafe {
             let _ = ((*(*queue).vtbl).signal)(queue, fence_ptr as *mut c_void, signal_val);
+        }
+        if topo_finish_needed {
+            let mut handled = false;
+            if let Ok(mut d) = ds.inner.lock() {
+                let d = &mut *d;
+                let topo_fence_ptr = d
+                    .topo_fence
+                    .as_ref()
+                    .map(|f| f.as_ptr() as *mut c_void);
+                if let Some(tf_ptr) = topo_fence_ptr {
+                    // Dedicated TopologyCache fence (monotonic, never 0).
+                    let prev = d.topo_fence_next.fetch_add(1, Ordering::AcqRel);
+                    let mut topo_val = prev.wrapping_add(1);
+                    if topo_val == 0 {
+                        topo_val = d
+                            .topo_fence_next
+                            .fetch_add(1, Ordering::AcqRel)
+                            .wrapping_add(1);
+                    }
+                    let thr = if queue.is_null() {
+                        E_FAIL
+                    } else {
+                        // SAFETY: `queue` and `tf_ptr` are valid live COM objects.
+                        unsafe { ((*(*queue).vtbl).signal)(queue, tf_ptr, topo_val) }
+                    };
+                    if thr >= 0 {
+                        for h in &collected_topo {
+                            let _ = d.topo_compactor.rb_slots.mark_submitted(
+                                h.slot, h.token, topo_val,
+                            );
+                        }
+                        handled = true;
+                    } else {
+                        capture_log(
+                            "warn",
+                            &format!(
+                                "emu: Signal de fence de TopologyCache fallo hr=0x{:08x}",
+                                thr as u32
+                            ),
+                        );
+                        // Failed signal: slots never reach submitted; discard
+                        // cleanly and clear the CL lists.
+                        for h in &collected_topo {
+                            let _ = d
+                                .topo_compactor
+                                .rb_slots
+                                .discard_unsubmitted(h.slot, h.token);
+                        }
+                        handled = true;
+                    }
+                } else {
+                    // No dedicated fence: fail-safe discard.
+                    for h in &collected_topo {
+                        let _ = d
+                            .topo_compactor
+                            .rb_slots
+                            .discard_unsubmitted(h.slot, h.token);
+                    }
+                    handled = true;
+                }
+            }
+            if handled {
+                clear_topo_lists = true;
+            }
         }
         if profile_gpu_enabled() {
             // Opt-in profiling only: wait for this submission so timestamps are printed
@@ -3853,6 +3996,24 @@ pub unsafe fn handle_execute_command_lists(
                 }
                 // SAFETY: `d` lock is held.
                 unsafe { d.profiler.harvest(done, freq) };
+            }
+        }
+    } else if topo_finish_needed {
+        if let Ok(mut d) = ds.inner.lock() {
+            let d = &mut *d;
+            for h in &collected_topo {
+                let _ = d
+                    .topo_compactor
+                    .rb_slots
+                    .discard_unsubmitted(h.slot, h.token);
+            }
+            clear_topo_lists = true;
+        }
+    }
+    if clear_topo_lists {
+        for arc in &collected_states {
+            if let Ok(mut st) = arc.lock() {
+                st.topo_rb_slots.clear();
             }
         }
     }
@@ -4175,15 +4336,8 @@ pub unsafe fn handle_dispatch_mesh(
                             .unwrap_or(ptr::null_mut());
                         let v_gfx_ptr = v_gfx.as_ptr() as usize;
                         let v_cs_ptr = v_cs.as_ptr() as usize;
-                        let completed_fv = d
-                            .fence
-                            .as_ref()
-                            // SAFETY: `fence` is live.
-                            .map(|f| unsafe {
-                                ((*(*f.as_ptr()).vtbl).get_completed_value)(f.as_ptr())
-                            })
-                            .unwrap_or(0);
                         let mut handled_all = true;
+                        let mut emitted_any = false;
                         let mut oz = 0u32;
                         'topo_outer: while oz < z {
                             let mut oy = 0u32;
@@ -4217,28 +4371,46 @@ pub unsafe fn handle_dispatch_mesh(
                                     let is_hit = {
                                         let dm = &mut *d;
                                         if let Some(entry) = dm.topo_cache.get_mut(&key) {
-                                            // Promote async compaction count once the miss fence completes (zero stall).
-                                            if entry.resolved_index_count.is_none() {
-                                                if let Some((rb_slot, _)) = entry.pending_rb {
-                                                    let ready_fv = dm
-                                                        .topo_compactor
-                                                        .rb_fence
-                                                        .get(rb_slot as usize)
-                                                        .copied()
-                                                        .unwrap_or(u64::MAX);
-                                                    if ready_fv != u64::MAX
-                                                        && completed_fv >= ready_fv
-                                                        && !dm.topo_compactor.count_rb_ptr.is_null()
-                                                    {
-                                                        // SAFETY: Fence `ready_fv <= completed_fv` guarantees GPU write finished.
-                                                        let cnt = unsafe {
-                                                            *dm.topo_compactor
-                                                                .count_rb_ptr
-                                                                .add(rb_slot as usize)
-                                                        };
-                                                        entry.resolved_index_count = Some(cnt);
-                                                        entry.pending_rb = None;
-                                                    }
+                                            // Async promotion (never blocks): only if the
+                                            // slot was submitted and its dedicated fence completed.
+                                            if entry.resolved_index_count.is_none()
+                                                && entry.pending_rb.is_some()
+                                            {
+                                                let completed_topo_fv = dm
+                                                    .topo_fence
+                                                    .as_ref()
+                                                    // SAFETY: `topo_fence` is live.
+                                                    .map(|f| unsafe {
+                                                        ((*(*f.as_ptr()).vtbl).get_completed_value)(
+                                                            f.as_ptr(),
+                                                        )
+                                                    })
+                                                    .unwrap_or(0);
+                                                let count_slice: &[u32] =
+                                                    if dm.topo_compactor.count_rb_ptr.is_null() {
+                                                        &[]
+                                                    } else {
+                                                        // SAFETY: `count_rb_ptr` points to the
+                                                        // persistently mapped READBACK buffer
+                                                        // with COMPACT_MAX_COUNT_SLOTS u32 slots.
+                                                        unsafe {
+                                                            core::slice::from_raw_parts(
+                                                                dm.topo_compactor.count_rb_ptr,
+                                                                COMPACT_MAX_COUNT_SLOTS as usize,
+                                                            )
+                                                        }
+                                                    };
+                                                let (promoted, stale) = try_promote_pending_rb(
+                                                    entry,
+                                                    &mut dm.topo_compactor.rb_slots,
+                                                    count_slice,
+                                                    completed_topo_fv,
+                                                );
+                                                if !promoted && stale {
+                                                    capture_log(
+                                                        "warn",
+                                                        "emu: TopologyCache pendingRb obsoleto (slot reciclado/reset); se usa conteo sin compactar",
+                                                    );
                                                 }
                                             }
                                             Some((
@@ -4335,13 +4507,17 @@ pub unsafe fn handle_dispatch_mesh(
                                             // This avoids `ExecuteIndirect(1)` command-processor stalls.
                                             let draw_cnt = resolved.unwrap_or(max_indices64 as u32);
                                             draw_indexed(cl, draw_cnt, 1, 0, 0, 0);
+                                            emitted_any = true;
                                         }
                                         if capture_enabled() {
+                                            let seq = TOPO_CACHE_SEQ
+                                                .fetch_add(1, Ordering::Relaxed)
+                                                .wrapping_add(1);
                                             capture_log(
                                                 "info",
                                                 &format!(
-                                                    "DispatchMesh emulado variant=FAST topo_cache=hit compact={} count={:?}",
-                                                    !deps.no_degenerates, resolved
+                                                    "DispatchMesh emulado variant=FAST topo_cache=hit compact={} count={:?} seq={}",
+                                                    !deps.no_degenerates, resolved, seq
                                                 ),
                                             );
                                         }
@@ -4468,7 +4644,7 @@ pub unsafe fn handle_dispatch_mesh(
                                         let ib_res_ptr = ib_res.as_ptr() as *mut c_void;
                                         let off = [ox, oy, oz, nx, ny, nz];
                                         let mut resolved_cnt: Option<u32> = None;
-                                        let mut pending_rb: Option<(u32, u64)> = None;
+                                        let mut pending_rb: Option<TopoRbHandle> = None;
                                         set_emu_active(&mut s, true);
 
                                         // SAFETY: `cl` is live; `ops` are unhooked originals.
@@ -4599,32 +4775,53 @@ pub unsafe fn handle_dispatch_mesh(
                                                 resource_barrier(cl, 1, &tb_ib);
 
                                                 // Async 4-byte readback of `live_index_count` for Frame 3..N direct draws.
+                                                // Reserve a slot only if free or reclaimable
+                                                // (submitted + fence complete); never reuse a slot
+                                                // with an in-flight fence or one not submitted.
                                                 if let Some(rb_ptr) = d
                                                     .topo_compactor
                                                     .count_rb
                                                     .as_ref()
                                                     .map(|r| r.as_ptr() as *mut c_void)
                                                 {
-                                                    let rb_slot = d.topo_compactor.next_rb_slot;
-                                                    d.topo_compactor.next_rb_slot =
-                                                        (rb_slot + 1) % COMPACT_MAX_COUNT_SLOTS;
-                                                    if let Some(slot_fv) = d
-                                                        .topo_compactor
-                                                        .rb_fence
-                                                        .get_mut(rb_slot as usize)
-                                                    {
-                                                        *slot_fv = u64::MAX;
+                                                    if !d.topo_compactor.count_rb_ptr.is_null() {
+                                                        let completed_topo_fv = d
+                                                            .topo_fence
+                                                            .as_ref()
+                                                            // SAFETY: `topo_fence` is live
+                                                            // (already inside the enclosing unsafe block).
+                                                            .map(|f| {
+                                                                ((*(*f.as_ptr()).vtbl)
+                                                                    .get_completed_value)(
+                                                                    f.as_ptr(),
+                                                                )
+                                                            })
+                                                            .unwrap_or(0);
+                                                        let mut rb_handle = TopoRbHandle::default();
+                                                        if d.topo_compactor
+                                                            .rb_slots
+                                                            .reserve(completed_topo_fv, &mut rb_handle)
+                                                        {
+                                                            copy_buf(
+                                                                cl,
+                                                                rb_ptr,
+                                                                u64::from(rb_handle.slot) * 4,
+                                                                ib_res_ptr,
+                                                                args_off,
+                                                                4,
+                                                            );
+                                                            s.topo_rb_slots.push((
+                                                                rb_handle.slot,
+                                                                rb_handle.token,
+                                                            ));
+                                                            pending_rb = Some(rb_handle);
+                                                        } else {
+                                                            capture_log(
+                                                                "warn",
+                                                                "emu: TopologyCache sin slots de readback reservables; se usa conteo sin compactar",
+                                                            );
+                                                        }
                                                     }
-                                                    copy_buf(
-                                                        cl,
-                                                        rb_ptr,
-                                                        u64::from(rb_slot) * 4,
-                                                        ib_res_ptr,
-                                                        args_off,
-                                                        4,
-                                                    );
-                                                    s.topo_rb_slots.push(rb_slot);
-                                                    pending_rb = Some((rb_slot, 0));
                                                 }
                                             }
 
@@ -4650,6 +4847,7 @@ pub unsafe fn handle_dispatch_mesh(
                                             let draw_cnt =
                                                 resolved_cnt.unwrap_or(max_indices64 as u32);
                                             draw_indexed(cl, draw_cnt, 1, 0, 0, 0);
+                                            emitted_any = true;
                                         }
                                         s.emu_bound_compute_rs = 0; // compactor may have overwritten compute RS
                                         s.emu_bound_gfx_rs = e.gfx_rs as usize;
@@ -4682,11 +4880,14 @@ pub unsafe fn handle_dispatch_mesh(
                                             inv,
                                         );
                                         if capture_enabled() {
+                                            let seq = TOPO_CACHE_SEQ
+                                                .fetch_add(1, Ordering::Relaxed)
+                                                .wrapping_add(1);
                                             capture_log(
                                                 "info",
                                                 &format!(
-                                                    "DispatchMesh emulado variant=FAST topo_cache=miss compact={} bytes={}",
-                                                    need_compact, alloc_bytes
+                                                    "DispatchMesh emulado variant=FAST topo_cache=miss compact={} bytes={} seq={}",
+                                                    need_compact, alloc_bytes, seq
                                                 ),
                                             );
                                         }
@@ -4698,6 +4899,15 @@ pub unsafe fn handle_dispatch_mesh(
                             oz += cz;
                         }
                         if handled_all {
+                            return true;
+                        }
+                        if emitted_any {
+                            // Late failure after emitting >= 1 chunk: do NOT fall
+                            // through to the generic path (avoids a second partial draw).
+                            capture_log(
+                                "warn",
+                                "emu: DispatchMesh Tier-0 Indexed fallo parcial tras emitir chunks; sin fallback (evita doble draw)",
+                            );
                             return true;
                         }
                     }
@@ -5623,6 +5833,13 @@ unsafe fn ensure_topo_compactor(d: &mut EmuDevice, ops: &EmuClOps) -> bool {
         return d.topo_compactor.ok;
     }
     d.topo_compactor.tried = true;
+    if d.topo_fence.is_none() {
+        capture_log(
+            "warn",
+            "emu: topo compactor sin fence propia (topoFence nula); compactacion omitida fail-safe",
+        );
+        return false;
+    }
     let (Some(create_rs), Some(create_cs), Some(create_buf)) = (
         ops.create_root_signature,
         ops.create_compute_pso,
@@ -5787,10 +6004,10 @@ unsafe fn ensure_topo_compactor(d: &mut EmuDevice, ops: &EmuClOps) -> bool {
             if hr_m >= 0 && !mapped.is_null() {
                 d.topo_compactor.count_rb = Some(rb);
                 d.topo_compactor.count_rb_ptr = mapped as *const u32;
-                d.topo_compactor.rb_fence = vec![u64::MAX; COMPACT_MAX_COUNT_SLOTS as usize];
             }
         }
     }
+    d.topo_compactor.rb_slots.reset();
 
     d.topo_compactor.rs = Some(rs);
     d.topo_compactor.pso_count = Some(p_cnt);

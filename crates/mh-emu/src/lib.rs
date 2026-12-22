@@ -45,8 +45,8 @@ pub use cache::{init_paths as init, queue_rs_sidecar, queue_shader_sidecar};
 pub use engine::{
     flush_emu_state_if_active, flush_pending_dispatches, get_device_native16,
     handle_create_mesh_pipeline_state, handle_dispatch_mesh, handle_execute_command_lists,
-    handle_execute_indirect_mesh, is_emu_pso, is_mesh_command_signature, on_cl_reset,
-    on_device_created, register_command_signature, set_device_native16,
+    handle_execute_indirect_mesh, is_emu_pso, is_mesh_command_signature, on_cl_destroyed,
+    on_cl_reset, on_device_created, register_command_signature, set_device_native16,
     try_handle_execute_indirect_mesh, EmuClOps, EmuDeviceOps, ExecuteIndirectOutcome,
     PfnQueueExecuteCommandLists,
 };
@@ -57,5 +57,5 @@ pub use root_sig::{
 pub use stream::{AlignedStreamBuf, StreamView};
 pub use topo_cache::{
     notify_descriptor_mutated, notify_pso_released, notify_resource_mutated,
-    register_tracked_buffer, topo_cache_enabled,
+    register_tracked_buffer, topo_cache_enabled, unregister_tracked_buffer,
 };

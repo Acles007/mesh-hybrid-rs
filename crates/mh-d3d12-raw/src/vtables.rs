@@ -996,6 +996,9 @@ pub struct IDXGIFactory4Vtbl {
 // Slot index constants (parity with proxy.cpp DevSlot / ClSlot / PlSlot)
 // ---------------------------------------------------------------------------
 pub mod slots {
+    // IUnknown slots (shared by every COM interface)
+    pub const UNKNOWN_RELEASE: usize = 2;
+
     // Device slots (ID3D12Device .. ID3D12Device9)
     pub const DEV_CREATE_COMMAND_QUEUE: usize = 8;
     pub const DEV_CREATE_GRAPHICS_PIPELINE_STATE: usize = 10;
@@ -1004,6 +1007,7 @@ pub mod slots {
     pub const DEV_CHECK_FEATURE_SUPPORT: usize = 13;
     pub const DEV_CREATE_DESCRIPTOR_HEAP: usize = 14;
     pub const DEV_CREATE_ROOT_SIGNATURE: usize = 16;
+    pub const DEV_CREATE_CONSTANT_BUFFER_VIEW: usize = 17;
     pub const DEV_CREATE_SHADER_RESOURCE_VIEW: usize = 18;
     pub const DEV_CREATE_UNORDERED_ACCESS_VIEW: usize = 19;
     pub const DEV_CREATE_COMMITTED_RESOURCE: usize = 27;
@@ -1154,6 +1158,14 @@ mod tests {
     }
 
     #[test]
+    fn iunknown_release_slot_matches_proxy_cpp() {
+        assert_eq!(
+            offset_of!(IUnknownVtbl, release) / PTR,
+            slots::UNKNOWN_RELEASE
+        );
+    }
+
+    #[test]
     fn device_slot_offsets_match_proxy_cpp() {
         assert_eq!(
             offset_of!(ID3D12DeviceVtbl, create_command_queue) / PTR,
@@ -1182,6 +1194,10 @@ mod tests {
         assert_eq!(
             offset_of!(ID3D12DeviceVtbl, create_root_signature) / PTR,
             slots::DEV_CREATE_ROOT_SIGNATURE
+        );
+        assert_eq!(
+            offset_of!(ID3D12DeviceVtbl, create_constant_buffer_view) / PTR,
+            slots::DEV_CREATE_CONSTANT_BUFFER_VIEW
         );
         assert_eq!(
             offset_of!(ID3D12DeviceVtbl, create_shader_resource_view) / PTR,

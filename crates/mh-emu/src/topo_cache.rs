@@ -22,6 +22,10 @@ pub const DEFAULT_TOPO_CACHE_BYTES: u64 = 64 << 20;
 /// Minimum bytes accounted per cache entry (avoids infinite zero-size entries).
 const MIN_ENTRY_BYTES: u64 = 256;
 
+/// Maximum number of tracked buffers before the global invalidation bus
+/// clears its map and switches to conservative fail-safe (`overflow`).
+const MAX_TRACKED_BUFFERS: usize = 16384;
+
 /// `D3D12_ROOT_PARAMETER_TYPE_*` constants used when mapping `(space, reg)` to root indices.
 const RP_TABLE: u32 = 0;
 const RP_CONSTS: u32 = 1;
@@ -251,6 +255,9 @@ struct GlobalInvQueue {
     buffers: HashMap<usize, (u64, u64, bool)>,
     pending_ranges: Vec<(u64, u64)>,
     pending_psos: Vec<u64>,
+    /// Set when `buffers` exceeds `MAX_TRACKED_BUFFERS`; `is_upload_heap_va`
+    /// then conservatively returns `true`.
+    overflow: bool,
 }
 
 fn inv_queue() -> &'static Mutex<GlobalInvQueue> {
@@ -265,12 +272,49 @@ static GLOBAL_PENDING_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// Records a newly created buffer's GPU VA range and heap type.
 pub fn register_tracked_buffer(res_ptr: usize, gpu_va: u64, size_bytes: u64, is_upload_heap: bool) {
+    if !topo_cache_enabled() {
+        return;
+    }
     if res_ptr == 0 || gpu_va == 0 || size_bytes == 0 {
         return;
     }
-    if let Ok(mut q) = inv_queue().lock() {
-        q.buffers.insert(res_ptr, (gpu_va, size_bytes, is_upload_heap));
+    let Ok(mut q_guard) = inv_queue().lock() else {
+        return;
+    };
+    let q = &mut *q_guard;
+    if !q.buffers.contains_key(&res_ptr) && q.buffers.len() >= MAX_TRACKED_BUFFERS {
+        // Tracking cap reached: clear the map, invalidate everything and set
+        // overflow so `is_upload_heap_va` conservatively returns true.
+        q.buffers.clear();
+        q.overflow = true;
+        GLOBAL_ALL_GEN.fetch_add(1, Ordering::Release);
+        GLOBAL_TABLE_BUF_GEN.fetch_add(1, Ordering::Release);
+        GLOBAL_PENDING_SEQ.fetch_add(1, Ordering::Release);
     }
+    q.buffers.insert(res_ptr, (gpu_va, size_bytes, is_upload_heap));
+}
+
+/// Removes a tracked buffer; when the topology cache is enabled, queues its VA
+/// range as pending invalidation and bumps the relevant generations.
+pub fn unregister_tracked_buffer(res_ptr: usize) {
+    if res_ptr == 0 {
+        return;
+    }
+    let Ok(mut q_guard) = inv_queue().lock() else {
+        return;
+    };
+    let q = &mut *q_guard;
+    let Some(&(gpu_va, size_bytes, _)) = q.buffers.get(&res_ptr) else {
+        return;
+    };
+    if topo_cache_enabled() {
+        if gpu_va != 0 && size_bytes != 0 {
+            q.pending_ranges.push((gpu_va, size_bytes));
+        }
+        GLOBAL_TABLE_BUF_GEN.fetch_add(1, Ordering::Release);
+        GLOBAL_PENDING_SEQ.fetch_add(1, Ordering::Release);
+    }
+    q.buffers.remove(&res_ptr);
 }
 
 /// Checks if a GPU virtual address belongs to a tracked `UPLOAD`-heap buffer.
@@ -281,6 +325,9 @@ pub fn is_upload_heap_va(va: u64) -> bool {
     let Ok(q) = inv_queue().lock() else {
         return true; // fail-safe: treat as upload if lock poisoned
     };
+    if q.overflow {
+        return true;
+    }
     q.buffers
         .values()
         .any(|&(base, size, is_upload)| is_upload && va >= base && va < base.saturating_add(size))
@@ -462,6 +509,11 @@ impl<V> TopoCacheStore<V> {
         inv: InvSnapshot,
     ) {
         let cost = byte_size.max(MIN_ENTRY_BYTES);
+        // An entry that does not fit the budget must not destroy/evict any
+        // existing entry: the operation is a conservative no-op.
+        if cost > self.max_bytes {
+            return;
+        }
         if let Some(old) = self.entries.remove(&key) {
             self.total_bytes = self.total_bytes.saturating_sub(old.byte_size);
         }
@@ -479,9 +531,6 @@ impl<V> TopoCacheStore<V> {
             } else {
                 break;
             }
-        }
-        if cost > self.max_bytes {
-            return;
         }
         self.tick = self.tick.wrapping_add(1);
         self.total_bytes = self.total_bytes.saturating_add(cost);
@@ -549,6 +598,165 @@ impl<V> TopoCacheStore<V> {
 
 pub const COMPACT_MAX_COUNT_SLOTS: u32 = 4096;
 
+/// Reference (`slot` + generation `token`) to a compactor readback slot.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct TopoRbHandle {
+    pub slot: u32,
+    pub token: u64,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct SlotState {
+    /// `0` means free.
+    pub token: u64,
+    /// Fence value stamped by `mark_submitted`.
+    pub fence_value: u64,
+    pub submitted: bool,
+}
+
+/// Pure (GPU-free) table of compactor readback slots. Each slot carries a
+/// generation token (`0` = free), fence value and submitted state. A slot may
+/// only be recycled once it was submitted and its fence completed; an
+/// unsubmitted slot or one with an incomplete fence is never reused.
+pub struct TopoRbSlotTable {
+    slots: Vec<SlotState>,
+    cursor: u32,
+    next_token: u64,
+}
+
+impl TopoRbSlotTable {
+    pub fn new(slot_count: u32) -> Self {
+        Self {
+            slots: vec![SlotState::default(); slot_count as usize],
+            cursor: 0,
+            next_token: 0,
+        }
+    }
+
+    pub fn reset(&mut self) {
+        for st in &mut self.slots {
+            *st = SlotState::default();
+        }
+        self.cursor = 0;
+        // `next_token` stays monotonic so old tokens never collide.
+    }
+
+    pub fn capacity(&self) -> u32 {
+        self.slots.len() as u32
+    }
+
+    fn slot_valid(&self, slot: u32) -> bool {
+        (slot as usize) < self.slots.len()
+    }
+
+    fn next_token(&mut self) -> u64 {
+        self.next_token = self.next_token.wrapping_add(1);
+        if self.next_token == 0 {
+            self.next_token = self.next_token.wrapping_add(1);
+        }
+        self.next_token
+    }
+
+    pub fn reserve(&mut self, completed_fv: u64, out: &mut TopoRbHandle) -> bool {
+        *out = TopoRbHandle::default();
+        let n = self.slots.len() as u32;
+        if n == 0 {
+            return false;
+        }
+        // 1) first free slot starting from the cursor.
+        for k in 0..n {
+            let idx = (self.cursor.wrapping_add(k)) % n;
+            if self.slots[idx as usize].token == 0 {
+                let tok = self.next_token();
+                let st = &mut self.slots[idx as usize];
+                st.token = tok;
+                st.fence_value = 0;
+                st.submitted = false;
+                self.cursor = (idx + 1) % n;
+                *out = TopoRbHandle { slot: idx, token: tok };
+                return true;
+            }
+        }
+        // 2) no free slots: reclaim ONLY a submitted slot whose fence completed.
+        for k in 0..n {
+            let idx = (self.cursor.wrapping_add(k)) % n;
+            let st = &self.slots[idx as usize];
+            if st.token != 0 && st.submitted && completed_fv >= st.fence_value {
+                let tok = self.next_token();
+                let st = &mut self.slots[idx as usize];
+                st.token = tok;
+                st.fence_value = 0;
+                st.submitted = false;
+                self.cursor = (idx + 1) % n;
+                *out = TopoRbHandle { slot: idx, token: tok };
+                return true;
+            }
+        }
+        false
+    }
+
+    pub fn mark_submitted(&mut self, slot: u32, token: u64, fence_value: u64) -> bool {
+        if !self.slot_valid(slot) || token == 0 {
+            return false;
+        }
+        let st = &mut self.slots[slot as usize];
+        if st.token != token || st.submitted {
+            return false;
+        }
+        st.fence_value = fence_value;
+        st.submitted = true;
+        true
+    }
+
+    pub fn discard_unsubmitted(&mut self, slot: u32, token: u64) -> bool {
+        if !self.slot_valid(slot) || token == 0 {
+            return false;
+        }
+        let st = &mut self.slots[slot as usize];
+        if st.token != token || st.submitted {
+            return false;
+        }
+        *st = SlotState::default();
+        true
+    }
+
+    pub fn owns(&self, slot: u32, token: u64) -> bool {
+        self.slot_valid(slot) && token != 0 && self.slots[slot as usize].token == token
+    }
+
+    pub fn is_submitted(&self, slot: u32, token: u64) -> bool {
+        self.owns(slot, token) && self.slots[slot as usize].submitted
+    }
+
+    pub fn fence_value(&self, slot: u32, token: u64) -> u64 {
+        if self.owns(slot, token) {
+            self.slots[slot as usize].fence_value
+        } else {
+            0
+        }
+    }
+
+    pub fn is_ready(&self, slot: u32, token: u64, completed_fv: u64) -> bool {
+        self.owns(slot, token)
+            && self.slots[slot as usize].submitted
+            && completed_fv >= self.slots[slot as usize].fence_value
+    }
+
+    pub fn release(&mut self, slot: u32, token: u64, completed_fv: u64) -> bool {
+        if !self.is_ready(slot, token, completed_fv) {
+            return false;
+        }
+        self.slots[slot as usize] = SlotState::default();
+        true
+    }
+}
+
+impl Default for TopoRbSlotTable {
+    fn default() -> Self {
+        Self::new(COMPACT_MAX_COUNT_SLOTS)
+    }
+}
+
 pub struct TopoGpuEntry {
     pub ib_res: ComPtr<ID3D12Resource>,
     pub ib_va: u64,
@@ -560,14 +768,68 @@ pub struct TopoGpuEntry {
     /// Known exact live index count (`Some(n)` for `no_degenerates`, or once the
     /// async readback of `COMPACT_IB_HLSL`'s count completes).
     pub resolved_index_count: Option<u32>,
-    /// `(readback_slot, miss_fence_val)` while waiting for GPU compaction count.
-    pub pending_rb: Option<(u32, u64)>,
+    /// Readback slot (`slot` + generation `token`) while waiting for GPU count.
+    pub pending_rb: Option<TopoRbHandle>,
 }
 
 // SAFETY: Always accessed behind `EmuDevice` Mutex.
 unsafe impl Send for TopoGpuEntry {}
 // SAFETY: Always accessed behind `EmuDevice` Mutex.
 unsafe impl Sync for TopoGpuEntry {}
+
+/// Pure async promotion core for a pending readback count. Never waits: if the
+/// slot was not submitted or its fence has not completed, returns `(false,
+/// false)` without consuming/releasing anything. If the token no longer belongs
+/// to the slot (reset/recycled), clears `pending` and returns `(false, true)`.
+/// Otherwise reads `count_rb[slot]`, assigns `resolved`, releases the slot,
+/// clears `pending` and returns `(true, false)`.
+pub fn try_promote_pending_rb_parts(
+    resolved: &mut Option<u32>,
+    pending: &mut Option<TopoRbHandle>,
+    slots: &mut TopoRbSlotTable,
+    count_rb: &[u32],
+    completed_fv: u64,
+) -> (bool, bool) {
+    let Some(h) = *pending else {
+        return (false, false);
+    };
+    if !slots.owns(h.slot, h.token) {
+        // Slot released by reset/recycle: the entry must not consume a foreign
+        // count; clear pending and keep using the uncompacted count.
+        *pending = None;
+        return (false, true);
+    }
+    if !slots.is_submitted(h.slot, h.token) {
+        return (false, false);
+    }
+    let fv = slots.fence_value(h.slot, h.token);
+    if completed_fv < fv {
+        return (false, false);
+    }
+    let Some(&cnt) = count_rb.get(h.slot as usize) else {
+        return (false, false);
+    };
+    *resolved = Some(cnt);
+    let _ = slots.release(h.slot, h.token, completed_fv);
+    *pending = None;
+    (true, false)
+}
+
+/// Entry-based wrapper over [`try_promote_pending_rb_parts`].
+pub fn try_promote_pending_rb(
+    entry: &mut TopoGpuEntry,
+    slots: &mut TopoRbSlotTable,
+    count_rb: &[u32],
+    completed_fv: u64,
+) -> (bool, bool) {
+    try_promote_pending_rb_parts(
+        &mut entry.resolved_index_count,
+        &mut entry.pending_rb,
+        slots,
+        count_rb,
+        completed_fv,
+    )
+}
 
 pub struct TopoCompactor {
     pub tried: bool,
@@ -578,8 +840,7 @@ pub struct TopoCompactor {
     pub pso_scatter: Option<ComPtr<ID3D12PipelineState>>,
     pub count_rb: Option<ComPtr<ID3D12Resource>>,
     pub count_rb_ptr: *const u32,
-    pub next_rb_slot: u32,
-    pub rb_fence: Vec<u64>,
+    pub rb_slots: TopoRbSlotTable,
 }
 
 impl Default for TopoCompactor {
@@ -593,8 +854,7 @@ impl Default for TopoCompactor {
             pso_scatter: None,
             count_rb: None,
             count_rb_ptr: core::ptr::null(),
-            next_rb_slot: 0,
-            rb_fence: Vec::new(),
+            rb_slots: TopoRbSlotTable::default(),
         }
     }
 }
@@ -836,5 +1096,189 @@ mod tests {
         bs.args.push(RootArg::Cbv(0x9000));
         assert!(build_topo_deps_key(&deps, &bs, |va| va == 0x9000).is_none());
         assert!(build_topo_deps_key(&deps, &bs, |_| false).is_some());
+    }
+
+    #[test]
+    fn insert_oversize_preserves() {
+        let mut store: TopoCacheStore<u32> = TopoCacheStore::new(2048);
+        let inv = current_inv_snapshot();
+        let k1 = mk_key(21, 1, 1, 1);
+        let k2 = mk_key(21, 2, 1, 1);
+        let k_big = mk_key(21, 3, 1, 1);
+        store.insert(k1, 11, vec![], false, 1024, inv);
+        store.insert(k2, 22, vec![], false, 1024, inv);
+        assert_eq!(store.len(), 2);
+        assert_eq!(store.total_bytes(), 2048);
+        assert_eq!(store.evictions, 0);
+
+        store.insert(k_big, 33, vec![], false, 4096, inv);
+        assert_eq!(store.len(), 2);
+        assert_eq!(store.total_bytes(), 2048);
+        assert_eq!(store.evictions, 0);
+        assert_eq!(*store.get_mut(&k1).unwrap(), 11);
+        assert!(store.get_mut(&k_big).is_none());
+
+        store.insert(k1, 99, vec![], false, 4096, inv);
+        assert_eq!(*store.get_mut(&k1).unwrap(), 11);
+        assert_eq!(store.len(), 2);
+        assert_eq!(store.total_bytes(), 2048);
+    }
+
+    #[test]
+    fn tracked_buffer_unregister() {
+        let ptr = 0x5A5A_1000usize;
+        let va = 0x7A00_0010_0000u64;
+        let sz = 0x2000u64;
+        register_tracked_buffer(ptr, va, sz, true);
+        assert!(is_upload_heap_va(va));
+        assert!(is_upload_heap_va(va + 0x1000));
+        assert!(!is_upload_heap_va(va + sz));
+
+        let mut store: TopoCacheStore<u32> = TopoCacheStore::new(4096);
+        let k = mk_key(31, 7, 7, 310);
+        store.insert(k, 7, vec![va], false, 1024, current_inv_snapshot());
+        assert!(store.get_mut(&k).is_some());
+
+        unregister_tracked_buffer(ptr);
+        assert!(!is_upload_heap_va(va));
+        store.sync_global_invalidations();
+        assert!(store.get_mut(&k).is_none());
+    }
+
+    #[test]
+    fn pending_rb_unsubmitted_does_not_promote() {
+        let mut tbl = TopoRbSlotTable::new(4);
+        let mut h = TopoRbHandle::default();
+        assert!(tbl.reserve(0, &mut h) && tbl.owns(h.slot, h.token));
+
+        let mut resolved = None;
+        let mut pending = Some(h);
+        let counts = [77u32, 0, 0, 0];
+        let (promoted, stale) =
+            try_promote_pending_rb_parts(&mut resolved, &mut pending, &mut tbl, &counts, 1000);
+        assert!(!promoted);
+        assert!(!stale);
+        assert!(resolved.is_none());
+        assert_eq!(pending, Some(h));
+        assert!(tbl.owns(h.slot, h.token));
+        assert!(!tbl.is_submitted(h.slot, h.token));
+    }
+
+    #[test]
+    fn pending_rb_incomplete_fence_not_recycled() {
+        let mut tbl = TopoRbSlotTable::new(4);
+        let mut h1 = TopoRbHandle::default();
+        assert!(tbl.reserve(0, &mut h1));
+        assert!(tbl.mark_submitted(h1.slot, h1.token, 10));
+
+        let mut resolved = None;
+        let mut pending = Some(h1);
+        let counts = [77u32, 0, 0, 0];
+        let (promoted, stale) =
+            try_promote_pending_rb_parts(&mut resolved, &mut pending, &mut tbl, &counts, 9);
+        assert!(!promoted);
+        assert!(!stale);
+        assert!(resolved.is_none());
+        assert_eq!(pending, Some(h1));
+        assert!(tbl.owns(h1.slot, h1.token));
+        assert!(tbl.is_submitted(h1.slot, h1.token));
+        assert_eq!(tbl.fence_value(h1.slot, h1.token), 10);
+
+        // Multiple frames in flight with completed < F.
+        let mut h2 = TopoRbHandle::default();
+        assert!(tbl.reserve(9, &mut h2));
+        assert!(h2 != h1);
+        assert!(tbl.mark_submitted(h2.slot, h2.token, 12));
+        assert!(tbl.owns(h1.slot, h1.token));
+        assert_eq!(tbl.fence_value(h1.slot, h1.token), 10);
+        let (promoted, _) =
+            try_promote_pending_rb_parts(&mut resolved, &mut pending, &mut tbl, &counts, 9);
+        assert!(!promoted);
+
+        // All slots busy with incomplete fences: never stolen.
+        let mut h3 = TopoRbHandle::default();
+        let mut h4 = TopoRbHandle::default();
+        let mut h5 = TopoRbHandle::default();
+        assert!(tbl.reserve(9, &mut h3));
+        assert!(tbl.mark_submitted(h3.slot, h3.token, 15));
+        assert!(tbl.reserve(9, &mut h4));
+        assert!(tbl.mark_submitted(h4.slot, h4.token, 20));
+        assert!(!tbl.reserve(9, &mut h5));
+        assert!(tbl.owns(h1.slot, h1.token));
+        assert!(tbl.owns(h2.slot, h2.token));
+        assert!(tbl.owns(h3.slot, h3.token));
+        assert!(tbl.owns(h4.slot, h4.token));
+    }
+
+    #[test]
+    fn pending_rb_ready_promotes_releases_and_rotates_token() {
+        let mut tbl = TopoRbSlotTable::new(2);
+        let mut h = TopoRbHandle::default();
+        assert!(tbl.reserve(0, &mut h));
+        assert!(tbl.mark_submitted(h.slot, h.token, 10));
+
+        let mut resolved = None;
+        let mut pending = Some(h);
+        let mut counts = [0u32, 0];
+        counts[h.slot as usize] = 33;
+        let (promoted, stale) =
+            try_promote_pending_rb_parts(&mut resolved, &mut pending, &mut tbl, &counts, 10);
+        assert!(promoted);
+        assert!(!stale);
+        assert_eq!(resolved, Some(33));
+        assert!(pending.is_none());
+        assert!(!tbl.owns(h.slot, h.token));
+        assert!(!tbl.is_submitted(h.slot, h.token));
+
+        let mut h2 = TopoRbHandle::default();
+        assert!(tbl.reserve(10, &mut h2));
+        assert!(tbl.owns(h2.slot, h2.token));
+        assert_ne!(h2.token, h.token);
+    }
+
+    #[test]
+    fn pending_rb_discard_yields_stale_and_clears_pending() {
+        let mut tbl = TopoRbSlotTable::new(2);
+        let mut h = TopoRbHandle::default();
+        assert!(tbl.reserve(0, &mut h));
+        assert!(tbl.discard_unsubmitted(h.slot, h.token));
+        assert!(!tbl.owns(h.slot, h.token));
+
+        let mut resolved = None;
+        let mut pending = Some(h);
+        let counts = [99u32, 0];
+        let (promoted, stale) =
+            try_promote_pending_rb_parts(&mut resolved, &mut pending, &mut tbl, &counts, 1000);
+        assert!(!promoted);
+        assert!(stale);
+        assert!(pending.is_none());
+        assert!(resolved.is_none());
+
+        // With a previous resolved count, stale must preserve it.
+        let mut resolved2 = Some(5u32);
+        let mut h2 = TopoRbHandle::default();
+        assert!(tbl.reserve(0, &mut h2));
+        let mut pending2 = Some(h2);
+        assert!(tbl.discard_unsubmitted(h2.slot, h2.token));
+        let (promoted, stale) =
+            try_promote_pending_rb_parts(&mut resolved2, &mut pending2, &mut tbl, &counts, 1000);
+        assert!(!promoted);
+        assert!(stale);
+        assert_eq!(resolved2, Some(5));
+        assert!(pending2.is_none());
+    }
+
+    #[test]
+    fn pending_rb_mark_submitted_validates_token_and_duplicate() {
+        let mut tbl = TopoRbSlotTable::new(1);
+        let mut h = TopoRbHandle::default();
+        assert!(tbl.reserve(0, &mut h));
+        assert!(!tbl.mark_submitted(h.slot, h.token.wrapping_add(77), 10));
+        assert!(!tbl.is_submitted(h.slot, h.token));
+        assert!(tbl.mark_submitted(h.slot, h.token, 10));
+        assert!(!tbl.mark_submitted(h.slot, h.token, 11));
+        assert_eq!(tbl.fence_value(h.slot, h.token), 10);
+        assert!(!tbl.discard_unsubmitted(h.slot, h.token));
+        assert!(tbl.owns(h.slot, h.token));
     }
 }
