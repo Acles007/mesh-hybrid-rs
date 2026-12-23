@@ -157,6 +157,13 @@ pub const IID_ID3D12_DEVICE7: GUID = GUID::from_u128(0x5c014b53_68a1_4b9b_8bd1_d
 pub const IID_ID3D12_VERSIONED_ROOT_SIGNATURE_DESERIALIZER: GUID =
     GUID::from_u128(0x7f91ce67_090c_4bb7_b78e_ed8ff2e31da0);
 
+/// `{344488b7-6846-474b-b989-f027448245e0}` (`ID3D12Debug`, `d3d12sdklayers.h`)
+pub const IID_ID3D12_DEBUG: GUID = GUID::from_u128(0x344488b7_6846_474b_b989_f027448245e0);
+
+/// `{0742a90b-c387-483f-b946-30a7e4e61458}` (`ID3D12InfoQueue`)
+pub const IID_ID3D12_INFO_QUEUE: GUID =
+    GUID::from_u128(0x0742a90b_c387_483f_b946_30a7e4e61458);
+
 /// `{0a753dcf-c4d8-4b91-adf6-be5a60d95a76}`
 pub const IID_ID3D12_FENCE: GUID = GUID::from_u128(0x0a753dcf_c4d8_4b91_adf6_be5a60d95a76);
 
@@ -202,6 +209,14 @@ pub const IID_IDXGI_FACTORY3: GUID = GUID::from_u128(0x25483823_cd46_4c7d_86ca_4
 
 /// `{1bc6ea02-ef36-464f-bf0c-21ca39e5168a}`
 pub const IID_IDXGI_FACTORY4: GUID = GUID::from_u128(0x1bc6ea02_ef36_464f_bf0c_21ca39e5168a);
+
+/// `{310d36a0-d2e7-4c0a-aa04-6a9d23b8886a}` (`IDXGISwapChain`)
+pub const IID_IDXGI_SWAP_CHAIN: GUID =
+    GUID::from_u128(0x310d36a0_d2e7_4c0a_aa04_6a9d23b8886a);
+
+/// `{790a45f7-0d42-4876-983a-0a55cfe6f4aa}` (`IDXGISwapChain1`)
+pub const IID_IDXGI_SWAP_CHAIN1: GUID =
+    GUID::from_u128(0x790a45f7_0d42_4876_983a_0a55cfe6f4aa);
 
 /// `{114863bf-c386-4aee-b39d-8f0bbb062955}`
 pub const CLSID_D3D12_DEVICE_FACTORY: GUID =
@@ -321,6 +336,9 @@ mod tests {
         assert_eq!(IID_ID3D12_DEVICE16.data1, 0xb34a_50dd);
         assert_eq!(IID_ID3D12_DEVICE17.data1, 0x42f6_4b44);
         assert_eq!(IID_ID3D12_COMMAND_ALLOCATOR.data1, 0x6102_dee4);
+        assert_eq!(IID_ID3D12_DEBUG.data1, 0x3444_88b7);
+        assert_eq!(IID_ID3D12_INFO_QUEUE.data1, 0x0742_a90b);
+        assert_eq!(IID_IDXGI_SWAP_CHAIN1.data1, 0x790a_45f7);
         assert_eq!(IID_ID3D12_PIPELINE_LIBRARY.data1, 0xc642_26a8);
         assert_eq!(IID_ID3D12_PIPELINE_LIBRARY1.data1, 0x80ea_bf42);
         assert_eq!(CLSID_D3D12_DEVICE_FACTORY.data1, 0x1148_63bf);

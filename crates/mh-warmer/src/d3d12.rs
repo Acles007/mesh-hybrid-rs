@@ -8,10 +8,11 @@ use core::ffi::c_void;
 use core::mem::size_of;
 use core::ptr;
 use std::collections::{BTreeMap, BTreeSet};
+use std::ffi::CString;
 use std::fs;
 use std::os::windows::fs::MetadataExt;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use mh_abi::meta_index::{
     default_meta_index_path, entry_flags as mi_flags, MetaIndexBuilder, MetaIndexEntry, NO_BLOB,
@@ -26,14 +27,16 @@ use mh_abi::{
     compute_stream_fast_hash, fast_hash64, fnv1a64_le16, mix_identity_with_core, sha256_u64,
 };
 use mh_d3d12_raw::guids::{
-    CLSID_D3D12_SDK_CONFIGURATION, IID_ID3D10_DEVICE, IID_ID3D11_DEVICE, IID_ID3D12_DEVICE,
-    IID_ID3D12_DEVICE1, IID_ID3D12_DEVICE2, IID_ID3D12_DEVICE6, IID_ID3D12_PIPELINE_LIBRARY1,
-    IID_ID3D12_PIPELINE_STATE, IID_ID3D12_ROOT_SIGNATURE, IID_ID3D12_SDK_CONFIGURATION,
-    IID_IDXGI_ADAPTER1, IID_IDXGI_FACTORY4,
+    CLSID_D3D12_SDK_CONFIGURATION, IID_ID3D10_DEVICE, IID_ID3D11_DEVICE, IID_ID3D12_DEBUG,
+    IID_ID3D12_DEVICE, IID_ID3D12_DEVICE1, IID_ID3D12_DEVICE2, IID_ID3D12_DEVICE6,
+    IID_ID3D12_INFO_QUEUE, IID_ID3D12_PIPELINE_LIBRARY1, IID_ID3D12_PIPELINE_STATE,
+    IID_ID3D12_ROOT_SIGNATURE, IID_ID3D12_SDK_CONFIGURATION, IID_IDXGI_ADAPTER1,
+    IID_IDXGI_FACTORY4,
 };
 use mh_d3d12_raw::types::{
     D3D12BlendDesc, D3D12CachedPipelineState, D3D12ComputePipelineStateDesc, D3D12DepthStencilDesc,
-    D3D12DepthStencilOpDesc, D3D12PipelineStateStreamDesc, D3D12PipelineStateSubobjectType,
+    D3D12DepthStencilOpDesc, D3D12Message, D3D12PipelineStateStreamDesc,
+    D3D12PipelineStateSubobjectType,
     D3D12RasterizerDesc, D3D12RenderTargetBlendDesc, D3D12RootConstants, D3D12RootDescriptor1,
     D3D12RootParameter1, D3D12RootParameter1Union, D3D12RootSignatureDesc1, D3D12RtFormatArray,
     D3D12ShaderBytecode, D3D12VersionedRootSignatureDesc, D3D12VersionedRootSignatureDescUnion,
@@ -44,6 +47,9 @@ use mh_d3d12_raw::types::{
     D3D12_DEFAULT_STENCIL_READ_MASK, D3D12_DEFAULT_STENCIL_WRITE_MASK,
     D3D12_DEPTH_WRITE_MASK_ALL, D3D12_FILL_MODE_SOLID, D3D12_LOGIC_OP_NOOP,
     D3D12_MEASUREMENTS_ACTION_COMMIT_RESULTS, D3D12_MEASUREMENTS_ACTION_KEEP_ALL,
+    D3D12_MESSAGE_SEVERITY_CORRUPTION, D3D12_MESSAGE_SEVERITY_ERROR,
+    D3D12_MESSAGE_SEVERITY_INFO, D3D12_MESSAGE_SEVERITY_MESSAGE,
+    D3D12_MESSAGE_SEVERITY_WARNING,
     D3D12_PIPELINE_STATE_FLAG_NONE, D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_BLEND,
     D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL,
     D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PRIMITIVE_TOPOLOGY,
@@ -60,20 +66,27 @@ use mh_d3d12_raw::types::{
     E_NOINTERFACE,
 };
 use mh_d3d12_raw::vtables::{
-    ID3D12Device, ID3D12Device1, ID3D12Device2, ID3D12Device6, ID3D12PipelineLibrary,
-    ID3D12PipelineLibrary1, ID3D12PipelineState, ID3D12RootSignature, ID3D12SDKConfiguration,
-    ID3DBlob, IDXGIAdapter, IDXGIAdapter1, IDXGIFactory4,
+    ID3D12Debug, ID3D12Device, ID3D12Device1, ID3D12Device2, ID3D12Device6, ID3D12InfoQueue,
+    ID3D12PipelineLibrary, ID3D12PipelineLibrary1, ID3D12PipelineState, ID3D12RootSignature,
+    ID3D12SDKConfiguration, ID3DBlob, IDXGIAdapter, IDXGIAdapter1, IDXGIFactory4,
 };
-use mh_d3d12_raw::{ComPtr, RealD3D12, RealDxgi};
+use mh_d3d12_raw::{ComPtr, DxcSession, RealD3D12, RealDxgi};
 use mh_dxil::null_vs_bytecode;
-use windows_sys::Win32::Foundation::{CloseHandle, WAIT_OBJECT_0, WAIT_TIMEOUT};
-use windows_sys::Win32::System::LibraryLoader::{GetModuleFileNameW, GetModuleHandleW};
+use windows_sys::Win32::Foundation::{
+    CloseHandle, HMODULE, WAIT_OBJECT_0, WAIT_TIMEOUT,
+};
+use windows_sys::Win32::System::LibraryLoader::{
+    GetModuleFileNameW, GetModuleHandleW, GetProcAddress, LoadLibraryExW, LoadLibraryW,
+    LOAD_LIBRARY_SEARCH_SYSTEM32,
+};
 use windows_sys::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
 
+use crate::agility::{append_agility_diagnostic, get_agility_sdk_status};
 use crate::bundle::LoadedBundle;
 use crate::logic::{
-    build_sidecar_dir_candidates, format_hex16, format_hex32, is_graphics_stage, json_escape,
-    run_jobs_parallel, JobOutcome, JobStage, PlannedJob, SidecarDirKind, WarmerOptions,
+    build_sidecar_dir_candidates, format_hex16, format_hex32, hash_hex64, is_graphics_stage,
+    json_escape, run_jobs_parallel, stage_name, JobOutcome, JobStage, PlannedJob, SidecarDirKind,
+    WarmerOptions,
 };
 
 const K_EMU_SPACE: u32 = 999;
@@ -553,6 +566,440 @@ pub fn emit_sample_root_signatures(dir: &Path) -> Result<String, String> {
 }
 
 // ---------------------------------------------------------------------------
+// Runtime/version info + Debug Layer / InfoQueue (hotfix v0.10.3 parity)
+// ---------------------------------------------------------------------------
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct VsFixedFileInfoPrefix {
+    signature: u32,
+    struct_version: u32,
+    file_version_ms: u32,
+    file_version_ls: u32,
+}
+
+type FnGetFileVersionInfoSizeW = unsafe extern "system" fn(*const u16, *mut u32) -> u32;
+type FnGetFileVersionInfoW = unsafe extern "system" fn(*const u16, u32, u32, *mut c_void) -> i32;
+type FnVerQueryValueW =
+    unsafe extern "system" fn(*const c_void, *const u16, *mut *mut c_void, *mut u32) -> i32;
+
+fn module_path_wide(module: HMODULE) -> Option<Vec<u16>> {
+    let mut cap = 1024usize;
+    let mut path_w = Vec::new();
+    while cap <= 32_768 {
+        path_w.resize(cap, 0u16);
+        // SAFETY: `module` is a valid module handle and `path_w` has `cap` writable UTF-16 code units.
+        let n = unsafe { GetModuleFileNameW(module, path_w.as_mut_ptr(), cap as u32) } as usize;
+        if n == 0 {
+            return None;
+        }
+        if n < cap - 1 || cap >= 32_768 {
+            path_w.truncate(n);
+            return Some(path_w);
+        }
+        cap *= 2;
+    }
+    None
+}
+
+fn version_module() -> Option<HMODULE> {
+    static MOD: OnceLock<usize> = OnceLock::new();
+    let raw = *MOD.get_or_init(|| {
+        let name: Vec<u16> = "version.dll\0".encode_utf16().collect();
+        // SAFETY: `name` is NUL-terminated UTF-16; `LoadLibraryExW` restricts search to System32.
+        let mut h = unsafe {
+            LoadLibraryExW(name.as_ptr(), ptr::null_mut(), LOAD_LIBRARY_SEARCH_SYSTEM32)
+        };
+        if h.is_null() {
+            // SAFETY: fallback load of `version.dll` by name (NUL-terminated UTF-16).
+            h = unsafe { LoadLibraryW(name.as_ptr()) };
+        }
+        h as usize
+    });
+    if raw == 0 {
+        None
+    } else {
+        Some(raw as HMODULE)
+    }
+}
+
+fn module_proc(module: HMODULE, name: &str) -> Option<*const c_void> {
+    let name_c: Vec<u8> = name.bytes().chain(std::iter::once(0)).collect();
+    // SAFETY: `module` is a valid loaded module handle and `name_c` is NUL-terminated ASCII.
+    let proc = unsafe { GetProcAddress(module, name_c.as_ptr()) }?;
+    Some(proc as *const c_void)
+}
+
+fn file_version_string(path_wide: &[u16]) -> String {
+    if path_wide.is_empty() {
+        return String::new();
+    }
+    let Some(ver) = version_module() else {
+        return String::new();
+    };
+    let Some(p_size) = module_proc(ver, "GetFileVersionInfoSizeW") else {
+        return String::new();
+    };
+    // SAFETY: export `GetFileVersionInfoSizeW` matches `FnGetFileVersionInfoSizeW`.
+    let fn_size: FnGetFileVersionInfoSizeW = unsafe { std::mem::transmute_copy(&p_size) };
+    let Some(p_get) = module_proc(ver, "GetFileVersionInfoW") else {
+        return String::new();
+    };
+    // SAFETY: export `GetFileVersionInfoW` matches `FnGetFileVersionInfoW`.
+    let fn_get: FnGetFileVersionInfoW = unsafe { std::mem::transmute_copy(&p_get) };
+    let Some(p_query) = module_proc(ver, "VerQueryValueW") else {
+        return String::new();
+    };
+    // SAFETY: export `VerQueryValueW` matches `FnVerQueryValueW`.
+    let fn_query: FnVerQueryValueW = unsafe { std::mem::transmute_copy(&p_query) };
+
+    let mut path_z = path_wide.to_vec();
+    if path_z.last() != Some(&0) {
+        path_z.push(0);
+    }
+    let mut dummy: u32 = 0;
+    // SAFETY: `path_z` is NUL-terminated UTF-16 and `dummy` is writable.
+    let sz = unsafe { fn_size(path_z.as_ptr(), &mut dummy) };
+    if sz == 0 {
+        return String::new();
+    }
+    let mut buf = vec![0u8; sz as usize];
+    // SAFETY: `buf` has exactly `sz` writable bytes and `path_z` is NUL-terminated UTF-16.
+    let ok = unsafe { fn_get(path_z.as_ptr(), 0, sz, buf.as_mut_ptr() as *mut c_void) };
+    if ok == 0 {
+        return String::new();
+    }
+    let root: Vec<u16> = "\\\0".encode_utf16().collect();
+    let mut fi: *mut c_void = ptr::null_mut();
+    let mut fi_len: u32 = 0;
+    // SAFETY: `buf` holds valid version-info data and `root` is NUL-terminated UTF-16.
+    let qok = unsafe {
+        fn_query(
+            buf.as_ptr() as *const c_void,
+            root.as_ptr(),
+            &mut fi,
+            &mut fi_len,
+        )
+    };
+    if qok == 0
+        || fi.is_null()
+        || (fi_len as usize) < size_of::<VsFixedFileInfoPrefix>()
+    {
+        return String::new();
+    }
+    // SAFETY: `fi` points to a VS_FIXEDFILEINFO and at least the leading 16 bytes are valid.
+    let info = unsafe { ptr::read_unaligned(fi as *const VsFixedFileInfoPrefix) };
+    let hi_ms = (info.file_version_ms >> 16) & 0xFFFF;
+    let lo_ms = info.file_version_ms & 0xFFFF;
+    let hi_ls = (info.file_version_ls >> 16) & 0xFFFF;
+    let lo_ls = info.file_version_ls & 0xFFFF;
+    format!("{hi_ms}.{lo_ms}.{hi_ls}.{lo_ls}")
+}
+
+/// Queries the currently loaded `D3D12Core.dll` path and file version
+/// (`a.b.c.d`). Mirrors C++ `QueryLoadedD3D12Core` with zero static imports
+/// (`version.dll` is loaded dynamically from System32).
+pub fn query_loaded_d3d12_core() -> (String, String) {
+    let name: Vec<u16> = "D3D12Core.dll\0".encode_utf16().collect();
+    // SAFETY: `name` is NUL-terminated UTF-16.
+    let core = unsafe { GetModuleHandleW(name.as_ptr()) };
+    if core.is_null() {
+        return (String::new(), String::new());
+    }
+    let Some(path_w) = module_path_wide(core) else {
+        return (String::new(), String::new());
+    };
+    if path_w.is_empty() {
+        return (String::new(), String::new());
+    }
+    let path = String::from_utf16_lossy(&path_w);
+    let version = file_version_string(&path_w);
+    (path, version)
+}
+
+fn append_status(status: &mut String, token: &str) {
+    if !status.is_empty() {
+        status.push_str("; ");
+    }
+    status.push_str(token);
+}
+
+fn severity_label(severity: u32) -> &'static str {
+    match severity {
+        D3D12_MESSAGE_SEVERITY_CORRUPTION => "CORRUPTION",
+        D3D12_MESSAGE_SEVERITY_ERROR => "ERROR",
+        D3D12_MESSAGE_SEVERITY_WARNING => "WARNING",
+        D3D12_MESSAGE_SEVERITY_INFO => "INFO",
+        D3D12_MESSAGE_SEVERITY_MESSAGE => "MESSAGE",
+        _ => "UNKNOWN",
+    }
+}
+
+fn log_debug_messages(messages: &[String]) {
+    for m in messages {
+        eprintln!("mesh_warmer[d3d12-debug] {m}");
+    }
+}
+
+struct DebugInner {
+    requested: bool,
+    layer_available: bool,
+    status: String,
+    debug: Option<ComPtr<ID3D12Debug>>,
+    info_queue: Option<ComPtr<ID3D12InfoQueue>>,
+    errors: u32,
+    warnings: u32,
+    messages: u32,
+}
+
+/// Thread-safe Debug Layer / `ID3D12InfoQueue` capture state shared across
+/// rayon worker threads (parity with C++ `DebugCapture`).
+pub struct DebugState {
+    inner: Mutex<DebugInner>,
+    collected: Mutex<Vec<String>>,
+}
+
+// SAFETY: all COM interface pointers (`ID3D12Debug`, `ID3D12InfoQueue`) and
+// counters live behind `inner: Mutex`, which serializes every call into the
+// non-thread-safe InfoQueue; `collected` is guarded by its own mutex. `ComPtr`
+// values are atomically reference-counted.
+unsafe impl Send for DebugState {}
+// SAFETY: interior mutability is fully protected by `Mutex`es, so shared
+// references from rayon workers cannot race on COM state or counters.
+unsafe impl Sync for DebugState {}
+
+impl DebugState {
+    pub fn new(requested: bool) -> Self {
+        Self {
+            inner: Mutex::new(DebugInner {
+                requested,
+                layer_available: false,
+                status: "not_requested".to_string(),
+                debug: None,
+                info_queue: None,
+                errors: 0,
+                warnings: 0,
+                messages: 0,
+            }),
+            collected: Mutex::new(Vec::new()),
+        }
+    }
+
+    pub fn init_debug_layer(&self, d3d: &RealD3D12, opts: &WarmerOptions) {
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        inner.requested = opts.d3d12_debug;
+        if !opts.d3d12_debug {
+            inner.status = "not_requested".to_string();
+            return;
+        }
+        let Some(get_debug) = d3d.get_debug_interface else {
+            inner.status = "d3d12_get_debug_interface_unavailable".to_string();
+            drop(inner);
+            if !opts.quiet {
+                eprintln!(
+                    "mesh_warmer: warning: D3D12 Debug Layer no disponible (export ausente); sin debug"
+                );
+            }
+            return;
+        };
+        let mut raw: *mut c_void = ptr::null_mut();
+        // SAFETY: `get_debug` resolved from System32\d3d12.dll and IID matches `ID3D12Debug`.
+        let hr = unsafe { get_debug(&IID_ID3D12_DEBUG, &mut raw) };
+        if hr < 0 || raw.is_null() {
+            let hex = format!("0x{}", format_hex32(hr as u32));
+            inner.status = format!("get_debug_interface_failed_{hex}");
+            drop(inner);
+            if !opts.quiet {
+                eprintln!(
+                    "mesh_warmer: warning: D3D12GetDebugInterface fallo {hex} (Debug Layer ausente o D3D12SDKLayers.dll incompatible); se continua sin debug"
+                );
+            }
+            return;
+        }
+        // SAFETY: `D3D12GetDebugInterface` succeeded with `IID_ID3D12Debug` and returned an owning pointer.
+        let Some(dbg) = (unsafe { ComPtr::from_raw(raw as *mut ID3D12Debug) }) else {
+            inner.status = format!("get_debug_interface_failed_0x{}", format_hex32(hr as u32));
+            drop(inner);
+            return;
+        };
+        // SAFETY: `dbg` is a valid live `ID3D12Debug`; slot 3 is `EnableDebugLayer`.
+        unsafe {
+            ((*(*dbg.as_ptr()).vtbl).enable_debug_layer)(dbg.as_ptr());
+        }
+        inner.debug = Some(dbg);
+        inner.layer_available = true;
+        inner.status = "enabled".to_string();
+    }
+
+    pub fn attach_info_queue(&self, dev: &ComPtr<ID3D12Device>, opts: &WarmerOptions) {
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if !inner.layer_available || inner.info_queue.is_some() {
+            return;
+        }
+        // SAFETY: IID matches `ID3D12InfoQueue` and `dev` is a live device.
+        match unsafe { dev.query_interface::<ID3D12InfoQueue>(&IID_ID3D12_INFO_QUEUE) } {
+            Ok(iq) => {
+                inner.info_queue = Some(iq);
+                append_status(&mut inner.status, "infoqueue_attached");
+            }
+            Err(hr) => {
+                inner.layer_available = false;
+                let hex = format!("0x{}", format_hex32(hr as u32));
+                append_status(&mut inner.status, &format!("infoqueue_failed_{hex}"));
+                drop(inner);
+                if !opts.quiet {
+                    eprintln!("mesh_warmer: warning: ID3D12InfoQueue no disponible ({hex})");
+                }
+            }
+        }
+    }
+
+    pub fn layer_available(&self) -> bool {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .layer_available
+    }
+
+    pub fn has_info_queue(&self) -> bool {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .info_queue
+            .is_some()
+    }
+
+    pub fn status(&self) -> String {
+        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        inner.status.clone()
+    }
+
+    pub fn snapshot(&self) -> (bool, bool, String) {
+        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        (
+            inner.requested,
+            inner.layer_available,
+            inner.status.clone(),
+        )
+    }
+
+    pub fn counters(&self) -> (u32, u32, u32) {
+        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        (inner.errors, inner.warnings, inner.messages)
+    }
+
+    /// Captures up to 256 stored InfoQueue messages, counts severities and
+    /// optionally clears the queue. No locks are held while the caller logs.
+    pub fn capture_debug_messages(&self, context: Option<&str>, clear: bool) -> Vec<String> {
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let mut out = Vec::new();
+        let Some(q) = inner.info_queue.as_ref() else {
+            return out;
+        };
+        let qp = q.as_ptr();
+        // SAFETY: `qp` is a live `ID3D12InfoQueue`; slot 8 is `GetNumStoredMessages`.
+        let count = unsafe { ((*(*qp).vtbl).get_num_stored_messages)(qp) };
+        let limit = count.min(256);
+        for i in 0..limit {
+            let mut len: usize = 0;
+            // SAFETY: `qp` is live; null buffer queries the required byte length at slot 5.
+            let hr = unsafe { ((*(*qp).vtbl).get_message)(qp, i, ptr::null_mut(), &mut len) };
+            if hr < 0 || len == 0 {
+                continue;
+            }
+            // Use u64 words so the buffer is 8-byte aligned for `D3D12_MESSAGE`.
+            let mut buf: Vec<u64> = vec![0u64; len.div_ceil(8)];
+            // SAFETY: `buf` is 8-byte aligned with at least `len` bytes and `qp` is live.
+            let hr = unsafe {
+                ((*(*qp).vtbl).get_message)(
+                    qp,
+                    i,
+                    buf.as_mut_ptr() as *mut D3D12Message,
+                    &mut len,
+                )
+            };
+            if hr < 0 {
+                continue;
+            }
+            // SAFETY: `GetMessage` wrote a `D3D12_MESSAGE` at the start of `buf`.
+            let msg = unsafe { ptr::read(buf.as_ptr() as *const D3D12Message) };
+            inner.messages += 1;
+            if msg.severity <= D3D12_MESSAGE_SEVERITY_ERROR {
+                inner.errors += 1;
+            } else if msg.severity == D3D12_MESSAGE_SEVERITY_WARNING {
+                inner.warnings += 1;
+            }
+            let max_bytes = buf.len() * 8;
+            let base = buf.as_ptr() as usize;
+            let p = msg.p_description as usize;
+            let mut desc = String::new();
+            if !msg.p_description.is_null() && msg.description_byte_length > 0 && p >= base {
+                let off = p - base;
+                if off < max_bytes {
+                    let dlen = msg.description_byte_length.min(max_bytes - off);
+                    // SAFETY: `p_description` lies inside `buf` and `dlen` bytes are in bounds.
+                    let bytes =
+                        unsafe { std::slice::from_raw_parts(msg.p_description as *const u8, dlen) };
+                    let s = String::from_utf8_lossy(bytes);
+                    desc = s
+                        .trim_end_matches(['\0', '\r', '\n'])
+                        .to_string();
+                }
+            }
+            let mut line = format!(
+                "severity={} id={} desc={}",
+                severity_label(msg.severity),
+                msg.id,
+                desc
+            );
+            if let Some(ctx) = context {
+                if !ctx.is_empty() {
+                    line = format!("{ctx}: {line}");
+                }
+            }
+            out.push(line);
+        }
+        if clear {
+            // SAFETY: `qp` is live; slot 4 is `ClearStoredMessages`.
+            unsafe {
+                ((*(*qp).vtbl).clear_stored_messages)(qp);
+            }
+        }
+        out
+    }
+
+    pub fn append_collected(&self, messages: &[String]) {
+        if messages.is_empty() {
+            return;
+        }
+        let mut collected = self.collected.lock().unwrap_or_else(|e| e.into_inner());
+        if collected.len() >= 256 {
+            return;
+        }
+        let room = 256 - collected.len();
+        collected.extend(messages.iter().take(room).cloned());
+    }
+
+    pub fn collected_messages(&self) -> Vec<String> {
+        self.collected
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    /// Captures and clears InfoQueue messages after a PSO failure, logs them
+    /// with the `mesh_warmer[d3d12-debug]` prefix and accumulates them (cap 256).
+    pub fn record_failure(&self, context: &str) {
+        let messages = self.capture_debug_messages(Some(context), true);
+        if messages.is_empty() {
+            return;
+        }
+        log_debug_messages(&messages);
+        self.append_collected(&messages);
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Device creation & runtime identity (`pso_cache_identity.h` parity)
 // ---------------------------------------------------------------------------
 
@@ -563,21 +1010,7 @@ fn core_module_fingerprint() -> Option<u64> {
     if mod_h.is_null() {
         return None;
     }
-    let mut cap = 1024usize;
-    let mut path_w = Vec::new();
-    while cap <= 32_768 {
-        path_w.resize(cap, 0u16);
-        // SAFETY: `mod_h` is valid and `path_w` has length `cap`.
-        let n = unsafe { GetModuleFileNameW(mod_h, path_w.as_mut_ptr(), cap as u32) } as usize;
-        if n == 0 {
-            return None;
-        }
-        if n < cap - 1 || cap >= 32_768 {
-            path_w.truncate(n);
-            break;
-        }
-        cap *= 2;
-    }
+    let path_w = module_path_wide(mod_h)?;
     if path_w.is_empty() {
         return None;
     }
@@ -681,43 +1114,82 @@ pub fn query_pso_cache_identity(
     Ok((adapter_luid, driver_version, adapter_name))
 }
 
+fn try_set_sdk_version(d3d: &RealD3D12, opts: &WarmerOptions) {
+    if opts.sdk_version == 0 && opts.sdk_path.is_empty() {
+        return;
+    }
+    let Some(get_iface) = d3d.get_interface else {
+        append_agility_diagnostic("SetSDKVersion=get_interface_failed");
+        return;
+    };
+    let mut cfg_raw: *mut c_void = ptr::null_mut();
+    // SAFETY: `get_iface` resolved from System32\d3d12.dll; GUIDs match `ID3D12SDKConfiguration`.
+    let hr = unsafe {
+        get_iface(
+            &CLSID_D3D12_SDK_CONFIGURATION,
+            &IID_ID3D12_SDK_CONFIGURATION,
+            &mut cfg_raw,
+        )
+    };
+    if hr < 0 || cfg_raw.is_null() {
+        append_agility_diagnostic("SetSDKVersion=get_interface_failed");
+        return;
+    }
+    // SAFETY: `D3D12GetInterface` returned an owning `ID3D12SDKConfiguration`.
+    let Some(cfg) = (unsafe { ComPtr::from_raw(cfg_raw as *mut ID3D12SDKConfiguration) }) else {
+        append_agility_diagnostic("SetSDKVersion=get_interface_failed");
+        return;
+    };
+    let path = if opts.sdk_path.is_empty() {
+        ".\\D3D12\\"
+    } else {
+        opts.sdk_path.as_str()
+    };
+    let ver = if opts.sdk_version != 0 {
+        opts.sdk_version
+    } else {
+        618
+    };
+    let path_c = match CString::new(path) {
+        Ok(c) => c,
+        Err(_) => {
+            append_agility_diagnostic("SetSDKVersion=exception");
+            return;
+        }
+    };
+    // SAFETY: `cfg` is valid and `path_c` is a NUL-terminated ASCII path.
+    let shr = unsafe {
+        ((*(*cfg.as_ptr()).vtbl).set_sdk_version)(
+            cfg.as_ptr(),
+            ver,
+            path_c.as_ptr() as *const u8,
+        )
+    };
+    if shr >= 0 {
+        append_agility_diagnostic("SetSDKVersion=ok");
+    } else {
+        let hex = format!("0x{}", format_hex32(shr as u32));
+        append_agility_diagnostic(&format!("SetSDKVersion={hex}"));
+        if !opts.quiet {
+            eprintln!(
+                "mesh_warmer: warning: SetSDKVersion hr={hex}; se usa el export D3D12SDKVersion/Path del exe"
+            );
+        }
+    }
+}
+
 pub fn create_hidden_device(
     d3d: &RealD3D12,
-    sdk_version: u32,
-    sdk_path: &str,
+    opts: &WarmerOptions,
+    debug: &DebugState,
 ) -> Result<ComPtr<ID3D12Device>, String> {
     let create = d3d
         .create_device
         .ok_or_else(|| "D3D12CreateDevice unavailable (System32 d3d12.dll)".to_string())?;
 
-    if sdk_version != 0 || !sdk_path.is_empty() {
-        if let Some(get_iface) = d3d.get_interface {
-            let mut cfg_raw: *mut c_void = ptr::null_mut();
-            // SAFETY: `get_iface` resolved from System32\d3d12.dll; GUIDs match `ID3D12SDKConfiguration`.
-            let hr = unsafe {
-                get_iface(
-                    &CLSID_D3D12_SDK_CONFIGURATION,
-                    &IID_ID3D12_SDK_CONFIGURATION,
-                    &mut cfg_raw,
-                )
-            };
-            if hr >= 0 && !cfg_raw.is_null() {
-                // SAFETY: `D3D12GetInterface` returned an owning `ID3D12SDKConfiguration`.
-                if let Some(cfg) = unsafe { ComPtr::from_raw(cfg_raw as *mut ID3D12SDKConfiguration) }
-                {
-                    let p = if sdk_path.is_empty() {
-                        ".\\D3D12\\\0".to_string()
-                    } else {
-                        format!("{sdk_path}\0")
-                    };
-                    // SAFETY: `cfg` is valid and `p` is NUL-terminated UTF-8/ASCII.
-                    let _ = unsafe {
-                        ((*(*cfg.as_ptr()).vtbl).set_sdk_version)(cfg.as_ptr(), sdk_version, p.as_ptr())
-                    };
-                }
-            }
-        }
-    }
+    // SetSDKVersion remains only an override/diagnostic; exports are primary.
+    try_set_sdk_version(d3d, opts);
+    debug.init_debug_layer(d3d, opts);
 
     let mut last_hr = E_FAIL;
     for fl in [
@@ -731,6 +1203,7 @@ pub fn create_hidden_device(
         if hr >= 0 && !raw.is_null() {
             // SAFETY: `D3D12CreateDevice` succeeded and returned an owning `ID3D12Device`.
             if let Some(dev) = unsafe { ComPtr::from_raw(raw as *mut ID3D12Device) } {
+                debug.attach_info_queue(&dev, opts);
                 return Ok(dev);
             }
         }
@@ -1085,8 +1558,29 @@ pub struct D3DWarmResult {
     pub pipeline_lib_entries: u32,
     pub pipeline_lib_bytes: u64,
     pub pipeline_lib_error: String,
+    pub d3d12_core_path: String,
+    pub d3d12_core_version: String,
+    pub d3d12_debug: bool,
+    pub d3d12_debug_layer: bool,
+    pub d3d12_debug_status: String,
+    pub d3d12_debug_messages: Vec<String>,
+    pub d3d12_infoqueue_errors: u32,
+    pub d3d12_infoqueue_warnings: u32,
+    pub d3d12_infoqueue_messages: u32,
+    pub d3d12_sdk_status: String,
     pub outcomes: Vec<JobOutcome>,
     pub scheduler_time_ms: u64,
+}
+
+fn fill_runtime_diagnostics(res: &mut D3DWarmResult, debug: &DebugState) {
+    res.d3d12_sdk_status = get_agility_sdk_status().status;
+    let (path, version) = query_loaded_d3d12_core();
+    res.d3d12_core_path = path;
+    res.d3d12_core_version = version;
+    let (requested, layer, status) = debug.snapshot();
+    res.d3d12_debug = requested;
+    res.d3d12_debug_layer = layer;
+    res.d3d12_debug_status = status;
 }
 
 fn pso_stage_for_job(s: JobStage) -> PsoStage {
@@ -1146,24 +1640,28 @@ pub fn run_d3d12_warm(
         ..D3DWarmResult::default()
     };
 
+    let debug = DebugState::new(opts.d3d12_debug);
     let d3d = match RealD3D12::load(ptr::null_mut()) {
         Ok(d) => d,
         Err(e) => {
             res.fatal = true;
             res.fatal_error = e.to_string();
+            fill_runtime_diagnostics(&mut res, &debug);
             return res;
         }
     };
     let dxgi = RealDxgi::load().ok();
 
-    let dev = match create_hidden_device(&d3d, opts.sdk_version, &opts.sdk_path) {
+    let dev = match create_hidden_device(&d3d, opts, &debug) {
         Ok(d) => d,
         Err(e) => {
             res.fatal = true;
             res.fatal_error = e;
+            fill_runtime_diagnostics(&mut res, &debug);
             return res;
         }
     };
+    fill_runtime_diagnostics(&mut res, &debug);
     // SAFETY: IIDs match `ID3D12Device1`, `ID3D12Device2`, and `ID3D12Device6`.
     let dev1 = unsafe { dev.query_interface::<ID3D12Device1>(&IID_ID3D12_DEVICE1) }.ok();
     // SAFETY: same.
@@ -1356,6 +1854,7 @@ pub fn run_d3d12_warm(
 
     let dev_ref = &dev;
     let dev2_ref = dev2.as_ref();
+    let debug_ref = &debug;
     let (outcomes, scheduler_ms) = run_jobs_parallel(jobs, threads, |job| {
         let mut o = JobOutcome::default();
         if job.bundle_index >= artifacts.len() {
@@ -1536,6 +2035,13 @@ pub fn run_d3d12_warm(
                         guard.push(p);
                     }
                 }
+            } else {
+                debug_ref.record_failure(&format!(
+                    "stage={} layout_hash={} reason={}",
+                    stage_name(job.stage),
+                    hash_hex64(job.layout_hash),
+                    o.reason
+                ));
             }
             return o;
         }
@@ -1589,11 +2095,33 @@ pub fn run_d3d12_warm(
             o.hresult = hr;
             o.reason = "create_compute_pso_failed".to_string();
         }
+        if !o.ok {
+            debug_ref.record_failure(&format!(
+                "stage={} layout_hash={} reason={} hr=0x{}",
+                stage_name(job.stage),
+                hash_hex64(job.layout_hash),
+                o.reason,
+                format_hex32(o.hresult as u32)
+            ));
+        }
         o
     });
 
     res.outcomes = outcomes;
     res.scheduler_time_ms = scheduler_ms;
+    {
+        let remaining = debug.capture_debug_messages(None, false);
+        debug.append_collected(&remaining);
+        res.d3d12_debug_messages = debug.collected_messages();
+        let (requested, layer, status) = debug.snapshot();
+        res.d3d12_debug = requested;
+        res.d3d12_debug_layer = layer;
+        res.d3d12_debug_status = status;
+        let (errors, warnings, messages) = debug.counters();
+        res.d3d12_infoqueue_errors = errors;
+        res.d3d12_infoqueue_warnings = warnings;
+        res.d3d12_infoqueue_messages = messages;
+    }
     res.commit_status = commit_driver_cache(dev6.as_ref(), opts.commit_timeout_ms);
 
     // Persist `pso_cache.bin` v2 atomically (merging matching identity entries).
@@ -1741,4 +2269,198 @@ pub fn run_d3d12_warm(
     drop(dev1);
     drop(dev);
     res
+}
+
+// ---------------------------------------------------------------------------
+// Internal opt-in smoke mode: `--d3d12-debug-smoke` (hotfix v0.10.3 parity)
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Debug, Default)]
+pub struct D3DSmokeResult {
+    pub skipped: bool,
+    pub ok: bool,
+    pub skip_reason: String,
+    pub error: String,
+    pub adapter: String,
+    pub debug_requested: bool,
+    pub debug_layer_available: bool,
+    pub debug_status: String,
+    pub debug_messages: Vec<String>,
+    pub info_queue_errors: u32,
+    pub info_queue_warnings: u32,
+    pub info_queue_messages: u32,
+    pub core_path: String,
+    pub core_version: String,
+    pub sdk_status: String,
+}
+
+fn finish_smoke_debug(debug: &DebugState, out: &mut D3DSmokeResult) {
+    let remaining = debug.capture_debug_messages(None, false);
+    debug.append_collected(&remaining);
+    out.debug_messages = debug.collected_messages();
+    let (requested, layer, status) = debug.snapshot();
+    out.debug_requested = requested;
+    out.debug_layer_available = layer;
+    out.debug_status = status;
+    let (errors, warnings, messages) = debug.counters();
+    out.info_queue_errors = errors;
+    out.info_queue_warnings = warnings;
+    out.info_queue_messages = messages;
+}
+
+fn fill_smoke_runtime(debug: &DebugState, out: &mut D3DSmokeResult) {
+    out.sdk_status = get_agility_sdk_status().status;
+    let (path, version) = query_loaded_d3d12_core();
+    out.core_path = path;
+    out.core_version = version;
+    let (requested, layer, status) = debug.snapshot();
+    out.debug_requested = requested;
+    out.debug_layer_available = layer;
+    out.debug_status = status;
+}
+
+/// Runs the internal D3D12 Debug Layer smoke test: hidden device (Agility if
+/// configured), minimal root signature and a trivial compute PSO compiled from
+/// HLSL, asserting 0 InfoQueue errors. Mirrors C++ `RunD3D12DebugSmoke`.
+pub fn run_d3d12_debug_smoke(opts: &WarmerOptions, _exe_dir: &str) -> D3DSmokeResult {
+    let mut out = D3DSmokeResult::default();
+    let status = get_agility_sdk_status();
+    out.sdk_status = status.status.clone();
+    if status.requested && !status.core_present {
+        out.skipped = true;
+        out.skip_reason = "agility_core_missing".to_string();
+        return out;
+    }
+
+    let d3d = match RealD3D12::load(ptr::null_mut()) {
+        Ok(d) => d,
+        Err(e) => {
+            out.skipped = true;
+            out.skip_reason = format!("device_unavailable: {e}");
+            out.sdk_status = get_agility_sdk_status().status;
+            let (path, version) = query_loaded_d3d12_core();
+            out.core_path = path;
+            out.core_version = version;
+            return out;
+        }
+    };
+
+    let debug = DebugState::new(opts.d3d12_debug);
+    let dev = match create_hidden_device(&d3d, opts, &debug) {
+        Ok(d) => d,
+        Err(derr) => {
+            out.skipped = true;
+            out.skip_reason = format!("device_unavailable: {derr}");
+            fill_smoke_runtime(&debug, &mut out);
+            return out;
+        }
+    };
+
+    if let Ok(dxgi) = RealDxgi::load() {
+        if let Ok((_, _, name)) = query_pso_cache_identity(&dev, &dxgi) {
+            out.adapter = name;
+        }
+    }
+    fill_smoke_runtime(&debug, &mut out);
+
+    if opts.d3d12_debug && !debug.layer_available() {
+        out.skipped = true;
+        out.skip_reason = format!("debug_layer_unavailable: {}", debug.status());
+        finish_smoke_debug(&debug, &mut out);
+        return out;
+    }
+
+    let cs = match DxcSession::discover() {
+        Ok(session) => {
+            match session.compile_hlsl("[numthreads(1,1,1)]\nvoid main() {}\n", "cs_6_0", "main") {
+                Ok(bytes) if !bytes.is_empty() => bytes,
+                Ok(_) => {
+                    out.skipped = true;
+                    out.skip_reason = "dxc_unavailable: empty bytecode".to_string();
+                    finish_smoke_debug(&debug, &mut out);
+                    return out;
+                }
+                Err(e) => {
+                    out.skipped = true;
+                    out.skip_reason = format!("dxc_unavailable: {e}");
+                    finish_smoke_debug(&debug, &mut out);
+                    return out;
+                }
+            }
+        }
+        Err(e) => {
+            out.skipped = true;
+            out.skip_reason = format!("dxc_unavailable: {e}");
+            finish_smoke_debug(&debug, &mut out);
+            return out;
+        }
+    };
+
+    let minimal_blob = match serialize_minimal_rs(&d3d) {
+        Ok(b) => b,
+        Err(rerr) => {
+            out.error = format!("minimal_root_signature_failed: {rerr}");
+            finish_smoke_debug(&debug, &mut out);
+            return out;
+        }
+    };
+    let rs = match create_root_signature(&dev, &minimal_blob) {
+        Ok(r) => r,
+        Err(hr) => {
+            out.error = format!(
+                "create_root_signature_failed_0x{}",
+                format_hex32(hr as u32)
+            );
+            finish_smoke_debug(&debug, &mut out);
+            return out;
+        }
+    };
+
+    let desc = D3D12ComputePipelineStateDesc {
+        p_root_signature: rs.as_ptr() as *mut c_void,
+        cs: D3D12ShaderBytecode {
+            p_shader_bytecode: cs.as_ptr() as *const c_void,
+            bytecode_length: cs.len(),
+        },
+        node_mask: 0,
+        cached_pso: D3D12CachedPipelineState {
+            p_cached_blob: ptr::null(),
+            cached_blob_size_in_bytes: 0,
+        },
+        flags: D3D12_PIPELINE_STATE_FLAG_NONE,
+    };
+    let mut pso_raw: *mut c_void = ptr::null_mut();
+    // SAFETY: `dev`, `desc`, `rs`, and `cs` remain live during the call; IID matches `ID3D12PipelineState`.
+    let hr = unsafe {
+        ((*(*dev.as_ptr()).vtbl).create_compute_pipeline_state)(
+            dev.as_ptr(),
+            &desc as *const _ as *const c_void,
+            &IID_ID3D12_PIPELINE_STATE,
+            &mut pso_raw,
+        )
+    };
+    // SAFETY: `pso_raw` is an owning pointer returned by `CreateComputePipelineState` (or null).
+    let pso = unsafe { ComPtr::from_raw(pso_raw as *mut ID3D12PipelineState) };
+    if hr < 0 || pso.is_none() {
+        out.error = format!(
+            "create_compute_pso_failed_0x{}",
+            format_hex32(hr as u32)
+        );
+        drop(pso);
+    } else {
+        out.ok = true;
+        drop(pso);
+    }
+    drop(rs);
+    finish_smoke_debug(&debug, &mut out);
+    if debug.has_info_queue() && out.info_queue_errors > 0 {
+        out.ok = false;
+        if out.error.is_empty() {
+            out.error = "infoqueue_errors".to_string();
+        }
+    }
+    if !out.ok && !out.debug_messages.is_empty() {
+        log_debug_messages(&out.debug_messages);
+    }
+    out
 }

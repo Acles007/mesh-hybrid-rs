@@ -3,7 +3,7 @@
 //! No static imports are declared here; these mirror Windows SDK `10.0.26100.0`
 //! definitions verbatim for use in COM vtable signatures.
 
-use core::ffi::c_void;
+use core::ffi::{c_char, c_void};
 use windows_sys::core::HRESULT;
 
 pub const S_OK: HRESULT = 0;
@@ -37,6 +37,27 @@ pub const D3D12_FEATURE_MESH_SHADER_TIER_SENTINEL: D3D12Feature = 0x4D53_4854;
 pub type D3D12MeshShaderTier = u32;
 pub const D3D12_MESH_SHADER_TIER_NOT_SUPPORTED: D3D12MeshShaderTier = 0;
 pub const D3D12_MESH_SHADER_TIER_1: D3D12MeshShaderTier = 10;
+
+// Debug layer / info queue (`d3d12sdklayers.h`)
+pub type D3D12MessageCategory = u32;
+pub type D3D12MessageSeverity = u32;
+pub type D3D12MessageId = u32;
+pub const D3D12_MESSAGE_SEVERITY_CORRUPTION: D3D12MessageSeverity = 0;
+pub const D3D12_MESSAGE_SEVERITY_ERROR: D3D12MessageSeverity = 1;
+pub const D3D12_MESSAGE_SEVERITY_WARNING: D3D12MessageSeverity = 2;
+pub const D3D12_MESSAGE_SEVERITY_INFO: D3D12MessageSeverity = 3;
+pub const D3D12_MESSAGE_SEVERITY_MESSAGE: D3D12MessageSeverity = 4;
+
+/// `D3D12_MESSAGE` from `d3d12sdklayers.h` (MSVC x64: size 32).
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct D3D12Message {
+    pub category: D3D12MessageCategory,
+    pub severity: D3D12MessageSeverity,
+    pub id: D3D12MessageId,
+    pub p_description: *const c_char,
+    pub description_byte_length: usize,
+}
 
 pub type D3D12CommandListType = u32;
 pub const D3D12_COMMAND_LIST_TYPE_DIRECT: D3D12CommandListType = 0;
@@ -156,6 +177,58 @@ pub const DXGI_FORMAT_UNKNOWN: u32 = 0;
 pub const DXGI_FORMAT_R8G8B8A8_UNORM: u32 = 28;
 pub const DXGI_FORMAT_R32_UINT: u32 = 42;
 pub const DXGI_FORMAT_R16_UINT: u32 = 57;
+
+// DXGI swap chain (`dxgi1_2.h`, SDK 10.0.26100.0)
+pub type DxgiUsage = u32;
+pub const DXGI_USAGE_RENDER_TARGET_OUTPUT: DxgiUsage = 0x20;
+pub type DxgiScaling = u32;
+pub const DXGI_SCALING_STRETCH: DxgiScaling = 0;
+pub type DxgiSwapEffect = u32;
+pub const DXGI_SWAP_EFFECT_FLIP_DISCARD: DxgiSwapEffect = 4;
+pub type DxgiAlphaMode = u32;
+pub const DXGI_ALPHA_MODE_UNSPECIFIED: DxgiAlphaMode = 0;
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DxgiRational {
+    pub numerator: u32,
+    pub denominator: u32,
+}
+
+/// `DXGI_SWAP_CHAIN_DESC1` (MSVC x64: size 48).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DxgiSwapChainDesc1 {
+    pub width: u32,
+    pub height: u32,
+    pub format: DxgiFormat,
+    pub stereo: i32,
+    pub sample_desc: DxgiSampleDesc,
+    pub buffer_usage: DxgiUsage,
+    pub buffer_count: u32,
+    pub scaling: DxgiScaling,
+    pub swap_effect: DxgiSwapEffect,
+    pub alpha_mode: DxgiAlphaMode,
+    pub flags: u32,
+}
+
+/// Alias matching the Windows SDK C name.
+#[allow(non_camel_case_types)]
+pub type DXGI_SWAP_CHAIN_DESC1 = DxgiSwapChainDesc1;
+
+/// `DXGI_SWAP_CHAIN_FULLSCREEN_DESC` (MSVC x64: size 20).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DxgiSwapChainFullscreenDesc {
+    pub refresh_rate: DxgiRational,
+    pub scanline_ordering: u32,
+    pub scaling: u32,
+    pub windowed: i32,
+}
+
+/// Alias matching the Windows SDK C name.
+#[allow(non_camel_case_types)]
+pub type DXGI_SWAP_CHAIN_FULLSCREEN_DESC = DxgiSwapChainFullscreenDesc;
 
 pub type D3D12PipelineStateFlags = u32;
 pub const D3D12_PIPELINE_STATE_FLAG_NONE: D3D12PipelineStateFlags = 0;
@@ -1097,6 +1170,42 @@ mod tests {
         assert_eq!(offset_of!(D3D12DepthStencilDesc, back_face), 36);
         assert_eq!(size_of::<D3D12RtFormatArray>(), 36);
         assert_eq!(size_of::<DxgiSampleDesc>(), 8);
+        assert_eq!(size_of::<D3D12Message>(), 32);
+        assert_eq!(offset_of!(D3D12Message, category), 0);
+        assert_eq!(offset_of!(D3D12Message, severity), 4);
+        assert_eq!(offset_of!(D3D12Message, id), 8);
+        assert_eq!(offset_of!(D3D12Message, p_description), 16);
+        assert_eq!(offset_of!(D3D12Message, description_byte_length), 24);
+        assert_eq!(D3D12_MESSAGE_SEVERITY_CORRUPTION, 0);
+        assert_eq!(D3D12_MESSAGE_SEVERITY_ERROR, 1);
+        assert_eq!(D3D12_MESSAGE_SEVERITY_WARNING, 2);
+        assert_eq!(D3D12_MESSAGE_SEVERITY_INFO, 3);
+        assert_eq!(D3D12_MESSAGE_SEVERITY_MESSAGE, 4);
+        assert_eq!(size_of::<DxgiRational>(), 8);
+        assert_eq!(size_of::<DXGI_SWAP_CHAIN_DESC1>(), 48);
+        assert_eq!(offset_of!(DXGI_SWAP_CHAIN_DESC1, width), 0);
+        assert_eq!(offset_of!(DXGI_SWAP_CHAIN_DESC1, height), 4);
+        assert_eq!(offset_of!(DXGI_SWAP_CHAIN_DESC1, format), 8);
+        assert_eq!(offset_of!(DXGI_SWAP_CHAIN_DESC1, stereo), 12);
+        assert_eq!(offset_of!(DXGI_SWAP_CHAIN_DESC1, sample_desc), 16);
+        assert_eq!(offset_of!(DXGI_SWAP_CHAIN_DESC1, buffer_usage), 24);
+        assert_eq!(offset_of!(DXGI_SWAP_CHAIN_DESC1, buffer_count), 28);
+        assert_eq!(offset_of!(DXGI_SWAP_CHAIN_DESC1, scaling), 32);
+        assert_eq!(offset_of!(DXGI_SWAP_CHAIN_DESC1, swap_effect), 36);
+        assert_eq!(offset_of!(DXGI_SWAP_CHAIN_DESC1, alpha_mode), 40);
+        assert_eq!(offset_of!(DXGI_SWAP_CHAIN_DESC1, flags), 44);
+        assert_eq!(size_of::<DXGI_SWAP_CHAIN_FULLSCREEN_DESC>(), 20);
+        assert_eq!(offset_of!(DXGI_SWAP_CHAIN_FULLSCREEN_DESC, refresh_rate), 0);
+        assert_eq!(
+            offset_of!(DXGI_SWAP_CHAIN_FULLSCREEN_DESC, scanline_ordering),
+            8
+        );
+        assert_eq!(offset_of!(DXGI_SWAP_CHAIN_FULLSCREEN_DESC, scaling), 12);
+        assert_eq!(offset_of!(DXGI_SWAP_CHAIN_FULLSCREEN_DESC, windowed), 16);
+        assert_eq!(DXGI_USAGE_RENDER_TARGET_OUTPUT, 0x20);
+        assert_eq!(DXGI_SWAP_EFFECT_FLIP_DISCARD, 4);
+        assert_eq!(DXGI_SCALING_STRETCH, 0);
+        assert_eq!(DXGI_ALPHA_MODE_UNSPECIFIED, 0);
         assert_eq!(size_of::<DxgiAdapterDesc>(), 304);
         assert_eq!(offset_of!(DxgiAdapterDesc, vendor_id), 256);
         assert_eq!(offset_of!(DxgiAdapterDesc, dedicated_video_memory), 272);

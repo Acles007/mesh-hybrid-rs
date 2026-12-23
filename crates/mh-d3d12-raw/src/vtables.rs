@@ -17,11 +17,12 @@ use crate::types::{
     D3D12CommandQueueDesc, D3D12CommandSignatureDesc, D3D12CpuDescriptorHandle,
     D3D12DescriptorHeapDesc, D3D12DescriptorHeapType, D3D12Feature, D3D12FenceFlags,
     D3D12GpuDescriptorHandle, D3D12GpuVirtualAddress, D3D12HeapDesc, D3D12HeapFlags,
-    D3D12HeapProperties, D3D12IndexBufferView, D3D12MeasurementsAction,
+    D3D12HeapProperties, D3D12IndexBufferView, D3D12MeasurementsAction, D3D12Message,
     D3D12PipelineStateStreamDesc, D3D12PrimitiveTopology, D3D12QueryHeapDesc, D3D12QueryType,
     D3D12Range, D3D12Rect, D3D12ResourceDesc, D3D12ResourceDesc1, D3D12ResourceStates,
     D3D12VertexBufferView, D3D12VersionedRootSignatureDesc, D3DFeatureLevel,
-    D3DRootSignatureVersion, DxgiAdapterDesc, Luid,
+    D3DRootSignatureVersion, DxgiAdapterDesc, DxgiSwapChainDesc1, DxgiSwapChainFullscreenDesc,
+    Luid,
 };
 
 // ---------------------------------------------------------------------------
@@ -40,6 +41,8 @@ macro_rules! com_iface {
 
 com_iface!(IUnknown, IUnknownVtbl);
 com_iface!(ID3DBlob, ID3DBlobVtbl);
+com_iface!(ID3D12Debug, ID3D12DebugVtbl);
+com_iface!(ID3D12InfoQueue, ID3D12InfoQueueVtbl);
 com_iface!(ID3D12Object, ID3D12ObjectVtbl);
 com_iface!(ID3D12DeviceChild, ID3D12DeviceChildVtbl);
 com_iface!(ID3D12Pageable, ID3D12PageableVtbl);
@@ -49,6 +52,7 @@ com_iface!(ID3D12Resource, ID3D12ResourceVtbl);
 com_iface!(ID3D12Heap, ID3D12HeapVtbl);
 com_iface!(ID3D12DescriptorHeap, ID3D12DescriptorHeapVtbl);
 com_iface!(ID3D12CommandSignature, ID3D12CommandSignatureVtbl);
+com_iface!(ID3D12CommandAllocator, ID3D12CommandAllocatorVtbl);
 com_iface!(ID3D12Fence, ID3D12FenceVtbl);
 com_iface!(ID3D12QueryHeap, ID3D12PageableVtbl);
 com_iface!(
@@ -108,6 +112,64 @@ pub struct ID3DBlobVtbl {
     pub base: IUnknownVtbl,
     pub get_buffer_pointer: unsafe extern "system" fn(this: *mut ID3DBlob) -> *mut c_void,
     pub get_buffer_size: unsafe extern "system" fn(this: *mut ID3DBlob) -> usize,
+}
+
+// ---------------------------------------------------------------------------
+// ID3D12Debug (4) & ID3D12InfoQueue (38) (`d3d12sdklayers.h`)
+// ---------------------------------------------------------------------------
+#[repr(C)]
+pub struct ID3D12DebugVtbl {
+    pub base: IUnknownVtbl, // 0..2
+    pub enable_debug_layer: unsafe extern "system" fn(this: *mut ID3D12Debug), // 3
+}
+
+#[repr(C)]
+pub struct ID3D12InfoQueueVtbl {
+    pub base: IUnknownVtbl, // 0..2
+    pub set_message_count_limit: OpaqueSlot, // 3
+    pub clear_stored_messages: unsafe extern "system" fn(this: *mut ID3D12InfoQueue), // 4
+    pub get_message: unsafe extern "system" fn(
+        this: *mut ID3D12InfoQueue,
+        message_index: u64,
+        p_message: *mut D3D12Message,
+        p_message_byte_length: *mut usize,
+    ) -> HRESULT, // 5
+    pub get_num_messages_allowed_by_storage_filter:
+        unsafe extern "system" fn(this: *mut ID3D12InfoQueue) -> u64, // 6
+    pub get_num_messages_denied_by_storage_filter:
+        unsafe extern "system" fn(this: *mut ID3D12InfoQueue) -> u64, // 7
+    pub get_num_stored_messages: unsafe extern "system" fn(this: *mut ID3D12InfoQueue) -> u64, // 8
+    pub get_num_stored_messages_allowed_by_retrieval_filter:
+        unsafe extern "system" fn(this: *mut ID3D12InfoQueue) -> u64, // 9
+    pub get_num_messages_discarded_by_message_count_limit:
+        unsafe extern "system" fn(this: *mut ID3D12InfoQueue) -> u64, // 10
+    pub get_message_count_limit: unsafe extern "system" fn(this: *mut ID3D12InfoQueue) -> u64, // 11
+    pub add_storage_filter_entries: OpaqueSlot, // 12
+    pub get_storage_filter: OpaqueSlot, // 13
+    pub clear_storage_filter: OpaqueSlot, // 14
+    pub push_empty_storage_filter: OpaqueSlot, // 15
+    pub push_copy_of_storage_filter: OpaqueSlot, // 16
+    pub push_storage_filter: OpaqueSlot, // 17
+    pub pop_storage_filter: OpaqueSlot, // 18
+    pub get_storage_filter_stack_size: OpaqueSlot, // 19
+    pub add_retrieval_filter_entries: OpaqueSlot, // 20
+    pub get_retrieval_filter: OpaqueSlot, // 21
+    pub clear_retrieval_filter: OpaqueSlot, // 22
+    pub push_empty_retrieval_filter: OpaqueSlot, // 23
+    pub push_copy_of_retrieval_filter: OpaqueSlot, // 24
+    pub push_retrieval_filter: OpaqueSlot, // 25
+    pub pop_retrieval_filter: OpaqueSlot, // 26
+    pub get_retrieval_filter_stack_size: OpaqueSlot, // 27
+    pub add_message: OpaqueSlot, // 28
+    pub add_application_message: OpaqueSlot, // 29
+    pub set_break_on_category: OpaqueSlot, // 30
+    pub set_break_on_severity: OpaqueSlot, // 31
+    pub set_break_on_id: OpaqueSlot, // 32
+    pub get_break_on_category: OpaqueSlot, // 33
+    pub get_break_on_severity: OpaqueSlot, // 34
+    pub get_break_on_id: OpaqueSlot, // 35
+    pub set_mute_debug_output: OpaqueSlot, // 36
+    pub get_mute_debug_output: OpaqueSlot, // 37
 }
 
 // ---------------------------------------------------------------------------
@@ -236,6 +298,12 @@ pub struct ID3D12CommandSignatureVtbl {
 }
 
 #[repr(C)]
+pub struct ID3D12CommandAllocatorVtbl {
+    pub base: ID3D12PageableVtbl, // 0..7
+    pub reset: unsafe extern "system" fn(this: *mut ID3D12CommandAllocator) -> HRESULT, // 8
+}
+
+#[repr(C)]
 pub struct ID3D12FenceVtbl {
     pub base: ID3D12PageableVtbl, // 0..7
     pub get_completed_value: unsafe extern "system" fn(this: *mut ID3D12Fence) -> u64, // 8
@@ -273,7 +341,12 @@ pub struct ID3D12DeviceVtbl {
         riid: *const GUID,
         pp_command_queue: *mut *mut c_void,
     ) -> HRESULT, // 8
-    pub create_command_allocator: OpaqueSlot, // 9
+    pub create_command_allocator: unsafe extern "system" fn(
+        this: *mut ID3D12Device,
+        typ: D3D12CommandListType,
+        riid: *const GUID,
+        pp_command_allocator: *mut *mut c_void,
+    ) -> HRESULT, // 9
     pub create_graphics_pipeline_state: unsafe extern "system" fn(
         this: *mut ID3D12Device,
         p_desc: *const c_void,
@@ -969,7 +1042,15 @@ pub struct IDXGIFactory1Vtbl {
 pub struct IDXGIFactory2Vtbl {
     pub base: IDXGIFactory1Vtbl, // 0..13
     pub is_windowed_stereo_enabled: OpaqueSlot, // 14
-    pub create_swap_chain_for_hwnd: OpaqueSlot, // 15
+    pub create_swap_chain_for_hwnd: unsafe extern "system" fn(
+        this: *mut IDXGIFactory2,
+        p_device: *mut c_void,
+        h_wnd: *mut c_void,
+        p_desc: *const DxgiSwapChainDesc1,
+        p_fullscreen_desc: *const DxgiSwapChainFullscreenDesc,
+        p_restrict_to_output: *mut c_void,
+        pp_swap_chain: *mut *mut c_void,
+    ) -> HRESULT, // 15
     pub create_swap_chain_for_core_window: OpaqueSlot, // 16
     pub get_shared_resource_adapter_luid: OpaqueSlot, // 17
     pub register_stereo_status_window: OpaqueSlot, // 18
@@ -1014,6 +1095,7 @@ pub mod slots {
 
     // Device slots (ID3D12Device .. ID3D12Device9)
     pub const DEV_CREATE_COMMAND_QUEUE: usize = 8;
+    pub const DEV_CREATE_COMMAND_ALLOCATOR: usize = 9;
     pub const DEV_CREATE_GRAPHICS_PIPELINE_STATE: usize = 10;
     pub const DEV_CREATE_COMPUTE_PIPELINE_STATE: usize = 11;
     pub const DEV_CREATE_COMMAND_LIST: usize = 12;
@@ -1036,6 +1118,17 @@ pub mod slots {
     pub const DEV_CREATE_COMMITTED_RESOURCE2: usize = 69; // ID3D12Device8
     pub const DEV_CREATE_PLACED_RESOURCE1: usize = 70; // ID3D12Device8
     pub const DEV_CREATE_COMMAND_QUEUE1: usize = 75; // ID3D12Device9
+    pub const DEV_CREATE_FENCE: usize = 36;
+
+    // ID3D12CommandAllocator
+    pub const COMMAND_ALLOCATOR_RESET: usize = 8;
+
+    // Debug layer / InfoQueue
+    pub const DEBUG_ENABLE_DEBUG_LAYER: usize = 3;
+    pub const INFO_QUEUE_SET_MESSAGE_COUNT_LIMIT: usize = 3;
+    pub const INFO_QUEUE_CLEAR_STORED_MESSAGES: usize = 4;
+    pub const INFO_QUEUE_GET_MESSAGE: usize = 5;
+    pub const INFO_QUEUE_GET_NUM_STORED_MESSAGES: usize = 8;
 
     // PipelineState slots
     pub const PSO_GET_CACHED_BLOB: usize = 8;
@@ -1043,6 +1136,7 @@ pub mod slots {
     // DXGI slots
     pub const DXGI_ADAPTER_GET_DESC: usize = 8;
     pub const DXGI_ADAPTER_CHECK_INTERFACE_SUPPORT: usize = 9;
+    pub const DXGI_FACTORY2_CREATE_SWAP_CHAIN_FOR_HWND: usize = 15;
     pub const DXGI_FACTORY4_ENUM_ADAPTER_BY_LUID: usize = 26;
 
     // Command list slots (ID3D12GraphicsCommandList .. 6)
@@ -1129,6 +1223,8 @@ mod tests {
     fn vtable_total_slot_counts() {
         assert_eq!(size_of::<IUnknownVtbl>(), 3 * PTR);
         assert_eq!(size_of::<ID3DBlobVtbl>(), 5 * PTR);
+        assert_eq!(size_of::<ID3D12DebugVtbl>(), 4 * PTR);
+        assert_eq!(size_of::<ID3D12InfoQueueVtbl>(), 38 * PTR);
         assert_eq!(size_of::<ID3D12ObjectVtbl>(), 7 * PTR);
         assert_eq!(size_of::<ID3D12DeviceChildVtbl>(), 8 * PTR);
         assert_eq!(size_of::<ID3D12PageableVtbl>(), 8 * PTR);
@@ -1138,6 +1234,7 @@ mod tests {
         assert_eq!(size_of::<ID3D12HeapVtbl>(), 9 * PTR);
         assert_eq!(size_of::<ID3D12DescriptorHeapVtbl>(), 11 * PTR);
         assert_eq!(size_of::<ID3D12CommandSignatureVtbl>(), 8 * PTR);
+        assert_eq!(size_of::<ID3D12CommandAllocatorVtbl>(), 9 * PTR);
         assert_eq!(size_of::<ID3D12FenceVtbl>(), 11 * PTR);
         assert_eq!(size_of::<ID3D12VersionedRootSignatureDeserializerVtbl>(), 5 * PTR);
         assert_eq!(size_of::<ID3D12DeviceVtbl>(), 44 * PTR);
@@ -1180,6 +1277,34 @@ mod tests {
         assert_eq!(
             offset_of!(IUnknownVtbl, release) / PTR,
             slots::UNKNOWN_RELEASE
+        );
+        assert_eq!(
+            offset_of!(ID3D12DebugVtbl, enable_debug_layer) / PTR,
+            slots::DEBUG_ENABLE_DEBUG_LAYER
+        );
+        assert_eq!(
+            offset_of!(ID3D12InfoQueueVtbl, set_message_count_limit) / PTR,
+            slots::INFO_QUEUE_SET_MESSAGE_COUNT_LIMIT
+        );
+        assert_eq!(
+            offset_of!(ID3D12InfoQueueVtbl, clear_stored_messages) / PTR,
+            slots::INFO_QUEUE_CLEAR_STORED_MESSAGES
+        );
+        assert_eq!(
+            offset_of!(ID3D12InfoQueueVtbl, get_message) / PTR,
+            slots::INFO_QUEUE_GET_MESSAGE
+        );
+        assert_eq!(
+            offset_of!(ID3D12InfoQueueVtbl, get_num_stored_messages) / PTR,
+            slots::INFO_QUEUE_GET_NUM_STORED_MESSAGES
+        );
+        assert_eq!(
+            offset_of!(ID3D12InfoQueueVtbl, get_mute_debug_output) / PTR,
+            37
+        );
+        assert_eq!(
+            offset_of!(ID3D12CommandAllocatorVtbl, reset) / PTR,
+            slots::COMMAND_ALLOCATOR_RESET
         );
     }
 
@@ -1330,6 +1455,18 @@ mod tests {
         assert_eq!(
             offset_of!(IDXGIFactory4Vtbl, enum_adapter_by_luid) / PTR,
             slots::DXGI_FACTORY4_ENUM_ADAPTER_BY_LUID
+        );
+        assert_eq!(
+            offset_of!(IDXGIFactory2Vtbl, create_swap_chain_for_hwnd) / PTR,
+            slots::DXGI_FACTORY2_CREATE_SWAP_CHAIN_FOR_HWND
+        );
+        assert_eq!(
+            offset_of!(ID3D12DeviceVtbl, create_command_allocator) / PTR,
+            slots::DEV_CREATE_COMMAND_ALLOCATOR
+        );
+        assert_eq!(
+            offset_of!(ID3D12DeviceVtbl, create_fence) / PTR,
+            slots::DEV_CREATE_FENCE
         );
     }
 

@@ -70,6 +70,8 @@ pub struct WarmerOptions {
     pub sdk_version: u32,
     pub sdk_path: String,
     pub keep_stage: bool,
+    pub d3d12_debug: bool,
+    pub d3d12_debug_smoke: bool,
 }
 
 impl Default for WarmerOptions {
@@ -99,8 +101,22 @@ impl Default for WarmerOptions {
             sdk_version: 0,
             sdk_path: String::new(),
             keep_stage: false,
+            d3d12_debug: false,
+            d3d12_debug_smoke: false,
         }
     }
+}
+
+/// Parses the `MESH_HYBRID_WARMER_DEBUG` value: only exactly `"1"` enables the
+/// opt-in (parity with C++ `ParseDebugEnvValue`).
+pub fn parse_debug_env_value(value: Option<&str>) -> bool {
+    value == Some("1")
+}
+
+/// Resolves D3D12 Debug Layer opt-in from CLI flag or environment value
+/// (parity with C++ `ShouldEnableD3D12Debug`).
+pub fn should_enable_d3d12_debug(flag: bool, env_value: Option<&str>) -> bool {
+    flag || parse_debug_env_value(env_value)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -118,7 +134,7 @@ pub fn usage_text() -> &'static str {
      \x20               [--ps-dir <dir>] [--pso-cache <path>] [--pipeline-lib <path>]\n\
      \x20               [--commit-timeout-ms N] [--dry-run] [--quiet] [--prepare]\n\
      \x20               [--emit-sample-rs <dir>] [--sdk-version N] [--sdk-path <dir>]\n\
-     \x20               [--keep-stage]\n"
+     \x20               [--keep-stage] [--d3d12-debug] [--d3d12-debug-smoke]\n"
 }
 
 fn parse_signed_i64(s: &str) -> Option<i64> {
@@ -252,6 +268,14 @@ pub fn parse_cli(args: &[String]) -> (CliResult, WarmerOptions, String) {
                 Ok(())
             }),
             "--sdk-path" => need_value(&mut i, "--sdk-path").map(|v| out.sdk_path = v),
+            "--d3d12-debug" => {
+                out.d3d12_debug = true;
+                Ok(())
+            }
+            "--d3d12-debug-smoke" => {
+                out.d3d12_debug_smoke = true;
+                Ok(())
+            }
             "--keep-stage" => {
                 out.keep_stage = true;
                 Ok(())
@@ -1165,6 +1189,16 @@ pub struct WarmerReport {
     pub pipeline_lib_entries: u32,
     pub pipeline_lib_bytes: u64,
     pub pipeline_lib_error: String,
+    pub d3d12_core_path: String,
+    pub d3d12_core_version: String,
+    pub d3d12_debug: bool,
+    pub d3d12_debug_layer: bool,
+    pub d3d12_debug_status: String,
+    pub d3d12_debug_messages: Vec<String>,
+    pub d3d12_infoqueue_errors: u32,
+    pub d3d12_infoqueue_warnings: u32,
+    pub d3d12_infoqueue_messages: u32,
+    pub d3d12_sdk_status: String,
     pub total_time_ms: u64,
     pub failed: Vec<ReportFailedEntry>,
     pub jobs: Vec<ReportJobEntry>,
@@ -1209,6 +1243,16 @@ impl Default for WarmerReport {
             pipeline_lib_entries: 0,
             pipeline_lib_bytes: 0,
             pipeline_lib_error: String::new(),
+            d3d12_core_path: String::new(),
+            d3d12_core_version: String::new(),
+            d3d12_debug: false,
+            d3d12_debug_layer: false,
+            d3d12_debug_status: String::new(),
+            d3d12_debug_messages: Vec::new(),
+            d3d12_infoqueue_errors: 0,
+            d3d12_infoqueue_warnings: 0,
+            d3d12_infoqueue_messages: 0,
+            d3d12_sdk_status: String::new(),
             total_time_ms: 0,
             failed: Vec::new(),
             jobs: Vec::new(),
@@ -1254,6 +1298,36 @@ pub fn build_report_json(r: &WarmerReport) -> String {
     add_field(&mut s, &mut first, "bundles_valid", &r.bundles_valid.to_string());
     add_field(&mut s, &mut first, "cache_root", &json_escape(&r.cache_root));
     add_field(&mut s, &mut first, "commit_status", &json_escape(&r.commit_status));
+    add_field(&mut s, &mut first, "d3d12_core_path", &json_escape(&r.d3d12_core_path));
+    add_field(&mut s, &mut first, "d3d12_core_version", &json_escape(&r.d3d12_core_version));
+    add_field(&mut s, &mut first, "d3d12_debug", jbool(r.d3d12_debug));
+    add_field(&mut s, &mut first, "d3d12_debug_layer", jbool(r.d3d12_debug_layer));
+    add_field(
+        &mut s,
+        &mut first,
+        "d3d12_debug_messages",
+        &format_str_array(&r.d3d12_debug_messages),
+    );
+    add_field(&mut s, &mut first, "d3d12_debug_status", &json_escape(&r.d3d12_debug_status));
+    add_field(
+        &mut s,
+        &mut first,
+        "d3d12_infoqueue_errors",
+        &r.d3d12_infoqueue_errors.to_string(),
+    );
+    add_field(
+        &mut s,
+        &mut first,
+        "d3d12_infoqueue_messages",
+        &r.d3d12_infoqueue_messages.to_string(),
+    );
+    add_field(
+        &mut s,
+        &mut first,
+        "d3d12_infoqueue_warnings",
+        &r.d3d12_infoqueue_warnings.to_string(),
+    );
+    add_field(&mut s, &mut first, "d3d12_sdk_status", &json_escape(&r.d3d12_sdk_status));
     add_field(&mut s, &mut first, "dry_run", jbool(r.dry_run));
     add_field(&mut s, &mut first, "exe_name", &json_escape(&r.exe_name));
 
@@ -1367,4 +1441,86 @@ pub fn build_report_json(r: &WarmerReport) -> String {
     }
     s.push_str("}\n");
     s
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn svec(args: &[&str]) -> Vec<String> {
+        args.iter().map(|s| (*s).to_string()).collect()
+    }
+
+    #[test]
+    fn cli_parses_d3d12_debug_flags() {
+        let (cr, o, err) = parse_cli(&[]);
+        assert_eq!(cr, CliResult::Ok, "{err}");
+        assert!(!o.d3d12_debug);
+        assert!(!o.d3d12_debug_smoke);
+
+        let (cr, o, err) = parse_cli(&svec(&["--d3d12-debug", "--d3d12-debug-smoke"]));
+        assert_eq!(cr, CliResult::Ok, "{err}");
+        assert!(o.d3d12_debug);
+        assert!(o.d3d12_debug_smoke);
+        assert!(usage_text().contains("--d3d12-debug"));
+        assert!(usage_text().contains("--d3d12-debug-smoke"));
+    }
+
+    #[test]
+    fn should_enable_d3d12_debug_matches_cpp_semantics() {
+        assert!(parse_debug_env_value(Some("1")));
+        assert!(!parse_debug_env_value(Some("0")));
+        assert!(!parse_debug_env_value(Some("")));
+        assert!(!parse_debug_env_value(Some("11")));
+        assert!(!parse_debug_env_value(None));
+
+        assert!(should_enable_d3d12_debug(true, None));
+        assert!(should_enable_d3d12_debug(true, Some("0")));
+        assert!(should_enable_d3d12_debug(false, Some("1")));
+        assert!(!should_enable_d3d12_debug(false, Some("0")));
+        assert!(!should_enable_d3d12_debug(false, Some("")));
+        assert!(!should_enable_d3d12_debug(false, None));
+    }
+
+    #[test]
+    fn report_json_emits_d3d12_fields_in_alphabetical_order() {
+        let r = WarmerReport {
+            d3d12_core_path: "C:\\x\\D3D12Core.dll".to_string(),
+            d3d12_debug_messages: vec!["severity=ERROR id=1 desc=bad".to_string()],
+            d3d12_debug: true,
+            d3d12_sdk_status: "exports_enabled".to_string(),
+            ..WarmerReport::default()
+        };
+        let j = build_report_json(&r);
+        let p_commit = j.find("\"commit_status\"").unwrap();
+        let p_core = j.find("\"d3d12_core_path\"").unwrap();
+        let p_core_v = j.find("\"d3d12_core_version\"").unwrap();
+        let p_dbg = j.find("\"d3d12_debug\":true").unwrap();
+        let p_layer = j.find("\"d3d12_debug_layer\"").unwrap();
+        let p_msgs = j.find("\"d3d12_debug_messages\"").unwrap();
+        let p_status = j.find("\"d3d12_debug_status\"").unwrap();
+        let p_ierr = j.find("\"d3d12_infoqueue_errors\"").unwrap();
+        let p_imsg = j.find("\"d3d12_infoqueue_messages\"").unwrap();
+        let p_iwarn = j.find("\"d3d12_infoqueue_warnings\"").unwrap();
+        let p_sdk = j.find("\"d3d12_sdk_status\"").unwrap();
+        let p_dry = j.find("\"dry_run\"").unwrap();
+        assert!(
+            p_commit < p_core
+                && p_core < p_core_v
+                && p_core_v < p_dbg
+                && p_dbg < p_layer
+                && p_layer < p_msgs
+                && p_msgs < p_status
+                && p_status < p_ierr
+                && p_ierr < p_imsg
+                && p_imsg < p_iwarn
+                && p_iwarn < p_sdk
+                && p_sdk < p_dry
+        );
+        assert!(j.contains("\"d3d12_debug_messages\":[\"severity=ERROR id=1 desc=bad\"]"));
+        assert!(j.contains("\"d3d12_sdk_status\":\"exports_enabled\""));
+        // Existing keys are kept intact alongside the additive d3d12_* keys.
+        assert!(j.contains("\"psos_compiled\":0"));
+        assert!(j.contains("\"adapter\":\"unknown\""));
+    }
 }

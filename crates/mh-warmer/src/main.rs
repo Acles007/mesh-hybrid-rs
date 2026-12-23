@@ -10,20 +10,24 @@ use mh_abi::pso_cache::default_pso_cache_path;
 use mh_abi::registry::{MregFlags, RegistryTable, CONVERT_ABI_CURRENT};
 use mh_abi::sha256_u64;
 use mh_dxil::meta::{tier0_vs_meta, VARIANT_FLAG_AVAILABLE};
+use mh_warmer::agility::{configure_agility_sdk_exports, get_agility_sdk_status};
 use mh_warmer::bundle::{load_bundle, read_meta_raw, LoadedBundle};
-use mh_warmer::d3d12::{emit_sample_root_signatures, run_d3d12_warm};
+use mh_warmer::d3d12::{
+    emit_sample_root_signatures, run_d3d12_debug_smoke, run_d3d12_warm,
+};
 use mh_warmer::logic::{
     build_cache_root_candidates, build_failure_json, build_registry_candidates,
     build_registry_failure_json, build_report_json, build_sidecar_dir_candidates,
     clamp_thread_count, discover_bundles, discover_cache_root, discover_registry_path,
-    failure_file_name, is_graphics_stage, join_path, parse_cli, plan_all_jobs,
-    priority_class_value, priority_name, registry_failure_file_name, stage_name, stage_variant,
-    usage_text, utc_timestamp_iso8601, BundleSummary, CliResult, FailureRecord, JobOutcome,
-    JobStage, Priority, ReportFailedEntry, ReportJobEntry, SidecarDirKind, WarmerOptions,
-    WarmerReport, HR_FAIL, HR_FILE_NOT_FOUND,
+    failure_file_name, file_name_of_path, is_graphics_stage, join_path, parse_cli, plan_all_jobs,
+    priority_class_value, priority_name, registry_failure_file_name,
+    should_enable_d3d12_debug, stage_name, stage_variant, usage_text, utc_timestamp_iso8601,
+    BundleSummary, CliResult, FailureRecord, JobOutcome, JobStage, Priority, ReportFailedEntry,
+    ReportJobEntry, SidecarDirKind, WarmerOptions, WarmerReport, HR_FAIL, HR_FILE_NOT_FOUND,
 };
 use mh_warmer::staging::{resolve_default_exe_dir, run_staged_child, same_exe_name};
 use rayon::prelude::*;
+use std::io::Write as _;
 use windows_sys::Win32::Foundation::GetLastError;
 use windows_sys::Win32::System::Threading::{GetCurrentProcess, SetPriorityClass};
 
@@ -375,6 +379,8 @@ fn run_warm(raw_args: &[String], opts: &WarmerOptions) -> i32 {
         pipeline_lib_path,
         priority: priority_name(opts.priority).to_string(),
         dry_run: opts.dry_run,
+        d3d12_debug: opts.d3d12_debug,
+        d3d12_sdk_status: get_agility_sdk_status().status,
         threads: threads as u32,
         commit_status: "not_run".to_string(),
         adapter: "unknown".to_string(),
@@ -615,6 +621,18 @@ fn run_warm(raw_args: &[String], opts: &WarmerOptions) -> i32 {
             threads,
         );
         report.adapter = wr.adapter;
+        report.d3d12_core_path = wr.d3d12_core_path;
+        report.d3d12_core_version = wr.d3d12_core_version;
+        report.d3d12_debug = wr.d3d12_debug || opts.d3d12_debug;
+        report.d3d12_debug_layer = wr.d3d12_debug_layer;
+        report.d3d12_debug_status = wr.d3d12_debug_status;
+        report.d3d12_debug_messages = wr.d3d12_debug_messages;
+        report.d3d12_infoqueue_errors = wr.d3d12_infoqueue_errors;
+        report.d3d12_infoqueue_warnings = wr.d3d12_infoqueue_warnings;
+        report.d3d12_infoqueue_messages = wr.d3d12_infoqueue_messages;
+        if !wr.d3d12_sdk_status.is_empty() {
+            report.d3d12_sdk_status = wr.d3d12_sdk_status;
+        }
         report.commit_status = wr.commit_status;
         if !wr.pso_cache_path.is_empty() {
             report.pso_cache_path = wr.pso_cache_path;
@@ -762,6 +780,87 @@ fn run_warm(raw_args: &[String], opts: &WarmerOptions) -> i32 {
     finish_report(t_start, &report_path, &mut report, opts.quiet, code)
 }
 
+fn run_debug_smoke(opts: &WarmerOptions, exe_path: &Path, exe_dir: &Path) -> i32 {
+    let t_start = Instant::now();
+    let exe_name = exe_path
+        .file_name()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let mut report = WarmerReport {
+        timestamp_utc: utc_timestamp_iso8601(),
+        exe_name: if exe_name.is_empty() {
+            file_name_of_path(&exe_path.to_string_lossy())
+        } else {
+            exe_name
+        },
+        priority: priority_name(opts.priority).to_string(),
+        dry_run: false,
+        threads: 1,
+        d3d12_debug: opts.d3d12_debug,
+        ..WarmerReport::default()
+    };
+
+    let sr = run_d3d12_debug_smoke(opts, &exe_dir.to_string_lossy());
+    report.adapter = if sr.adapter.is_empty() {
+        "none".to_string()
+    } else {
+        sr.adapter.clone()
+    };
+    report.d3d12_core_path = sr.core_path.clone();
+    report.d3d12_core_version = sr.core_version.clone();
+    report.d3d12_debug = opts.d3d12_debug;
+    report.d3d12_debug_layer = sr.debug_layer_available;
+    report.d3d12_debug_status = sr.debug_status.clone();
+    report.d3d12_debug_messages = sr.debug_messages.clone();
+    report.d3d12_infoqueue_errors = sr.info_queue_errors;
+    report.d3d12_infoqueue_warnings = sr.info_queue_warnings;
+    report.d3d12_infoqueue_messages = sr.info_queue_messages;
+    report.d3d12_sdk_status = sr.sdk_status.clone();
+
+    if sr.skipped {
+        report.warning = format!("d3d12_debug_smoke_skipped: {}", sr.skip_reason);
+    } else {
+        report.psos_total = 1;
+        if !sr.ok {
+            report.psos_failed = 1;
+            report.fatal_error = if sr.error.is_empty() {
+                "d3d12_debug_smoke_failed".to_string()
+            } else {
+                sr.error.clone()
+            };
+        } else {
+            report.psos_compiled = 1;
+        }
+    }
+    report.total_time_ms = t_start.elapsed().as_millis() as u64;
+
+    let json = build_report_json(&report);
+    let mut stdout = std::io::stdout();
+    let _ = stdout.write_all(json.as_bytes());
+    let _ = stdout.flush();
+    if !opts.report.is_empty() {
+        let _ = write_file_bytes(Path::new(&opts.report), json.as_bytes());
+    }
+    if !opts.quiet && !sr.skipped {
+        if sr.ok {
+            eprintln!(
+                "mesh_warmer: d3d12-debug-smoke OK (infoqueue_errors={} warnings={})",
+                sr.info_queue_errors, sr.info_queue_warnings
+            );
+        } else {
+            eprintln!(
+                "mesh_warmer: d3d12-debug-smoke FAILED: {}",
+                report.fatal_error
+            );
+        }
+    }
+    if sr.skipped || sr.ok {
+        0
+    } else {
+        1
+    }
+}
+
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args_os()
         .skip(1)
@@ -778,7 +877,28 @@ fn main() -> ExitCode {
             ExitCode::from(2)
         }
         CliResult::Ok => {
-            let code = run_warm(&args, &opts);
+            let mut opts = opts;
+            let debug_env = std::env::var_os("MESH_HYBRID_WARMER_DEBUG")
+                .and_then(|v| v.into_string().ok());
+            opts.d3d12_debug =
+                should_enable_d3d12_debug(opts.d3d12_debug, debug_env.as_deref());
+            // The internal smoke mode exercises the Debug Layer path: force the
+            // opt-in so `--d3d12-debug-smoke` alone produces `d3d12_debug=true`.
+            if opts.d3d12_debug_smoke {
+                opts.d3d12_debug = true;
+            }
+            let exe_path = std::env::current_exe().unwrap_or_default();
+            let exe_dir = exe_path
+                .parent()
+                .map(Path::to_path_buf)
+                .unwrap_or_default();
+            // Configure `D3D12SDKVersion`/`D3D12SDKPath` before any d3d12.dll load.
+            configure_agility_sdk_exports(&opts, &exe_dir);
+            let code = if opts.d3d12_debug_smoke {
+                run_debug_smoke(&opts, &exe_path, &exe_dir)
+            } else {
+                run_warm(&args, &opts)
+            };
             ExitCode::from(code.clamp(0, 255) as u8)
         }
     }

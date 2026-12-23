@@ -29,6 +29,11 @@ pub type PfnD3D12CreateDevice = unsafe extern "system" fn(
     pp_device: *mut *mut c_void,
 ) -> HRESULT;
 
+pub type PfnD3D12GetDebugInterface = unsafe extern "system" fn(
+    riid: *const GUID,
+    ppv_debug: *mut *mut c_void,
+) -> HRESULT;
+
 pub type PfnD3D12GetInterface = unsafe extern "system" fn(
     rclsid: *const GUID,
     riid: *const GUID,
@@ -119,6 +124,7 @@ fn system32_dll_path(dll_name: &str) -> Option<Vec<u16>> {
 pub struct RealD3D12 {
     module: HMODULE,
     pub create_device: Option<PfnD3D12CreateDevice>,
+    pub get_debug_interface: Option<PfnD3D12GetDebugInterface>,
     pub get_interface: Option<PfnD3D12GetInterface>,
     pub serialize_root_signature: Option<PfnD3D12SerializeRootSignature>,
     pub serialize_versioned_root_signature: Option<PfnD3D12SerializeVersionedRootSignature>,
@@ -163,6 +169,10 @@ impl RealD3D12 {
             resolve_fn::<PfnD3D12CreateDevice>(h, c"D3D12CreateDevice")
         };
         // SAFETY: same valid module handle and static NUL-terminated C string.
+        let get_debug_interface = unsafe {
+            resolve_fn::<PfnD3D12GetDebugInterface>(h, c"D3D12GetDebugInterface")
+        };
+        // SAFETY: same valid module handle and static NUL-terminated C string.
         let get_interface = unsafe {
             resolve_fn::<PfnD3D12GetInterface>(h, c"D3D12GetInterface")
         };
@@ -188,6 +198,7 @@ impl RealD3D12 {
         Ok(Self {
             module: h,
             create_device,
+            get_debug_interface,
             get_interface,
             serialize_root_signature,
             serialize_versioned_root_signature,
@@ -326,6 +337,7 @@ mod tests {
         assert!(d3d.serialize_root_signature.is_some());
         assert!(d3d.serialize_versioned_root_signature.is_some());
         assert!(d3d.create_versioned_rs_deserializer.is_some());
+        assert!(d3d.get_debug_interface.is_some());
 
         assert!(is_executable_address(create_dev as *const c_void));
         assert!(is_executable_address(get_iface as *const c_void));

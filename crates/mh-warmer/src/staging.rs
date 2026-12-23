@@ -4,6 +4,11 @@
 //! GPU driver stores compiled pipelines under the target game's profile name.
 //! Never copies `d3d12.dll` into the staging folder and guards against recursion
 //! via `--staged`.
+//!
+//! The copied EXE preserves the PE `D3D12SDKVersion`/`D3D12SDKPath` data
+//! exports, and the Agility SDK tree (`<sdk-path>` including
+//! `D3D12SDKLayers.dll` when present) is copied recursively next to the child
+//! so Debug Layer and Agility behave identically in staged runs.
 
 use std::fs;
 use std::path::{Component, Path, PathBuf};

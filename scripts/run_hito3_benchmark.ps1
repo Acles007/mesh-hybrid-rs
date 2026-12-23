@@ -1,4 +1,4 @@
-﻿#requires -Version 5.1
+#requires -Version 5.1
 <#
 run_hito3_benchmark.ps1 — Reproducible end-to-end benchmark for mesh-hybrid-rs (Hito 3 / Hito 4 / Hito 5A / Hito 5B v0.9.0).
 
@@ -49,16 +49,135 @@ function Test-SuiteWanted {
     return ($SuiteList -contains 'All') -or ($SuiteList -contains $Name)
 }
 $RepoRoot = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
-if (-not $RustBundlesSrc) { $RustBundlesSrc = Join-Path $RepoRoot 'build\prep_hito5b\cache2\v11' }
-if (-not $RustRegistrySrc) { $RustRegistrySrc = Join-Path $RepoRoot 'build\prep_hito5b\registry_hito5b.bin' }
-if (-not $RustSidecarRsSrc) { $RustSidecarRsSrc = Join-Path $RepoRoot 'build\prep_hito5b\logs\warmup\rs' }
-if (-not $RustSidecarShSrc) { $RustSidecarShSrc = Join-Path $RepoRoot 'build\prep_hito5b\logs\warmup\shaders' }
-if (-not $RustGfxStateSrc) { $RustGfxStateSrc = Join-Path $RepoRoot 'build\prep_hito5b\capture_cache\v11\983fa4a8d7cae8a3\gfx_state.bin' }
 $BenchRoot = if ([System.IO.Path]::IsPathRooted($OutDir)) { $OutDir } else { Join-Path $RepoRoot $OutDir }
 $WorkDir = Join-Path $BenchRoot 'work'
 $LogsDir = Join-Path $BenchRoot 'logs'
 $RefDir = Join-Path $BenchRoot 'ref'
 $RunsDir = Join-Path $BenchRoot 'runs'
+
+function Resolve-RustPrepInputs {
+    param(
+        [string]$BundlesSrc,
+        [string]$RegistrySrc,
+        [string]$SidecarRsSrc,
+        [string]$SidecarShSrc,
+        [string]$GfxStateSrc,
+        [string]$ExcludeReportsRoot
+    )
+    foreach ($pair in @(
+        @('RustBundlesSrc', $BundlesSrc), @('RustRegistrySrc', $RegistrySrc),
+        @('RustSidecarRsSrc', $SidecarRsSrc), @('RustSidecarShSrc', $SidecarShSrc),
+        @('RustGfxStateSrc', $GfxStateSrc)
+    )) {
+        if ($pair[1] -and -not (Test-Path $pair[1])) {
+            throw ("Rust Hito 5B input explicito no encontrado ({0}): {1}" -f $pair[0], $pair[1])
+        }
+    }
+
+    $excludeFull = ''
+    if ($ExcludeReportsRoot) {
+        try { $excludeFull = [System.IO.Path]::GetFullPath($ExcludeReportsRoot) } catch { $excludeFull = '' }
+    }
+    $rootCandidates = New-Object System.Collections.Generic.List[string]
+    $defaultPrep = Join-Path $RepoRoot 'build\prep_hito5b'
+    if (Test-Path $defaultPrep) { $rootCandidates.Add($defaultPrep) }
+    $buildDir = Join-Path $RepoRoot 'build'
+    if (Test-Path $buildDir) {
+        $benchParents = Get-ChildItem -Path $buildDir -Directory -Filter 'bench_*' -ErrorAction SilentlyContinue |
+            Sort-Object LastWriteTime -Descending
+        foreach ($bp in $benchParents) {
+            $cand = Join-Path $bp.FullName 'work\warm_inputs_rs'
+            if (-not (Test-Path (Join-Path $cand 'cache\translated\v11'))) { continue }
+            if ($excludeFull) {
+                try {
+                    $candFull = [System.IO.Path]::GetFullPath($cand)
+                    if ($candFull.StartsWith($excludeFull, [System.StringComparison]::OrdinalIgnoreCase)) { continue }
+                } catch { }
+            }
+            $rootCandidates.Add($cand)
+        }
+    }
+
+    $resolvedBundles = ''
+    $resolvedRegistry = ''
+    $resolvedSidecarRs = ''
+    $resolvedSidecarSh = ''
+    $resolvedGfxState = ''
+    $chosen = ''
+    foreach ($root in @($rootCandidates | Select-Object -Unique)) {
+        $b = ''
+        foreach ($cand in @((Join-Path $root 'cache2\v11'), (Join-Path $root 'cache\translated\v11'))) {
+            if (Test-Path $cand) { $b = $cand; break }
+        }
+        if (-not $b) { continue }
+        $hasBundle = @(Get-ChildItem $b -Directory -ErrorAction SilentlyContinue |
+            Where-Object { Test-Path (Join-Path $_.FullName 'meta.bin') })
+        if ($hasBundle.Count -lt 1) { continue }
+        $r = ''
+        foreach ($cand in @((Join-Path $root 'registry_hito5b.bin'), (Join-Path $root 'logs\mesh_registry.bin'))) {
+            if (Test-Path $cand) { $r = $cand; break }
+        }
+        if (-not $r) { continue }
+        $sr = ''
+        foreach ($cand in @((Join-Path $root 'logs\warmup\rs'), (Join-Path $root 'rs'))) {
+            if (Test-Path $cand) { $sr = $cand; break }
+        }
+        $ss = ''
+        foreach ($cand in @((Join-Path $root 'logs\warmup\shaders'), (Join-Path $root 'shaders'))) {
+            if (Test-Path $cand) { $ss = $cand; break }
+        }
+        if (-not $sr -or -not $ss) { continue }
+        $gs = ''
+        foreach ($cand in @(
+            (Join-Path $root 'capture_cache\v11\983fa4a8d7cae8a3\gfx_state.bin'),
+            (Join-Path $b '983fa4a8d7cae8a3\gfx_state.bin')
+        )) {
+            if (Test-Path $cand) { $gs = $cand; break }
+        }
+        if (-not $gs) {
+            $g = @(Get-ChildItem -Path $b -Recurse -Filter 'gfx_state.bin' -File -ErrorAction SilentlyContinue | Select-Object -First 1)
+            if ($g.Count -gt 0) { $gs = $g[0].FullName }
+        }
+        $chosen = $root
+        $resolvedBundles = $b
+        $resolvedRegistry = $r
+        $resolvedSidecarRs = $sr
+        $resolvedSidecarSh = $ss
+        $resolvedGfxState = $gs
+        break
+    }
+
+    if ($BundlesSrc) { $resolvedBundles = $BundlesSrc }
+    if ($RegistrySrc) { $resolvedRegistry = $RegistrySrc }
+    if ($SidecarRsSrc) { $resolvedSidecarRs = $SidecarRsSrc }
+    if ($SidecarShSrc) { $resolvedSidecarSh = $SidecarShSrc }
+    if ($GfxStateSrc) { $resolvedGfxState = $GfxStateSrc }
+
+    $missing = New-Object System.Collections.Generic.List[string]
+    if (-not $resolvedBundles) { $missing.Add('-RustBundlesSrc (cache2\v11 o cache\translated\v11 con meta.bin)') }
+    if (-not $resolvedRegistry) { $missing.Add('-RustRegistrySrc (registry_hito5b.bin o logs\mesh_registry.bin)') }
+    if (-not $resolvedSidecarRs) { $missing.Add('-RustSidecarRsSrc (logs\warmup\rs o rs)') }
+    if (-not $resolvedSidecarSh) { $missing.Add('-RustSidecarShSrc (logs\warmup\shaders o shaders)') }
+    if (-not $resolvedGfxState) { $missing.Add('-RustGfxStateSrc (gfx_state.bin de 983fa4a8d7cae8a3)') }
+    if ($missing.Count -gt 0) {
+        throw ("No se pudieron resolver los insumos Rust Hito 5B (build\prep_hito5b o build\bench_*\work\warm_inputs_rs). Faltan: {0}. Pasa explicitamente -RustBundlesSrc/-RustRegistrySrc/-RustSidecarRsSrc/-RustSidecarShSrc/-RustGfxStateSrc o genera build\prep_hito5b con el warmup+prepare documentado en docs\BENCHMARK_HITO5B.md." -f ($missing -join ', '))
+    }
+    if ($chosen) { Write-Host ("      Rust inputs source: {0}" -f $chosen) }
+    return [ordered]@{
+        bundles = $resolvedBundles
+        registry = $resolvedRegistry
+        sidecar_rs = $resolvedSidecarRs
+        sidecar_sh = $resolvedSidecarSh
+        gfx_state = $resolvedGfxState
+    }
+}
+
+$rustInputs = Resolve-RustPrepInputs -BundlesSrc $RustBundlesSrc -RegistrySrc $RustRegistrySrc -SidecarRsSrc $RustSidecarRsSrc -SidecarShSrc $RustSidecarShSrc -GfxStateSrc $RustGfxStateSrc -ExcludeReportsRoot $BenchRoot
+$RustBundlesSrc = $rustInputs.bundles
+$RustRegistrySrc = $rustInputs.registry
+$RustSidecarRsSrc = $rustInputs.sidecar_rs
+$RustSidecarShSrc = $rustInputs.sidecar_sh
+$RustGfxStateSrc = $rustInputs.gfx_state
 
 function Assert-True {
     param([bool]$Condition, [string]$Message)
@@ -778,6 +897,54 @@ function Run-ThroughputMode {
         }
     }
 
+    $directReferenceHash = ''
+    if ($IsIndirect) {
+        $refHashes = New-Object System.Collections.Generic.List[string]
+        $refAdapters = New-Object System.Collections.Generic.List[string]
+        foreach ($spRef in $ConfigSpecs) {
+            if ($spRef.Kind -ne 'rust') { continue }
+            $dirRef = $states[$spRef.Name].Dir
+            $refLogDir = Join-Path $dirRef 'logs\direct_ref'
+            New-Item -ItemType Directory -Force -Path $refLogDir | Out-Null
+            $refEnv = Merge-Env $baseEnv @{}
+            if ($spRef.ContainsKey('Env') -and $spRef.Env) {
+                $refEnv = Merge-Env $refEnv $spRef.Env
+            }
+            $refEnv['HARNESS_DISPATCH_MODE'] = $null
+            $refEnv['HARNESS_INDIRECT_MAX_COUNT'] = $null
+            $refEnv['HARNESS_PSO_COUNT'] = $null
+            $refEnv['HARNESS_WARMUP'] = '0'
+            $refEnv['MESH_HYBRID_CAPTURE'] = $null
+            $refEnv['MESH_HYBRID_DUMP'] = $null
+            $refEnv['MESH_HYBRID_CACHE_DIR'] = Join-Path $dirRef 'cache\translated'
+            $refEnv['MESH_HYBRID_LOG_DIR'] = $refLogDir
+            if ($spRef.CacheMode -eq 'fast') {
+                $refEnv['MESH_HYBRID_REGISTRY'] = Join-Path $dirRef 'logs\mesh_registry.bin'
+                $refEnv['MESH_HYBRID_AUTO_FAST'] = $null
+            } else {
+                $refEnv['MESH_HYBRID_REGISTRY'] = $null
+                $refEnv['MESH_HYBRID_AUTO_FAST'] = '0'
+            }
+            $refOut = Join-Path $dirRef ("direct_ref_" + $spRef.Name + ".rgba")
+            $refRes = Invoke-ProcTimedOrThrow -FileName (Join-Path $dirRef 'bench_harness.exe') -ArgLine ('"{0}" gpu direct 1 "{1}"' -f (Join-Path $dirRef 'd3d12.dll'), $refOut) -WorkingDirectory $dirRef -EnvVars $refEnv -LogPath (Join-Path $LogsDir ("${ModeName}_" + $spRef.Name + '_direct_ref.log'))
+            $rj = Get-JsonFromLine -Text $refRes.StdOut -What "$ModeName $($spRef.Name) direct_ref"
+            Assert-True ([string]$rj.mode -eq 'direct') "$ModeName $($spRef.Name) direct_ref mode=$($rj.mode) != direct"
+            Assert-True ([string]$rj.dispatch_mode -ne 'indirect') "$ModeName $($spRef.Name) direct_ref dispatch_mode inesperado: $($rj.dispatch_mode)"
+            Assert-True ([int]$rj.grid_x -eq $GridX -and [int]$rj.grid_y -eq $GridY) "$ModeName $($spRef.Name) direct_ref grid=$($rj.grid_x)x$($rj.grid_y) != ${GridX}x${GridY}"
+            $rh = [string]$rj.pixel_hash
+            Assert-True ($rh -match '^0x[0-9a-fA-F]{16}$') "$ModeName $($spRef.Name) direct_ref pixel_hash invalido: '$rh'"
+            $refHashes.Add($rh)
+            $refAdapters.Add([string]$rj.adapter_name)
+        }
+        Assert-True ($refHashes.Count -ge 1) "${ModeName}: sin warmups directos Rust para direct_reference_hash"
+        $refUniq = @($refHashes | Select-Object -Unique)
+        Assert-True ($refUniq.Count -eq 1) ("${ModeName}: warmups directos Rust no coinciden: {0}" -f (@($refHashes) -join ', '))
+        $refAdapterUniq = @($refAdapters | Select-Object -Unique | Where-Object { $_ })
+        Assert-True ($refAdapterUniq.Count -le 1) ("${ModeName}: warmups directos en GPUs distintas: {0}" -f (@($refAdapters) -join ', '))
+        $directReferenceHash = [string]$refUniq[0]
+        Write-Host ("        [direct_ref] {0}: hash={1} (warmups directos misma sesion/GPU)" -f $ModeName, $directReferenceHash)
+    }
+
     for ($rep = 1; $rep -le $NumRepeats; $rep++) {
         $order = @($ConfigSpecs)
         if (($rep % 2) -eq 0) { [array]::Reverse($order) }
@@ -809,6 +976,11 @@ function Run-ThroughputMode {
             $hj = Get-JsonFromLine -Text $res.StdOut -What "$ModeName $($sp.Name) rep$rep"
             Assert-True ([int]$hj.dispatches -eq $NumFrames) "$ModeName $($sp.Name) rep$rep dispatches=$($hj.dispatches) != $NumFrames"
             Assert-True ([int]$hj.covered_pixels -eq $RefCovered) "$ModeName $($sp.Name) rep$rep covered=$($hj.covered_pixels) != $RefCovered"
+            if ($IsIndirect) {
+                Assert-True ([string]$hj.dispatch_mode -eq 'indirect') "$ModeName $($sp.Name) rep$rep dispatch_mode=$($hj.dispatch_mode) != indirect"
+                Assert-True ($directReferenceHash -match '^0x[0-9a-fA-F]{16}$') "${ModeName}: direct_reference_hash invalido antes de comparar"
+                Assert-True ([string]$hj.pixel_hash -eq $directReferenceHash) ("$ModeName $($sp.Name) rep$rep pixel_hash=$($hj.pixel_hash) != direct_reference_hash=$directReferenceHash")
+            }
             $cmpRes = Invoke-ProcTimedOrThrow -FileName 'python.exe' -ArgLine ('"{0}" --compare "{1}" "{2}"' -f $RefScript, $RefRgba, $outRgba) -WorkingDirectory $RepoRoot -LogPath (Join-Path $LogsDir ("${ModeName}_" + $sp.Name + "_rep$rep.cmp.log"))
             $cmp = Get-JsonFromLine -Text $cmpRes.StdOut -What "$ModeName $($sp.Name) rep$rep compare"
             Assert-True ([bool]$cmp.pass -and [int]$cmp.big_pixels_gt2 -eq 0) "$ModeName $($sp.Name) rep$rep pixel compare FAIL (big=$($cmp.big_pixels_gt2))"
@@ -838,6 +1010,17 @@ function Run-ThroughputMode {
         $dMe = if ($baseMe -gt 0) { [Math]::Round(($gSt.median - $baseMe) / $baseMe * 100.0, 2) } else { $null }
         $dCpp = if ($baseCppFast -gt 0) { [Math]::Round(($gSt.median - $baseCppFast) / $baseCppFast * 100.0, 2) } else { $null }
         $dRsFb = if ($baseRsFb -gt 0) { [Math]::Round(($gSt.median - $baseRsFb) / $baseRsFb * 100.0, 2) } else { $null }
+        $pixelObj = [ordered]@{
+            pass_all = $true
+            max_channel_delta = $st.MaxDelta
+            big_pixels_gt2_max = $st.MaxBig
+            hashes = @($st.Hashes | Select-Object -Unique)
+        }
+        if ($IsIndirect) {
+            $pixelObj['direct_reference_hash'] = $directReferenceHash
+            $pixelObj['direct_reference_match'] = $true
+            $pixelObj['cpu_reference_compare'] = 'big_pixels_gt2 == 0 per rep'
+        }
         $configsOut[$sp.Name] = [ordered]@{
             label = $sp.Label
             gpu_us_per_dispatch = $gSt
@@ -846,18 +1029,13 @@ function Run-ThroughputMode {
             delta_vs_meshemu_vs_pct = $dMe
             delta_vs_cpp_fast_pct = $dCpp
             delta_vs_rs_fallback_pct = $dRsFb
-            pixel_match = [ordered]@{
-                pass_all = $true
-                max_channel_delta = $st.MaxDelta
-                big_pixels_gt2_max = $st.MaxBig
-                hashes = @($st.Hashes | Select-Object -Unique)
-            }
+            pixel_match = $pixelObj
             warmup_capture = $st.WarmCap
         }
         Write-Host ("        {0,-17} gpu={1,7:F2} us  cpu={2,5:F2} us  dvsCppFast={3}  hashes={4}" -f $sp.Name, $gSt.median, $cSt.median, $(if ($null -ne $dCpp) { ('{0:+0.00;-0.00;0.00}%' -f $dCpp) } else { 'n/a' }), ($st.Hashes | Select-Object -Unique) -join ',')
     }
 
-    return [ordered]@{
+    $modeOut = [ordered]@{
         grid = "${GridX}x${GridY}"
         indirect = $IsIndirect
         frames = $NumFrames
@@ -865,6 +1043,31 @@ function Run-ThroughputMode {
         repeats = $NumRepeats
         configs = $configsOut
     }
+    if ($IsIndirect) {
+        $modeOut['reference'] = [ordered]@{
+            direct_reference_hash = $directReferenceHash
+            direct_reference_source = 'warmup_direct_same_session_gpu'
+            cpu_reference_compare = 'big_pixels_gt2 == 0 per rep'
+        }
+    }
+    return $modeOut
+}
+
+function Get-DirectReferenceHashFromModeResult {
+    param($ModeResult, [string]$Label)
+    if ($null -eq $ModeResult) { return '' }
+    $hs = New-Object System.Collections.Generic.List[string]
+    foreach ($cn in @($ModeResult.configs.Keys)) {
+        if ($cn -notmatch '^rs_') { continue }
+        $ch = @($ModeResult.configs[$cn].pixel_match.hashes)
+        Assert-True ($ch.Count -eq 1) "$Label $cn hashes no unicos: $($ch -join ',')"
+        Assert-True ([string]$ch[0] -match '^0x[0-9a-fA-F]{16}$') "$Label $cn hash invalido: $($ch[0])"
+        $hs.Add([string]$ch[0])
+    }
+    Assert-True ($hs.Count -ge 1) "$Label sin configs Rust para hash directo"
+    $uniq = @($hs | Select-Object -Unique)
+    Assert-True ($uniq.Count -eq 1) "$Label hashes Rust directos no coinciden: $(@($hs) -join ', ')"
+    return [string]$uniq[0]
 }
 
 $directSpecs = @(
@@ -890,27 +1093,43 @@ $multiSpecs = @(
 )
 
 $resStandard = $null
+$stdLocalDirectHash = ''
 if (Test-SuiteWanted 'Standard') {
     Write-Host '[2/8] Standard (9x9, direct) ...'
     $resStandard = Run-ThroughputMode -ModeName 'Standard' -GridX 9 -GridY 9 -IsIndirect $false -NumFrames $Frames -NumWarmup $Warmup -NumRepeats $Repeats -RefRgba $cpuRef9 -RefCovered ([int]$cpuRef9Json.covered_pixels) -ConfigSpecs $directSpecs
+    $stdLocalDirectHash = Get-DirectReferenceHashFromModeResult -ModeResult $resStandard -Label 'Standard'
 }
 
 $resLarge = $null
+$lgLocalDirectHash = ''
 if (Test-SuiteWanted 'Large') {
     Write-Host '[3/8] Large (27x30, direct) ...'
     $resLarge = Run-ThroughputMode -ModeName 'Large' -GridX 27 -GridY 30 -IsIndirect $false -NumFrames $Frames -NumWarmup $Warmup -NumRepeats $Repeats -RefRgba $cpuRef27 -RefCovered ([int]$cpuRef27Json.covered_pixels) -ConfigSpecs $directSpecs
+    $lgLocalDirectHash = Get-DirectReferenceHashFromModeResult -ModeResult $resLarge -Label 'Large'
 }
 
 $resIndirect = $null
 if (Test-SuiteWanted 'Indirect') {
     Write-Host '[4/8] Indirect (9x9, ExecuteIndirect DISPATCH_MESH) ...'
     $resIndirect = Run-ThroughputMode -ModeName 'Indirect' -GridX 9 -GridY 9 -IsIndirect $true -NumFrames $Frames -NumWarmup $Warmup -NumRepeats $Repeats -RefRgba $cpuRef9 -RefCovered ([int]$cpuRef9Json.covered_pixels) -ConfigSpecs $indirectSpecs
+    if ($stdLocalDirectHash) {
+        Assert-True ($resIndirect.reference.direct_reference_hash -eq $stdLocalDirectHash) ("Indirect direct_reference_hash={0} != Standard local hash={1}" -f $resIndirect.reference.direct_reference_hash, $stdLocalDirectHash)
+        $resIndirect.reference['local_direct_reference_hash'] = $stdLocalDirectHash
+        $resIndirect.reference['local_direct_reference_source'] = 'Standard_rs_direct_same_run'
+        $resIndirect.reference['local_direct_reference_match'] = $true
+    }
 }
 
 $resIndirectLarge = $null
 if (Test-SuiteWanted 'IndirectLarge') {
     Write-Host '[5/8] IndirectLarge (27x30, ExecuteIndirect DISPATCH_MESH) ...'
     $resIndirectLarge = Run-ThroughputMode -ModeName 'IndirectLarge' -GridX 27 -GridY 30 -IsIndirect $true -NumFrames $Frames -NumWarmup $Warmup -NumRepeats $Repeats -RefRgba $cpuRef27 -RefCovered ([int]$cpuRef27Json.covered_pixels) -ConfigSpecs $indirectSpecs
+    if ($lgLocalDirectHash) {
+        Assert-True ($resIndirectLarge.reference.direct_reference_hash -eq $lgLocalDirectHash) ("IndirectLarge direct_reference_hash={0} != Large local hash={1}" -f $resIndirectLarge.reference.direct_reference_hash, $lgLocalDirectHash)
+        $resIndirectLarge.reference['local_direct_reference_hash'] = $lgLocalDirectHash
+        $resIndirectLarge.reference['local_direct_reference_source'] = 'Large_rs_direct_same_run'
+        $resIndirectLarge.reference['local_direct_reference_match'] = $true
+    }
 }
 
 $resMultiDispatch = $null
@@ -1177,6 +1396,17 @@ function Run-ColdSuite {
             $cacheObj['probe_rejected'] = $probeCap.rejected_count
             $cacheObj['probe_ignored'] = $probeCap.ignored_count
         }
+        $pixelObj = [ordered]@{
+            pass_all = $true
+            max_channel_delta = $st.MaxDelta
+            big_pixels_gt2_max = $st.MaxBig
+            hashes = @($st.Hashes | Select-Object -Unique)
+        }
+        if ($IsIndirect) {
+            $pixelObj['direct_reference_hash'] = $directReferenceHash
+            $pixelObj['direct_reference_match'] = $true
+            $pixelObj['cpu_reference_compare'] = 'big_pixels_gt2 == 0 per rep'
+        }
         $configsOut[$sp.Name] = [ordered]@{
             label = $sp.Label
             pso_create_ms = $pSt
@@ -1218,9 +1448,9 @@ if ($null -ne $resAsMs)          { $modesOut['AsMs'] = $resAsMs }
 if ($null -ne $resCold1)         { $modesOut['ColdStart'] = $resCold1 }
 if ($null -ne $resCold16)        { $modesOut['ColdStartHeavy'] = $resCold16 }
 $results = [ordered]@{
-    schema = 'mesh-hybrid-rs-bench-v0103'
-    milestone = 'Hito 6.3'
-    version = '0.10.3'
+    schema = 'mesh-hybrid-rs-bench-v0104'
+    milestone = 'Hito 6.4'
+    version = '0.10.4'
     generated_at_utc = (Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ')
     sanitized = $false
     host = [ordered]@{
@@ -1249,7 +1479,7 @@ $sanJson = Sanitize-Text -Text ($sanObj | ConvertTo-Json -Depth 20)
 Write-Utf8File -Path $sanPath -Text $sanJson
 
 $lines = New-Object System.Collections.Generic.List[string]
-$lines.Add('=== mesh-hybrid-rs v0.10.3 (Hito 6.3) Benchmark Summary ===')
+$lines.Add('=== mesh-hybrid-rs v0.10.4 (Hito 6.4) Benchmark Summary ===')
 $lines.Add(("UTC: {0} | GPU: {1} (MeshShaderTier={2}, SM={3}) | CPUs: {4} | Agility: {5}" -f $results.generated_at_utc, $gpuCaps.adapter_name, $gpuCaps.MeshShaderTier, $gpuCaps.HighestShaderModel, [Environment]::ProcessorCount, $agilityVer))
 $lines.Add(("d3d12.dll: Rust={0} B (exports={1}) | C++={2} B (exports={3}) | MeshEmu={4} B" -f $binInfo.rust_d3d12_dll.bytes, $binInfo.rust_d3d12_dll.export_count, $binInfo.cpp_d3d12_dll.bytes, $binInfo.cpp_d3d12_dll.export_count, $binInfo.meshemu_d3d12_dll.bytes))
 $lines.Add(("Rust d3d12.dll imports: {0}" -f ($binInfo.rust_d3d12_dll.imports -join ', ')))

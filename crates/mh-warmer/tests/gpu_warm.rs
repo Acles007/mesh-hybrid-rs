@@ -57,7 +57,7 @@ use mh_dxil::meta::{
 use mh_warmer::bundle::{bundle_dir, load_bundle};
 use mh_warmer::d3d12::{
     build_default_gfx_state_bytes, create_hidden_device, create_null_vs_pso, create_root_signature,
-    query_pso_cache_identity, run_d3d12_warm, serialize_minimal_rs, AlignedStreamBuf,
+    query_pso_cache_identity, run_d3d12_warm, serialize_minimal_rs, AlignedStreamBuf, DebugState,
 };
 use mh_warmer::logic::{plan_all_jobs, BundleSummary, WarmerOptions};
 
@@ -487,7 +487,9 @@ fn gpu_warm_all_5_stages_zero_rejected_blobs_and_null_vs() {
     );
 
     // Reload into a FRESH D3D12 device and verify 0 rejected blobs!
-    let dev = create_hidden_device(&d3d, 0, "").unwrap();
+    let reload_opts = WarmerOptions::default();
+    let reload_debug = DebugState::new(false);
+    let dev = create_hidden_device(&d3d, &reload_opts, &reload_debug).unwrap();
     let (luid, dv, _name) = query_pso_cache_identity(&dev, &dxgi).unwrap();
     assert_eq!(luid, wr.adapter_luid);
     assert_eq!(dv, wr.driver_version);

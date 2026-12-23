@@ -132,4 +132,6 @@ Sondas `rs_prewarmed`: `ColdStart` `meta_hits=1/1`, `dxil_parses=0`, `lib_hits=2
 powershell -NoProfile -ExecutionPolicy Bypass -File scripts\run_hito3_benchmark.ps1 -OutDir build\bench_hito5b
 ```
 
-El script requiere los 16 bundles Hito 5B y el registry parcheado en `build\prep_hito5b\` (por defecto `RustBundlesSrc=build\prep_hito5b\cache2\v11`, `RustRegistrySrc=build\prep_hito5b\registry_hito5b.bin`) y el checkout C++ hermano para los binarios de referencia; no modifica `refs/`.
+El script requiere los 16 bundles Hito 5B y el registry parcheado y el checkout C++ hermano para los binarios de referencia; no modifica `refs/`.
+
+Resolución automática de insumos Rust Hito 5B (sin parches manuales): si no se pasan `-RustBundlesSrc/-RustRegistrySrc/-RustSidecarRsSrc/-RustSidecarShSrc/-RustGfxStateSrc`, el script busca en `build\prep_hito5b\` y, si no existe en un clon limpio, reutiliza los insumos de cualquier `build\bench_*\work\warm_inputs_rs\` (p. ej. una ejecución previa del propio benchmark). Si no encuentra candidatos, falla con un mensaje explícito indicando los parámetros exactos a pasar y la receta de warmup+prepare (`docs\BENCHMARK_HITO5B.md`, `mesh_warmer.exe --prepare`). En `Indirect`/`IndirectLarge` cada repetición se valida contra la referencia CPU (`big_pixels_gt2 == 0`) y contra el hash directo de la misma sesión/GPU (warmups directos Rust) y, cuando `Standard`/`Large` corren en la misma invocación, contra el hash Rust directo local de esa suite.
