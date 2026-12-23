@@ -5,6 +5,11 @@ use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use mh_abi::crc32_ieee;
+use mh_d3d12_raw::types::{
+    D3D12RootConstants, D3D12RootParameter1, D3D12RootParameter1Union,
+    D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS, D3D12_ROOT_SIGNATURE_FLAG_ALLOW_STREAM_OUTPUT,
+    D3D12_SHADER_VISIBILITY_ALL,
+};
 use mh_abi::registry::CONVERT_ABI_CURRENT;
 use mh_dxil::meta::{
     compute_bundle_crc, MetaFile, VariantMeta, K_DRAW_ARGS_OFFSET, K_META_HEADER_SIZE,
@@ -574,5 +579,97 @@ fn load_bundle_valid_and_rejects_corruption() {
     fs::write(dir.join("fast_cs.dxil"), b"FAKE_FAST_CX").unwrap();
     assert!(load_bundle(&root, layout_hash).is_err());
 
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn rs_flag_normalization_and_sample_rs_and_gfx_state_sanitize() {
+    // Pure `gfx_state` FLAGS sanitization does not need D3D12 or a GPU.
+    let mut gfx_state = mh_warmer::d3d12::build_default_gfx_state_bytes();
+    gfx_state.extend_from_slice(&20u32.to_le_bytes()); // FLAGS subobject type
+    gfx_state.extend_from_slice(&0xDEADu32.to_le_bytes()); // unknown bits + bit0
+    let sanitized =
+        mh_warmer::d3d12::sanitize_gfx_state_flags_bytes(&gfx_state).expect("sanitize flags");
+    assert_eq!(sanitized.len(), gfx_state.len());
+    let tail = &sanitized[sanitized.len() - 8..];
+    assert_eq!(u32::from_le_bytes([tail[0], tail[1], tail[2], tail[3]]), 20);
+    assert_eq!(
+        u32::from_le_bytes([tail[4], tail[5], tail[6], tail[7]]),
+        0xDEADu32 & 0x3
+    );
+    // Unchanged bytes when no FLAGS subobject exists.
+    let no_flags = mh_warmer::d3d12::build_default_gfx_state_bytes();
+    assert_eq!(
+        mh_warmer::d3d12::sanitize_gfx_state_flags_bytes(&no_flags).expect("sanitize no flags"),
+        no_flags
+    );
+
+    let Ok(d3d) = mh_d3d12_raw::RealD3D12::load(core::ptr::null_mut()) else {
+        eprintln!("skipping rs flag normalization test: System32\\d3d12.dll unavailable");
+        return;
+    };
+    let params = [D3D12RootParameter1 {
+        parameter_type: D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS,
+        data: D3D12RootParameter1Union {
+            constants: D3D12RootConstants {
+                shader_register: 1,
+                register_space: 0,
+                num_32bit_values: 4,
+            },
+        },
+        shader_visibility: D3D12_SHADER_VISIBILITY_ALL,
+    }];
+    // Old C++/v0.10.5 gfx sidecar flags: all DENY_* + ALLOW_STREAM_OUTPUT.
+    let orig_flags = 0x33Eu32 | D3D12_ROOT_SIGNATURE_FLAG_ALLOW_STREAM_OUTPUT;
+    let blob = mh_warmer::d3d12::serialize_rs(&d3d, &params, orig_flags)
+        .expect("serialize old-style gfx RS sidecar");
+    let normalized = mh_warmer::d3d12::normalize_gfx_root_signature_blob(&d3d, &blob)
+        .expect("normalize gfx flags");
+    let expected = mh_warmer::d3d12::gfx_root_signature_flags(orig_flags);
+    assert_eq!(expected, 0x41, "ALLOW_IA(0x1) | ALLOW_STREAM_OUTPUT(0x40)");
+    let got = mh_warmer::d3d12::root_signature_flags_from_blob(&d3d, &normalized)
+        .expect("read normalized flags");
+    assert_eq!(got, expected);
+    assert_eq!(got & 0x33E, 0, "all DENY_* flags cleared");
+    // Idempotent.
+    let normalized2 = mh_warmer::d3d12::normalize_gfx_root_signature_blob(&d3d, &normalized)
+        .expect("normalize idempotent");
+    assert_eq!(
+        mh_warmer::d3d12::root_signature_flags_from_blob(&d3d, &normalized2).unwrap(),
+        expected
+    );
+    // Generic rewrite with identity leaves flags untouched (compute parity).
+    let kept = mh_warmer::d3d12::rewrite_root_signature_flags(&d3d, &blob, |f| f)
+        .expect("rewrite identity");
+    assert_eq!(
+        mh_warmer::d3d12::root_signature_flags_from_blob(&d3d, &kept).unwrap(),
+        orig_flags
+    );
+
+    // emit_sample_root_signatures uses new GFX flags, compute keeps heap/0.
+    let root = temp_dir("sample_rs");
+    mh_warmer::d3d12::emit_sample_root_signatures(&root).expect("emit sample rs");
+    let rs_dir = root.join("rs");
+    let mut seen_orig = false;
+    let mut seen_gfx = false;
+    let mut seen_comp = false;
+    for ent in fs::read_dir(&rs_dir).unwrap() {
+        let p = ent.unwrap().path();
+        let name = p.file_name().unwrap().to_string_lossy().to_string();
+        let bytes = fs::read(&p).unwrap();
+        let flags = mh_warmer::d3d12::root_signature_flags_from_blob(&d3d, &bytes)
+            .unwrap_or_else(|e| panic!("flags {name}: {e}"));
+        if name.ends_with(".orig.bin") {
+            assert_eq!(flags, 0, "orig flags unchanged");
+            seen_orig = true;
+        } else if name.ends_with(".gfx.bin") {
+            assert_eq!(flags, 0x1, "sample gfx flags must be ALLOW_IA only");
+            seen_gfx = true;
+        } else if name.ends_with(".compute.bin") {
+            assert_eq!(flags, 0, "sample compute flags unchanged (heap/0)");
+            seen_comp = true;
+        }
+    }
+    assert!(seen_orig && seen_gfx && seen_comp);
     let _ = fs::remove_dir_all(&root);
 }

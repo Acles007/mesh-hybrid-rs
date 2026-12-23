@@ -207,6 +207,154 @@ impl StreamView {
             rs
         }
     }
+
+    /// Returns the ordered list of subobject type ids present in the stream.
+    pub fn subobject_types(&self) -> Vec<u32> {
+        self.items.iter().map(|it| it.typ).collect()
+    }
+
+    /// Human-readable comma-separated list of subobject names for diagnostics.
+    pub fn describe_subobjects(&self) -> String {
+        let mut out = String::new();
+        for (i, it) in self.items.iter().enumerate() {
+            if i > 0 {
+                out.push(',');
+            }
+            out.push_str(subobject_type_name(it.typ));
+        }
+        out
+    }
+
+    /// `true` if an `INPUT_LAYOUT` subobject is present (even if empty).
+    pub fn has_input_layout(&self) -> bool {
+        self.find(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_INPUT_LAYOUT).is_some()
+    }
+
+    /// Reads `(p_input_element_descs, num_elements)` from the `INPUT_LAYOUT`
+    /// subobject when present.
+    ///
+    /// # Safety
+    /// The underlying stream buffer must still be live and readable.
+    pub unsafe fn input_layout_info(&self) -> Option<(u64, u32)> {
+        let it = self.find(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_INPUT_LAYOUT)?;
+        if it.size < 24 {
+            return None;
+        }
+        // SAFETY: `SubObj<D3D12_INPUT_LAYOUT_DESC>` has `ptr` at +8 and `num_elements` at +16.
+        unsafe {
+            let mut p: *const c_void = ptr::null();
+            ptr::copy_nonoverlapping(
+                it.ptr.add(8),
+                &mut p as *mut _ as *mut u8,
+                size_of::<*const c_void>(),
+            );
+            let mut n = 0u32;
+            ptr::copy_nonoverlapping(it.ptr.add(16), &mut n as *mut _ as *mut u8, 4);
+            Some((p as u64, n))
+        }
+    }
+
+    /// Reads the `FLAGS` subobject value (`D3D12_PIPELINE_STATE_FLAGS`) if present.
+    pub fn read_flags(&self) -> Option<u32> {
+        let it = self.find(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_FLAGS)?;
+        if it.size < 8 {
+            return None;
+        }
+        // SAFETY: `SubObj<D3D12_PIPELINE_STATE_FLAGS>` has the u32 inner at +4.
+        let mut v = 0u32;
+        unsafe {
+            ptr::copy_nonoverlapping(it.ptr.add(4), &mut v as *mut _ as *mut u8, 4);
+        }
+        Some(v)
+    }
+}
+
+/// Human-readable name for a `D3D12_PIPELINE_STATE_SUBOBJECT_TYPE` value.
+pub fn subobject_type_name(t: D3D12PipelineStateSubobjectType) -> &'static str {
+    match t {
+        D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_ROOT_SIGNATURE => "ROOT_SIGNATURE",
+        D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_VS => "VS",
+        D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PS => "PS",
+        D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DS => "DS",
+        D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_HS => "HS",
+        D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_GS => "GS",
+        D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_CS => "CS",
+        D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_STREAM_OUTPUT => "STREAM_OUTPUT",
+        D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_BLEND => "BLEND",
+        D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_SAMPLE_MASK => "SAMPLE_MASK",
+        D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RASTERIZER => "RASTERIZER",
+        D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL => "DEPTH_STENCIL",
+        D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_INPUT_LAYOUT => "INPUT_LAYOUT",
+        D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_IB_STRIP_CUT_VALUE => "IB_STRIP_CUT_VALUE",
+        D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PRIMITIVE_TOPOLOGY => "PRIMITIVE_TOPOLOGY",
+        D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RENDER_TARGET_FORMATS => "RT_FORMATS",
+        D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL_FORMAT => "DEPTH_STENCIL_FORMAT",
+        D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_SAMPLE_DESC => "SAMPLE_DESC",
+        D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_NODE_MASK => "NODE_MASK",
+        D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_CACHED_PSO => "CACHED_PSO",
+        D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_FLAGS => "FLAGS",
+        D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL1 => "DEPTH_STENCIL1",
+        D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_VIEW_INSTANCING => "VIEW_INSTANCING",
+        D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_AS => "AS",
+        D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_MS => "MS",
+        D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL2 => "DEPTH_STENCIL2",
+        D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RASTERIZER1 => "RASTERIZER1",
+        D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RASTERIZER2 => "RASTERIZER2",
+        _ => "UNKNOWN",
+    }
+}
+
+/// `D3D12_PIPELINE_STATE_FLAG_TOOL_DEBUG` (0x1).
+pub const D3D12_PIPELINE_STATE_FLAG_TOOL_DEBUG: u32 = 0x1;
+/// `D3D12_PIPELINE_STATE_FLAG_ALLOW_DERIVATION` (0x2).
+pub const D3D12_PIPELINE_STATE_FLAG_ALLOW_DERIVATION: u32 = 0x2;
+
+/// Sanitizes a `FLAGS` subobject value for a converted graphics PSO: keeps only
+/// documented `D3D12_PIPELINE_STATE_FLAGS` bits and clears unknown garbage that
+/// would make `CreatePipelineState` fail with `E_INVALIDARG`.
+pub fn sanitize_gfx_pipeline_flags(flags: u32) -> u32 {
+    flags & (D3D12_PIPELINE_STATE_FLAG_TOOL_DEBUG | D3D12_PIPELINE_STATE_FLAG_ALLOW_DERIVATION)
+}
+
+/// Lightweight diagnostic snapshot of a raw pipeline-state stream buffer.
+#[derive(Clone, Debug, Default)]
+pub struct StreamDiag {
+    pub ok: bool,
+    pub types: Vec<u32>,
+    pub description: String,
+    pub flags: Option<u32>,
+    pub has_input_layout: bool,
+    pub input_layout_elements: Option<u32>,
+}
+
+/// Parses a raw (8-byte aligned) pipeline-state stream byte slice for logging.
+/// Never returns dangling pointers: all data is copied into owned values.
+pub fn inspect_stream_bytes(bytes: &[u8]) -> StreamDiag {
+    if bytes.is_empty() || !bytes.len().is_multiple_of(8) {
+        return StreamDiag::default();
+    }
+    let desc = D3D12PipelineStateStreamDesc {
+        size_in_bytes: bytes.len(),
+        p_pipeline_state_subobject_stream: bytes.as_ptr() as *mut c_void,
+    };
+    // SAFETY: `desc` references `bytes`, which is readable for `bytes.len()` during this call.
+    let sv = unsafe { StreamView::parse(&desc) };
+    if !sv.ok {
+        return StreamDiag::default();
+    }
+    let mut d = StreamDiag {
+        ok: true,
+        types: sv.subobject_types(),
+        description: sv.describe_subobjects(),
+        flags: sv.read_flags(),
+        has_input_layout: sv.has_input_layout(),
+        input_layout_elements: None,
+    };
+    // SAFETY: `bytes` is still alive inside this function.
+    if let Some((_, n)) = unsafe { sv.input_layout_info() } {
+        d.input_layout_elements = Some(n);
+    }
+    d
 }
 
 /// Guaranteed 8-byte-aligned backing buffer for `D3D12_PIPELINE_STATE_STREAM_DESC`.
@@ -277,6 +425,23 @@ impl AlignedStreamBuf {
             },
         }
     }
+
+    /// Appends an empty `D3D12_INPUT_LAYOUT_DESC` subobject
+    /// (`p_input_element_descs = null`, `num_elements = 0`, 24 bytes total).
+    ///
+    /// Converted graphics PSOs (vertex+pixel) created from a mesh pipeline state
+    /// stream must not inherit a non-empty input layout: the converted pipeline
+    /// pulls everything from the emulated vertices. The root signature must be
+    /// created with `ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT` for this subobject to
+    /// be accepted by the driver.
+    pub fn append_empty_input_layout(&mut self) {
+        // SubObj<D3D12_INPUT_LAYOUT_DESC>: u32 type (0..4), pad (4..8),
+        // p_input_element_descs = null (8..16), num_elements = 0 (16..20),
+        // tail padding (20..24).
+        let mut raw = [0u8; 24];
+        raw[0..4].copy_from_slice(&D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_INPUT_LAYOUT.to_le_bytes());
+        self.append_raw(&raw);
+    }
 }
 
 #[cfg(test)]
@@ -320,6 +485,45 @@ mod tests {
             assert_eq!(as_bc.bytecode_length, 16);
             assert!(sv.find(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_VS).is_none());
         }
+    }
+
+    #[test]
+    fn empty_input_layout_and_diagnostics_helpers() {
+        let mut buf = AlignedStreamBuf::new();
+        buf.append_subobj(
+            D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_ROOT_SIGNATURE,
+            ptr::null_mut::<ID3D12RootSignature>(),
+        );
+        buf.append_empty_input_layout();
+        buf.append_subobj(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_FLAGS, 0x2u32);
+        let desc = buf.as_mut_stream_desc();
+        // SAFETY: `buf` is alive for the duration of the check.
+        let sv = unsafe { StreamView::parse(&desc) };
+        assert!(sv.ok);
+        assert!(sv.has_input_layout());
+        // SAFETY: `buf` is alive.
+        let (p, n) = unsafe { sv.input_layout_info() }.expect("input layout info");
+        assert_eq!(p, 0);
+        assert_eq!(n, 0);
+        assert_eq!(sv.read_flags(), Some(0x2));
+        let types = sv.subobject_types();
+        assert_eq!(
+            types,
+            vec![
+                D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_ROOT_SIGNATURE,
+                D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_INPUT_LAYOUT,
+                D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_FLAGS,
+            ]
+        );
+        let desc_str = sv.describe_subobjects();
+        assert_eq!(desc_str, "ROOT_SIGNATURE,INPUT_LAYOUT,FLAGS");
+
+        let diag = inspect_stream_bytes(buf.as_bytes());
+        assert!(diag.ok);
+        assert_eq!(diag.flags, Some(0x2));
+        assert!(diag.has_input_layout);
+        assert_eq!(diag.input_layout_elements, Some(0));
+        assert!(diag.description.contains("INPUT_LAYOUT"));
     }
 
     #[test]

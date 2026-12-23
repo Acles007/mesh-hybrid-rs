@@ -30,8 +30,8 @@ use mh_d3d12_raw::guids::{
     CLSID_D3D12_SDK_CONFIGURATION, IID_ID3D10_DEVICE, IID_ID3D11_DEVICE, IID_ID3D12_DEBUG,
     IID_ID3D12_DEVICE, IID_ID3D12_DEVICE1, IID_ID3D12_DEVICE2, IID_ID3D12_DEVICE6,
     IID_ID3D12_INFO_QUEUE, IID_ID3D12_PIPELINE_LIBRARY1, IID_ID3D12_PIPELINE_STATE,
-    IID_ID3D12_ROOT_SIGNATURE, IID_ID3D12_SDK_CONFIGURATION, IID_IDXGI_ADAPTER1,
-    IID_IDXGI_FACTORY4,
+    IID_ID3D12_ROOT_SIGNATURE, IID_ID3D12_SDK_CONFIGURATION,
+    IID_ID3D12_VERSIONED_ROOT_SIGNATURE_DESERIALIZER, IID_IDXGI_ADAPTER1, IID_IDXGI_FACTORY4,
 };
 use mh_d3d12_raw::types::{
     D3D12BlendDesc, D3D12CachedPipelineState, D3D12ComputePipelineStateDesc, D3D12DepthStencilDesc,
@@ -52,15 +52,38 @@ use mh_d3d12_raw::types::{
     D3D12_MESSAGE_SEVERITY_WARNING,
     D3D12_PIPELINE_STATE_FLAG_NONE, D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_BLEND,
     D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL,
+    D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL1,
+    D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL2,
+    D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL_FORMAT,
+    D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_FLAGS,
+    D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_IB_STRIP_CUT_VALUE,
+    D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_INPUT_LAYOUT,
+    D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_NODE_MASK,
     D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PRIMITIVE_TOPOLOGY,
     D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PS, D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RASTERIZER,
+    D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RASTERIZER1,
+    D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RASTERIZER2,
     D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RENDER_TARGET_FORMATS,
     D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_ROOT_SIGNATURE,
-    D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_SAMPLE_DESC, D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_VS,
+    D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_SAMPLE_DESC,
+    D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_SAMPLE_MASK, D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_VS,
+    D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_VIEW_INSTANCING,
     D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE, D3D12_ROOT_DESCRIPTOR_FLAG_DATA_VOLATILE,
     D3D12_ROOT_DESCRIPTOR_FLAG_NONE, D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS,
     D3D12_ROOT_PARAMETER_TYPE_CBV, D3D12_ROOT_PARAMETER_TYPE_SRV, D3D12_ROOT_PARAMETER_TYPE_UAV,
-    D3D12_ROOT_SIGNATURE_FLAG_NONE, D3D12_SHADER_VISIBILITY_ALL, D3D12_STENCIL_OP_KEEP,
+    D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT,
+    D3D12_ROOT_SIGNATURE_FLAG_ALLOW_STREAM_OUTPUT,
+    D3D12_ROOT_SIGNATURE_FLAG_CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED,
+    D3D12_ROOT_SIGNATURE_FLAG_DENY_AMPLIFICATION_SHADER_ROOT_ACCESS,
+    D3D12_ROOT_SIGNATURE_FLAG_DENY_DOMAIN_SHADER_ROOT_ACCESS,
+    D3D12_ROOT_SIGNATURE_FLAG_DENY_GEOMETRY_SHADER_ROOT_ACCESS,
+    D3D12_ROOT_SIGNATURE_FLAG_DENY_HULL_SHADER_ROOT_ACCESS,
+    D3D12_ROOT_SIGNATURE_FLAG_DENY_MESH_SHADER_ROOT_ACCESS,
+    D3D12_ROOT_SIGNATURE_FLAG_DENY_PIXEL_SHADER_ROOT_ACCESS,
+    D3D12_ROOT_SIGNATURE_FLAG_DENY_VERTEX_SHADER_ROOT_ACCESS,
+    D3D12_ROOT_SIGNATURE_FLAG_NONE,
+    D3D12_ROOT_SIGNATURE_FLAG_SAMPLER_HEAP_DIRECTLY_INDEXED, D3D12_SHADER_VISIBILITY_ALL,
+    D3D12_STENCIL_OP_KEEP,
     D3D_FEATURE_LEVEL_12_0, D3D_FEATURE_LEVEL_12_1, D3D_FEATURE_LEVEL_12_2,
     D3D_ROOT_SIGNATURE_VERSION_1_1, DXGI_FORMAT_R8G8B8A8_UNORM, E_FAIL, E_INVALIDARG,
     E_NOINTERFACE,
@@ -68,9 +91,10 @@ use mh_d3d12_raw::types::{
 use mh_d3d12_raw::vtables::{
     ID3D12Debug, ID3D12Device, ID3D12Device1, ID3D12Device2, ID3D12Device6, ID3D12InfoQueue,
     ID3D12PipelineLibrary, ID3D12PipelineLibrary1, ID3D12PipelineState, ID3D12RootSignature,
-    ID3D12SDKConfiguration, ID3DBlob, IDXGIAdapter, IDXGIAdapter1, IDXGIFactory4,
+    ID3D12SDKConfiguration, ID3D12VersionedRootSignatureDeserializer, ID3DBlob, IDXGIAdapter,
+    IDXGIAdapter1, IDXGIFactory4,
 };
-use mh_d3d12_raw::{ComPtr, DxcSession, RealD3D12, RealDxgi};
+use mh_d3d12_raw::{ComPtr, DxcSession, RealD3D12, RealDxgi, HRESULT};
 use mh_dxil::null_vs_bytecode;
 use windows_sys::Win32::Foundation::{
     CloseHandle, HMODULE, WAIT_OBJECT_0, WAIT_TIMEOUT,
@@ -161,6 +185,27 @@ impl AlignedStreamBuf {
             } else {
                 self.words.as_mut_ptr() as *mut c_void
             },
+        }
+    }
+
+    /// Appends an empty `D3D12_INPUT_LAYOUT_DESC` subobject (24 bytes,
+    /// `p_input_element_descs = null`, `num_elements = 0`) to match the runtime
+    /// converted-graphics-PSO stream built by `mh-emu`.
+    pub fn append_empty_input_layout(&mut self) {
+        let mut raw = [0u8; 24];
+        raw[0..4].copy_from_slice(
+            &D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_INPUT_LAYOUT.to_le_bytes(),
+        );
+        let n_words = raw.len().div_ceil(8);
+        let start = self.words.len();
+        self.words.resize(start + n_words, 0);
+        // SAFETY: `self.words[start..]` has `n_words * 8 >= raw.len()` writable bytes.
+        unsafe {
+            ptr::copy_nonoverlapping(
+                raw.as_ptr(),
+                self.words[start..].as_mut_ptr() as *mut u8,
+                raw.len(),
+            );
         }
     }
 }
@@ -260,32 +305,6 @@ pub fn build_gfx_stream(
     minimal: bool,
 ) -> AlignedStreamBuf {
     let mut s = AlignedStreamBuf::new();
-    s.append(
-        D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_VS,
-        D3D12ShaderBytecode {
-            p_shader_bytecode: vs.as_ptr() as *const c_void,
-            bytecode_length: vs.len(),
-        },
-    );
-    if let Some(ps_bytes) = ps {
-        if !ps_bytes.is_empty() {
-            s.append(
-                D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PS,
-                D3D12ShaderBytecode {
-                    p_shader_bytecode: ps_bytes.as_ptr() as *const c_void,
-                    bytecode_length: ps_bytes.len(),
-                },
-            );
-        }
-    }
-    s.append(
-        D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_ROOT_SIGNATURE,
-        rs as *mut c_void,
-    );
-    s.append(
-        D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PRIMITIVE_TOPOLOGY,
-        D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE,
-    );
     if !minimal {
         s.append(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RASTERIZER, default_rasterizer());
         s.append(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_BLEND, default_blend());
@@ -305,6 +324,35 @@ pub fn build_gfx_stream(
             },
         );
     }
+    // Same subobject order as `mh-emu` converted GFX streams:
+    // non-mesh state, empty INPUT_LAYOUT, ROOT_SIGNATURE, PS, VS, TOPOLOGY.
+    s.append_empty_input_layout();
+    s.append(
+        D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_ROOT_SIGNATURE,
+        rs as *mut c_void,
+    );
+    if let Some(ps_bytes) = ps {
+        if !ps_bytes.is_empty() {
+            s.append(
+                D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PS,
+                D3D12ShaderBytecode {
+                    p_shader_bytecode: ps_bytes.as_ptr() as *const c_void,
+                    bytecode_length: ps_bytes.len(),
+                },
+            );
+        }
+    }
+    s.append(
+        D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_VS,
+        D3D12ShaderBytecode {
+            p_shader_bytecode: vs.as_ptr() as *const c_void,
+            bytecode_length: vs.len(),
+        },
+    );
+    s.append(
+        D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PRIMITIVE_TOPOLOGY,
+        D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE,
+    );
     s
 }
 
@@ -489,6 +537,285 @@ pub fn serialize_rs(
     Ok(bytes)
 }
 
+// ---------------------------------------------------------------------------
+// Root signature flag normalization (v0.10.6 Bloque 3 parity with mh-emu)
+// ---------------------------------------------------------------------------
+
+/// All `DENY_*_SHADER_ROOT_ACCESS` flags that must be cleared on the GFX/host
+/// root signature variant.
+const GFX_RS_DENY_SHADER_ROOT_ACCESS: u32 = D3D12_ROOT_SIGNATURE_FLAG_DENY_VERTEX_SHADER_ROOT_ACCESS
+    | D3D12_ROOT_SIGNATURE_FLAG_DENY_HULL_SHADER_ROOT_ACCESS
+    | D3D12_ROOT_SIGNATURE_FLAG_DENY_DOMAIN_SHADER_ROOT_ACCESS
+    | D3D12_ROOT_SIGNATURE_FLAG_DENY_GEOMETRY_SHADER_ROOT_ACCESS
+    | D3D12_ROOT_SIGNATURE_FLAG_DENY_PIXEL_SHADER_ROOT_ACCESS
+    | D3D12_ROOT_SIGNATURE_FLAG_DENY_AMPLIFICATION_SHADER_ROOT_ACCESS
+    | D3D12_ROOT_SIGNATURE_FLAG_DENY_MESH_SHADER_ROOT_ACCESS;
+
+/// Computes the converted GFX root signature flags from the original flags:
+/// clears every `DENY_*_ROOT_ACCESS`, keeps `ALLOW_STREAM_OUTPUT` and the
+/// heap-direct flags, and forces `ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT`.
+/// Matches `mh-emu::root_sig` v0.10.6 parity.
+pub fn gfx_root_signature_flags(orig: u32) -> u32 {
+    let without_deny = orig & !GFX_RS_DENY_SHADER_ROOT_ACCESS;
+    let kept = without_deny
+        & (D3D12_ROOT_SIGNATURE_FLAG_ALLOW_STREAM_OUTPUT
+            | D3D12_ROOT_SIGNATURE_FLAG_CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED
+            | D3D12_ROOT_SIGNATURE_FLAG_SAMPLER_HEAP_DIRECTLY_INDEXED);
+    kept | D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT
+}
+
+/// Sanitizes `D3D12_PIPELINE_STATE_FLAGS` subobject values for converted GFX
+/// streams (parity with `mh-emu::stream::sanitize_gfx_pipeline_flags`): keeps
+/// only the documented `TOOL_DEBUG`/`ALLOW_DERIVATION` bits.
+pub fn sanitize_gfx_pipeline_flags(flags: u32) -> u32 {
+    flags & 0x3
+}
+
+fn rs_blob_error_message(prefix: &str, hr: HRESULT, err_blob: Option<&ComPtr<ID3DBlob>>) -> String {
+    let mut msg = format!("{prefix} hr=0x{:08x}", hr as u32);
+    if let Some(eb) = err_blob {
+        let mut b = blob_bytes(eb);
+        while b.last() == Some(&0) {
+            b.pop();
+        }
+        if !b.is_empty() {
+            msg.push(' ');
+            msg.push_str(&String::from_utf8_lossy(&b));
+        }
+    }
+    msg
+}
+
+/// Rewrites the flags of a serialized root signature blob using the real D3D12
+/// deserializer/serializer. All parameters and static samplers are preserved
+/// with pointers valid while the deserializer lives; `map_flags` receives the
+/// original version-1.1 flags and returns the new flags.
+pub fn rewrite_root_signature_flags(
+    d3d: &RealD3D12,
+    blob: &[u8],
+    map_flags: impl Fn(u32) -> u32,
+) -> Result<Vec<u8>, String> {
+    if blob.len() < 16 {
+        return Err("root signature blob too small".to_string());
+    }
+    let create_deser = d3d
+        .create_versioned_rs_deserializer
+        .ok_or_else(|| "D3D12CreateVersionedRootSignatureDeserializer unavailable".to_string())?;
+    let serialize = d3d
+        .serialize_versioned_root_signature
+        .ok_or_else(|| "D3D12SerializeVersionedRootSignature unavailable".to_string())?;
+
+    let mut des_raw: *mut c_void = ptr::null_mut();
+    // SAFETY: `blob` is readable for `blob.len()` bytes during the call.
+    let hr = unsafe {
+        create_deser(
+            blob.as_ptr() as *const c_void,
+            blob.len(),
+            &IID_ID3D12_VERSIONED_ROOT_SIGNATURE_DESERIALIZER,
+            &mut des_raw,
+        )
+    };
+    if hr < 0 || des_raw.is_null() {
+        if !des_raw.is_null() {
+            // SAFETY: failed call may still return an owning pointer; release it.
+            drop(unsafe { ComPtr::from_raw(des_raw as *mut ID3D12VersionedRootSignatureDeserializer) });
+        }
+        return Err(format!(
+            "D3D12CreateVersionedRootSignatureDeserializer failed hr=0x{:08x}",
+            hr as u32
+        ));
+    }
+    // SAFETY: create_deser succeeded with IID_ID3D12_VERSIONED_ROOT_SIGNATURE_DESERIALIZER.
+    let des = unsafe {
+        ComPtr::from_raw(des_raw as *mut ID3D12VersionedRootSignatureDeserializer)
+    }
+    .ok_or_else(|| "null root signature deserializer".to_string())?;
+
+    let mut vd_ptr: *const D3D12VersionedRootSignatureDesc = ptr::null();
+    // SAFETY: `des` is live; `vd_ptr` remains owned by `des` until it drops.
+    let hr = unsafe {
+        ((*(*des.as_ptr()).vtbl).get_root_signature_desc_at_version)(
+            des.as_ptr(),
+            D3D_ROOT_SIGNATURE_VERSION_1_1,
+            &mut vd_ptr,
+        )
+    };
+    if hr < 0 || vd_ptr.is_null() {
+        return Err(format!(
+            "GetRootSignatureDescAtVersion failed hr=0x{:08x}",
+            hr as u32
+        ));
+    }
+    // SAFETY: version 1.1 was requested, so `desc_1_1` is the active member.
+    let d = unsafe { &(*vd_ptr).desc.desc_1_1 };
+    let new_desc = D3D12RootSignatureDesc1 {
+        num_parameters: d.num_parameters,
+        p_parameters: d.p_parameters,
+        num_static_samplers: d.num_static_samplers,
+        p_static_samplers: d.p_static_samplers,
+        flags: map_flags(d.flags),
+    };
+    let vd = D3D12VersionedRootSignatureDesc {
+        version: D3D_ROOT_SIGNATURE_VERSION_1_1,
+        desc: D3D12VersionedRootSignatureDescUnion {
+            desc_1_1: new_desc,
+        },
+    };
+    let mut out_raw: *mut ID3DBlob = ptr::null_mut();
+    let mut err_raw: *mut ID3DBlob = ptr::null_mut();
+    // SAFETY: `vd` and the parameter/sampler arrays referenced through `des`
+    // remain live for the synchronous serialize call.
+    let hr = unsafe {
+        serialize(
+            &vd as *const _ as *const c_void,
+            &mut out_raw,
+            &mut err_raw,
+        )
+    };
+    // SAFETY: owning blob pointers returned by DX12 (or null).
+    let out_blob = unsafe { ComPtr::from_raw(out_raw) };
+    // SAFETY: same as above.
+    let err_blob = unsafe { ComPtr::from_raw(err_raw) };
+    if hr < 0 || out_blob.is_none() {
+        return Err(rs_blob_error_message(
+            "D3D12SerializeVersionedRootSignature(rewrite flags)",
+            hr,
+            err_blob.as_ref(),
+        ));
+    }
+    let bytes = blob_bytes(out_blob.as_ref().unwrap());
+    if bytes.is_empty() {
+        return Err("rewritten root signature blob is empty".to_string());
+    }
+    Ok(bytes)
+}
+
+/// Normalizes a GFX root signature sidecar blob to the v0.10.6 GFX flags
+/// (`ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT` forced, all `DENY_*` cleared, heap
+/// and stream-output flags preserved).
+pub fn normalize_gfx_root_signature_blob(d3d: &RealD3D12, blob: &[u8]) -> Result<Vec<u8>, String> {
+    rewrite_root_signature_flags(d3d, blob, gfx_root_signature_flags)
+}
+
+/// Reads the serialized root signature flags (converted to v1.1 desc) via the
+/// real D3D12 deserializer. Used by tests/diagnostics.
+pub fn root_signature_flags_from_blob(d3d: &RealD3D12, blob: &[u8]) -> Result<u32, String> {
+    if blob.len() < 16 {
+        return Err("root signature blob too small".to_string());
+    }
+    let create_deser = d3d
+        .create_versioned_rs_deserializer
+        .ok_or_else(|| "D3D12CreateVersionedRootSignatureDeserializer unavailable".to_string())?;
+    let mut des_raw: *mut c_void = ptr::null_mut();
+    // SAFETY: `blob` is readable for `blob.len()` bytes during the call.
+    let hr = unsafe {
+        create_deser(
+            blob.as_ptr() as *const c_void,
+            blob.len(),
+            &IID_ID3D12_VERSIONED_ROOT_SIGNATURE_DESERIALIZER,
+            &mut des_raw,
+        )
+    };
+    if hr < 0 || des_raw.is_null() {
+        if !des_raw.is_null() {
+            // SAFETY: release any owning pointer returned on failure.
+            drop(unsafe { ComPtr::from_raw(des_raw as *mut ID3D12VersionedRootSignatureDeserializer) });
+        }
+        return Err(format!(
+            "D3D12CreateVersionedRootSignatureDeserializer failed hr=0x{:08x}",
+            hr as u32
+        ));
+    }
+    // SAFETY: create_deser succeeded with the requested IID.
+    let des = unsafe {
+        ComPtr::from_raw(des_raw as *mut ID3D12VersionedRootSignatureDeserializer)
+    }
+    .ok_or_else(|| "null root signature deserializer".to_string())?;
+    let mut vd_ptr: *const D3D12VersionedRootSignatureDesc = ptr::null();
+    // SAFETY: `des` is live; `vd_ptr` remains owned by `des`.
+    let hr = unsafe {
+        ((*(*des.as_ptr()).vtbl).get_root_signature_desc_at_version)(
+            des.as_ptr(),
+            D3D_ROOT_SIGNATURE_VERSION_1_1,
+            &mut vd_ptr,
+        )
+    };
+    if hr < 0 || vd_ptr.is_null() {
+        return Err(format!(
+            "GetRootSignatureDescAtVersion failed hr=0x{:08x}",
+            hr as u32
+        ));
+    }
+    // SAFETY: version 1.1 was requested.
+    Ok(unsafe { (*vd_ptr).desc.desc_1_1.flags })
+}
+
+fn gfx_state_subobj_size(t: D3D12PipelineStateSubobjectType) -> Option<usize> {
+    // Sizes (8-byte aligned) for the POD-safe GFX subobjects permitted in
+    // `gfx_state.bin` by `mh-abi::pso_cache::is_safe_pod_gfx_subobject`.
+    match t {
+        D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_BLEND => Some(336),
+        D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_SAMPLE_MASK => Some(8),
+        D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RASTERIZER => Some(48),
+        D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL => Some(56),
+        D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_INPUT_LAYOUT => Some(24),
+        D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_IB_STRIP_CUT_VALUE => Some(8),
+        D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RENDER_TARGET_FORMATS => Some(40),
+        D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL_FORMAT => Some(8),
+        D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_SAMPLE_DESC => Some(16),
+        D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_NODE_MASK => Some(8),
+        D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_FLAGS => Some(8),
+        D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL1 => Some(64),
+        D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_VIEW_INSTANCING => Some(32),
+        D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL2 => Some(64),
+        D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RASTERIZER1 => Some(48),
+        D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RASTERIZER2 => Some(48),
+        _ => None,
+    }
+}
+
+/// Sanitizes any `FLAGS` subobject in a `gfx_state.bin` stream (keeping all
+/// other subobjects byte-identical). Returns `None` if the stream cannot be
+/// parsed, in which case callers keep using the raw bytes (parity with
+/// `mh-emu::stream::sanitize_gfx_pipeline_flags`).
+pub fn sanitize_gfx_state_flags_bytes(gfx_state: &[u8]) -> Option<Vec<u8>> {
+    if gfx_state.is_empty() || !gfx_state.len().is_multiple_of(8) {
+        return None;
+    }
+    let mut out = gfx_state.to_vec();
+    let mut off = 0usize;
+    while off < out.len() {
+        if off + 4 > out.len() {
+            return None;
+        }
+        let typ = u32::from_le_bytes([
+            out[off],
+            out[off + 1],
+            out[off + 2],
+            out[off + 3],
+        ]);
+        let sz = gfx_state_subobj_size(typ)?;
+        if sz < 8 || off + sz > out.len() {
+            return None;
+        }
+        if typ == D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_FLAGS {
+            let old = u32::from_le_bytes([
+                out[off + 4],
+                out[off + 5],
+                out[off + 6],
+                out[off + 7],
+            ]);
+            let new = sanitize_gfx_pipeline_flags(old);
+            out[off + 4..off + 8].copy_from_slice(&new.to_le_bytes());
+        }
+        off += sz;
+    }
+    if off != out.len() {
+        return None;
+    }
+    Some(out)
+}
+
 pub fn serialize_minimal_rs(d3d: &RealD3D12) -> Result<Vec<u8>, String> {
     let mut params = Vec::with_capacity(4);
     append_emu_params(&mut params);
@@ -532,11 +859,17 @@ fn sha256_hex_full(data: &[u8]) -> String {
 pub fn emit_sample_root_signatures(dir: &Path) -> Result<String, String> {
     let d3d = RealD3D12::load(ptr::null_mut()).map_err(|e| e.to_string())?;
     let base = make_sample_base_params();
-    let orig_blob = serialize_rs(&d3d, &base, D3D12_ROOT_SIGNATURE_FLAG_NONE)?;
+    let orig_flags = D3D12_ROOT_SIGNATURE_FLAG_NONE;
+    let orig_blob = serialize_rs(&d3d, &base, orig_flags)?;
     let mut variant = base;
     append_emu_params(&mut variant);
-    let gfx_blob = serialize_rs(&d3d, &variant, D3D12_ROOT_SIGNATURE_FLAG_NONE)?;
-    let comp_blob = serialize_rs(&d3d, &variant, D3D12_ROOT_SIGNATURE_FLAG_NONE)?;
+    // v0.10.6 Bloque 3 parity: the GFX variant clears all DENY_* flags and
+    // forces ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT; the compute variant keeps
+    // heap-only flags (none for the sample).
+    let gfx_flags = gfx_root_signature_flags(orig_flags);
+    let comp_flags = D3D12_ROOT_SIGNATURE_FLAG_NONE;
+    let gfx_blob = serialize_rs(&d3d, &variant, gfx_flags)?;
+    let comp_blob = serialize_rs(&d3d, &variant, comp_flags)?;
 
     let hash64 = sha256_u64(&orig_blob);
     let hash16 = format_hex16(hash64);
@@ -1783,9 +2116,24 @@ pub fn run_d3d12_warm(
                 }
             }
             if let Some(blob) = load_rs_sidecar(&rs_dirs, &h16, "gfx") {
-                if let Ok(rs) = create_root_signature(&dev, &blob) {
+                let normalized = normalize_gfx_root_signature_blob(&d3d, &blob);
+                let (blob_to_use, source) = match normalized {
+                    Ok(nb) => (nb, "sidecar_flags_normalized"),
+                    Err(_) => (blob.clone(), "sidecar"),
+                };
+                let mut created = create_root_signature(&dev, &blob_to_use);
+                if created.is_err() && source != "sidecar" {
+                    // Fallback to the raw sidecar behavior if the normalized
+                    // blob was rejected for any reason.
+                    created = create_root_signature(&dev, &blob);
+                    if let Ok(rs) = created {
+                        brs.gfx = SendRsPtr(rs.as_ptr());
+                        brs.gfx_source = "sidecar";
+                        created_rs.push(rs);
+                    }
+                } else if let Ok(rs) = created {
                     brs.gfx = SendRsPtr(rs.as_ptr());
-                    brs.gfx_source = "sidecar";
+                    brs.gfx_source = source;
                     created_rs.push(rs);
                 }
             }
@@ -1907,6 +2255,13 @@ pub fn run_d3d12_warm(
                             if let Ok(mut stream) =
                                 AlignedStreamBuf::from_bytes_aligned(&gfx_state)
                             {
+                                // Warm stream must use the same sanitized FLAGS and
+                                // empty INPUT_LAYOUT ordering as mh-emu converted GFX PSOs.
+                                let stream_gfx_state = sanitize_gfx_state_flags_bytes(&gfx_state)
+                                    .unwrap_or_else(|| gfx_state.clone());
+                                stream = AlignedStreamBuf::from_bytes_aligned(&stream_gfx_state)
+                                    .unwrap_or(stream);
+                                stream.append_empty_input_layout();
                                 stream.append(
                                     D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_ROOT_SIGNATURE,
                                     brs.gfx.0 as *mut c_void,

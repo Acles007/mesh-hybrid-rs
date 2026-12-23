@@ -147,6 +147,11 @@ pub struct ClState {
     // Async readback slots for `TopologyCache` compaction live index counts
     // (`slot`, generation `token`) reserved by this recording.
     pub topo_rb_slots: Vec<(u32, u64)>,
+
+    /// `true` when the command list used Enhanced Barriers (`ID3D12GraphicsCommandList7::Barrier`).
+    /// Legacy `ResourceBarrier` calls must not be mixed with Enhanced Barriers on the same
+    /// command list, so `TopologyCache` is disabled fail-safe for such lists.
+    pub enhanced_barriers_seen: bool,
 }
 
 static NEXT_CL_ID: AtomicU64 = AtomicU64::new(1);
@@ -197,6 +202,7 @@ impl ClState {
             has_pending_dispatches: false,
             prof_samples: Vec::new(),
             topo_rb_slots: Vec::new(),
+            enhanced_barriers_seen: false,
         }
     }
 
@@ -236,6 +242,7 @@ impl ClState {
         self.cmp.reset(0);
         self.clear_pending_dispatches();
         self.emu_dirty_reset();
+        self.enhanced_barriers_seen = false;
         self.bump();
     }
 
@@ -252,6 +259,7 @@ impl ClState {
         self.prof_samples.clear();
         self.topo_rb_slots.clear();
         self.emu_dirty_reset();
+        self.enhanced_barriers_seen = false;
     }
 }
 
@@ -352,6 +360,13 @@ pub fn on_cmd_clear_state(cl: usize, pso: usize) {
     with_cl(cl, |s| s.full_reset(pso));
 }
 
+/// Mirrors C++ `OnCmdClose`: resets per-command-list state without touching
+/// reserved upload slots (which are cleaned up on Reset/destroy) and clears
+/// emulation dirty-tracking.
+pub fn on_cmd_close(cl: usize) {
+    with_cl(cl, |s| s.full_reset(0));
+}
+
 pub fn on_cmd_set_pso(cl: usize, pso: usize) {
     with_cl(cl, |s| {
         s.pso = pso;
@@ -359,14 +374,32 @@ pub fn on_cmd_set_pso(cl: usize, pso: usize) {
     });
 }
 
+/// Mirrors C++ `OnCmdSetRootSignature`: in addition to resetting the bound root
+/// args, invalidates the cached auxiliary root signature/offset bindings that
+/// depend on the active root signature.
 pub fn on_cmd_set_root_signature(cl: usize, graphics: bool, rs: usize) {
     with_cl(cl, |s| {
         if graphics {
             s.gfx.reset(rs);
+            s.emu_bound_gfx_rs = 0;
+            s.emu_bound_args_ver = 0;
+            s.emu_bound_off_valid = false;
         } else {
             s.cmp.reset(rs);
+            s.emu_bound_compute_rs = 0;
+            s.emu_bound_off_valid = false;
         }
         s.bump();
+    });
+}
+
+/// Marks that this command list recorded an Enhanced Barrier (`ID3D12GraphicsCommandList7`
+/// `Barrier`). `TopologyCache` checks this flag and falls back fail-safe to
+/// dynamic FAST because mixing legacy `ResourceBarrier` and Enhanced Barriers on
+/// the same command list/driver path is undefined.
+pub fn on_cl_enhanced_barrier(cl: usize) {
+    with_cl(cl, |s| {
+        s.enhanced_barriers_seen = true;
     });
 }
 
@@ -525,5 +558,96 @@ mod tests {
         s.full_reset(0xDEF);
         assert_eq!(s.pso, 0xDEF);
         assert!(s.state_ver > v0);
+    }
+
+    #[test]
+    fn on_cmd_close_resets_state_but_preserves_upload_slots() {
+        let cl = 0xC105_E001usize;
+        on_cmd_reset(cl, 0);
+        let arc = get_cl_state(cl).expect("cl state");
+        {
+            let mut s = arc.lock().unwrap();
+            let slot = UploadSlotRef {
+                slot: 7,
+                reserva_id: 99,
+            };
+            s.emu_upload_slots.push(slot);
+            s.pso = 0x1111;
+            s.topo = 5;
+            set_emu_active(&mut s, true);
+            s.emu_bound_gfx_pso = 0x2222;
+            s.emu_bound_gfx_rs = 0x3333;
+            s.enhanced_barriers_seen = true;
+        }
+        on_cmd_close(cl);
+        {
+            let s = arc.lock().unwrap();
+            assert_eq!(s.pso, 0);
+            assert_eq!(s.topo, 0);
+            assert!(!s.emu_active);
+            assert_eq!(s.emu_bound_gfx_pso, 0);
+            assert_eq!(s.emu_bound_gfx_rs, 0);
+            assert!(!s.enhanced_barriers_seen);
+            assert_eq!(
+                s.emu_upload_slots.len(),
+                1,
+                "on_cmd_close must not touch upload slots"
+            );
+        }
+        on_cmd_destroyed(cl);
+    }
+
+    #[test]
+    fn on_cmd_set_root_signature_clears_emu_bindings_like_cpp() {
+        let cl = 0xC105_E002usize;
+        on_cmd_reset(cl, 0);
+        let arc = get_cl_state(cl).expect("cl state");
+        {
+            let mut s = arc.lock().unwrap();
+            s.emu_bound_gfx_rs = 0x10;
+            s.emu_bound_compute_rs = 0x20;
+            s.emu_bound_args_ver = 7;
+            s.emu_bound_off_valid = true;
+        }
+        on_cmd_set_root_signature(cl, true, 0xAA);
+        {
+            let s = arc.lock().unwrap();
+            assert_eq!(s.gfx.rs, 0xAA);
+            assert_eq!(s.emu_bound_gfx_rs, 0);
+            assert_eq!(s.emu_bound_args_ver, 0);
+            assert!(!s.emu_bound_off_valid);
+            assert_eq!(s.emu_bound_compute_rs, 0x20, "graphics change keeps compute cache");
+        }
+        {
+            let mut s = arc.lock().unwrap();
+            s.emu_bound_compute_rs = 0x30;
+            s.emu_bound_args_ver = 9;
+            s.emu_bound_off_valid = true;
+        }
+        on_cmd_set_root_signature(cl, false, 0xBB);
+        {
+            let s = arc.lock().unwrap();
+            assert_eq!(s.cmp.rs, 0xBB);
+            assert_eq!(s.emu_bound_compute_rs, 0);
+            assert!(!s.emu_bound_off_valid);
+            assert_eq!(s.emu_bound_gfx_rs, 0);
+        }
+        on_cmd_destroyed(cl);
+    }
+
+    #[test]
+    fn enhanced_barrier_flag_set_and_reset() {
+        let cl = 0xC105_E003usize;
+        on_cmd_reset(cl, 0);
+        let arc = get_cl_state(cl).expect("cl state");
+        assert!(!arc.lock().unwrap().enhanced_barriers_seen);
+        on_cl_enhanced_barrier(cl);
+        assert!(arc.lock().unwrap().enhanced_barriers_seen);
+        on_cmd_reset(cl, 0);
+        assert!(!arc.lock().unwrap().enhanced_barriers_seen);
+        on_cl_enhanced_barrier(cl);
+        arc.lock().unwrap().emu_upload_reset();
+        assert!(!arc.lock().unwrap().enhanced_barriers_seen);
+        on_cmd_destroyed(cl);
     }
 }

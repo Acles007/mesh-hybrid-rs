@@ -135,8 +135,7 @@ fn is_writable_page(addr: *const c_void) -> bool {
 
 /// True when `addr` lies in a mapped module image (static `.rdata`/`.data`
 /// vtable template). Heap allocations are `MEM_PRIVATE`.
-#[cfg(test)]
-fn is_image_page(addr: *const c_void) -> bool {
+pub(crate) fn is_image_page(addr: *const c_void) -> bool {
     let mut mbi = MEMORY_BASIC_INFORMATION::default();
     // SAFETY: `mbi` is a valid writable buffer; VirtualQuery never dereferences `addr`.
     let queried = unsafe {
@@ -253,9 +252,8 @@ impl SlotTab {
 
         if current == hook {
             // Vtable already carries our hook (e.g. copied from a patched template).
-            // `orig_for` resolves through `canonical_orig`; if that is somehow null
-            // there is no original to record, so leave the slot untouched and do
-            // not call `VirtualProtect`.
+            // Never overwrite an existing exact original recorded for this vtable;
+            // `orig_for` resolves through `dynamic[vt]` first, then `canonical_orig`.
             let _ = self.canonical_orig.load(Ordering::Acquire);
             return;
         }
@@ -280,18 +278,17 @@ impl SlotTab {
         }
 
         // Publish canonical original (first successful patch) before any reader
-        // can observe `hook` in the slot.
-        let mut canonical = self.canonical_orig.load(Ordering::Acquire);
-        if canonical.is_null() {
+        // can observe `hook` in the slot. It remains the fallback for copied
+        // patched vtables that were never registered individually.
+        if self.canonical_orig.load(Ordering::Acquire).is_null() {
             self.canonical_orig.store(current, Ordering::Release);
-            canonical = current;
         }
 
-        if current != canonical {
-            self.insert_dynamic(vt, current as usize);
-        } else {
-            self.remove_dynamic(vt);
-        }
+        // Always record the exact original for this vtable address. A per-instance
+        // heap vtable can be rewritten/reused by D3D12Core with a different original
+        // in the same slot (e.g. COPY -> DIRECT); without an exact per-vtable entry
+        // `orig_for` would fall back to `canonical_orig` from another state/type.
+        self.insert_dynamic(vt, current as usize);
 
         #[cfg(test)]
         if !writable || is_image_page(entry_ptr as *const c_void) {
@@ -482,7 +479,11 @@ mod tests {
                 orig_b as *const () as *mut c_void
             );
         }
-        assert_eq!(tab.dynamic_count.load(Ordering::Acquire), 1);
+        assert_eq!(
+            tab.dynamic_count.load(Ordering::Acquire),
+            2,
+            "every patched vtable must record its exact original"
+        );
     }
 
     #[test]
@@ -720,13 +721,59 @@ mod tests {
         }
         let vt_b_addr = vt_b.as_mut_ptr() as usize;
         tab.unregister_vtable(vt_b_addr);
-        assert_eq!(tab.dynamic_count.load(Ordering::Acquire), 0);
+        assert_eq!(
+            tab.dynamic_count.load(Ordering::Acquire),
+            1,
+            "only the canonical vtable entry remains after unregistering vt_b"
+        );
         // After unregistering the non-canonical override, the vtable falls back
         // to the canonical original (heap reuse / destroyed list cleanup).
         // SAFETY: `obj_b` still points to a valid 4-slot vtable.
         unsafe {
             assert_eq!(
                 tab.orig_for(&mut obj_b as *mut _ as *mut c_void),
+                orig_a as *const () as *mut c_void
+            );
+        }
+    }
+
+    #[test]
+    fn reused_vtable_pointer_updates_exact_original_for_new_content() {
+        let _serial = lock_tests();
+        let tab = SlotTab::new();
+        let mut vt = [orig_a as *const () as *mut c_void; 4];
+        let mut obj = DummyObj {
+            vtbl: vt.as_mut_ptr(),
+        };
+        let hook_ptr = hook_fn as *const () as *mut c_void;
+
+        // SAFETY: `obj` points to a valid 4-slot vtable.
+        unsafe {
+            tab.hook_slot(&mut obj as *mut _ as *mut c_void, 2, hook_ptr);
+            assert_eq!(
+                tab.orig_for(&mut obj as *mut _ as *mut c_void),
+                orig_a as *const () as *mut c_void
+            );
+
+            // Same vtable address/object memory is reused (COPY -> DIRECT) and
+            // D3D12Core rewrites the slot contents with a different original.
+            vt[2] = orig_b as *const () as *mut c_void;
+            tab.hook_slot(&mut obj as *mut _ as *mut c_void, 2, hook_ptr);
+            assert_eq!(vt[2], hook_ptr);
+            assert_eq!(
+                tab.orig_for(&mut obj as *mut _ as *mut c_void),
+                orig_b as *const () as *mut c_void,
+                "reused vtable must resolve its new exact original"
+            );
+
+            // And after unregister + a fresh rewrite (release -> new object at
+            // the same heap address), it must not resolve the stale original.
+            tab.unregister_vtable(vt.as_mut_ptr() as usize);
+            vt[2] = orig_a as *const () as *mut c_void;
+            assert_eq!(vt[2], orig_a as *const () as *mut c_void);
+            tab.hook_slot(&mut obj as *mut _ as *mut c_void, 2, hook_ptr);
+            assert_eq!(
+                tab.orig_for(&mut obj as *mut _ as *mut c_void),
                 orig_a as *const () as *mut c_void
             );
         }

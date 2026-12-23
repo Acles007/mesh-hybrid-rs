@@ -10,7 +10,7 @@ use core::cell::Cell;
 use core::ffi::c_void;
 use core::mem::size_of;
 use core::ptr;
-use core::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU8, Ordering};
 use std::sync::Mutex;
 
 use mh_d3d12_raw::guids::{
@@ -20,8 +20,10 @@ use mh_d3d12_raw::guids::{
     IID_ID3D12_DEVICE15, IID_ID3D12_DEVICE16, IID_ID3D12_DEVICE17,
     IID_ID3D12_DEVICE2, IID_ID3D12_DEVICE4, IID_ID3D12_DEVICE8, IID_ID3D12_DEVICE9,
     IID_ID3D12_DEVICE_FACTORY, IID_ID3D12_GRAPHICS_COMMAND_LIST,
-    IID_ID3D12_GRAPHICS_COMMAND_LIST4, IID_ID3D12_GRAPHICS_COMMAND_LIST6,
-    IID_ID3D12_GRAPHICS_COMMAND_LIST7, IID_ID3D12_PIPELINE_LIBRARY, IID_ID3D12_PIPELINE_LIBRARY1,
+    IID_ID3D12_GRAPHICS_COMMAND_LIST10, IID_ID3D12_GRAPHICS_COMMAND_LIST4,
+    IID_ID3D12_GRAPHICS_COMMAND_LIST6, IID_ID3D12_GRAPHICS_COMMAND_LIST7,
+    IID_ID3D12_GRAPHICS_COMMAND_LIST8, IID_ID3D12_GRAPHICS_COMMAND_LIST9,
+    IID_ID3D12_PIPELINE_LIBRARY, IID_ID3D12_PIPELINE_LIBRARY1,
     IID_ID3D12_RESOURCE, IID_ID3D12_ROOT_SIGNATURE, IID_ID3D12_SDK_CONFIGURATION1, IID_IUNKNOWN,
 };
 use mh_d3d12_raw::types::{
@@ -31,24 +33,26 @@ use mh_d3d12_raw::types::{
     D3D12Feature, D3D12FeatureDataD3D12Options4, D3D12FeatureDataD3D12Options7,
     D3D12FeatureDataFeatureLevels, D3D12FeatureDataShaderModel, D3D12GlobalBarrier,
     D3D12GpuDescriptorHandle, D3D12GpuVirtualAddress, D3D12HeapDesc, D3D12HeapFlags,
-    D3D12HeapProperties, D3D12HeapType, D3D12IndexBufferView, D3D12MeshShaderTier,
-    D3D12PipelineStateStreamDesc, D3D12PrimitiveTopology, D3D12Rect, D3D12ResourceBarrier,
-    D3D12ResourceDesc, D3D12ResourceDesc1, D3D12ResourceFlags, D3D12ResourceStates,
-    D3D12VertexBufferView, D3DFeatureLevel, D3D12_FEATURE_D3D12_OPTIONS4,
-    D3D12_FEATURE_D3D12_OPTIONS7, D3D12_FEATURE_FEATURE_LEVELS,
-    D3D12_FEATURE_MESH_SHADER_TIER_SENTINEL, D3D12_FEATURE_SHADER_MODEL, D3D12_HEAP_FLAG_NONE,
-    D3D12_HEAP_TYPE_DEFAULT, D3D12_HEAP_TYPE_UPLOAD, D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH_MESH,
-    D3D12_MESH_SHADER_TIER_1, D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_MS,
-    D3D12_RESOURCE_DIMENSION_BUFFER, D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
-    D3D12_BARRIER_ACCESS_COPY_DEST, D3D12_BARRIER_ACCESS_DEPTH_STENCIL_WRITE,
-    D3D12_BARRIER_ACCESS_RENDER_TARGET, D3D12_BARRIER_ACCESS_RESOLVE_DEST,
-    D3D12_BARRIER_ACCESS_STREAM_OUTPUT, D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
-    D3D12_BARRIER_ACCESS_VIDEO_DECODE_WRITE, D3D12_BARRIER_ACCESS_VIDEO_ENCODE_WRITE,
-    D3D12_BARRIER_ACCESS_VIDEO_PROCESS_WRITE,
-    D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_WRITE, D3D12_BARRIER_TYPE_BUFFER,
-    D3D12_COMMAND_LIST_TYPE_BUNDLE, D3D12_COMMAND_LIST_TYPE_COMPUTE, D3D12_COMMAND_LIST_TYPE_DIRECT,
-    D3D12_BARRIER_TYPE_GLOBAL, D3D_FEATURE_LEVEL_12_1, D3D_FEATURE_LEVEL_12_2,
-    D3D_SHADER_MODEL_6_5, E_FAIL, E_NOINTERFACE,
+    D3D12HeapProperties, D3D12HeapType, D3D12IndexBufferView, D3D12IndirectArgumentDesc,
+    D3D12MeshShaderTier, D3D12PipelineStateStreamDesc, D3D12PrimitiveTopology, D3D12Rect,
+    D3D12ResourceBarrier, D3D12ResourceDesc, D3D12ResourceDesc1, D3D12ResourceFlags,
+    D3D12ResourceStates, D3D12VertexBufferView, D3DFeatureLevel,
+    D3D12_FEATURE_D3D12_OPTIONS4, D3D12_FEATURE_D3D12_OPTIONS7,
+    D3D12_FEATURE_FEATURE_LEVELS, D3D12_FEATURE_MESH_SHADER_TIER_SENTINEL,
+    D3D12_FEATURE_SHADER_MODEL, D3D12_HEAP_FLAG_NONE, D3D12_HEAP_TYPE_DEFAULT,
+    D3D12_HEAP_TYPE_UPLOAD, D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH,
+    D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH_MESH, D3D12_MESH_SHADER_TIER_1,
+    D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_MS, D3D12_RESOURCE_DIMENSION_BUFFER,
+    D3D12_TEXTURE_LAYOUT_ROW_MAJOR, D3D12_BARRIER_ACCESS_COPY_DEST,
+    D3D12_BARRIER_ACCESS_DEPTH_STENCIL_WRITE, D3D12_BARRIER_ACCESS_RENDER_TARGET,
+    D3D12_BARRIER_ACCESS_RESOLVE_DEST, D3D12_BARRIER_ACCESS_STREAM_OUTPUT,
+    D3D12_BARRIER_ACCESS_UNORDERED_ACCESS, D3D12_BARRIER_ACCESS_VIDEO_DECODE_WRITE,
+    D3D12_BARRIER_ACCESS_VIDEO_ENCODE_WRITE, D3D12_BARRIER_ACCESS_VIDEO_PROCESS_WRITE,
+    D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_WRITE,
+    D3D12_BARRIER_TYPE_BUFFER, D3D12_COMMAND_LIST_TYPE_BUNDLE,
+    D3D12_COMMAND_LIST_TYPE_COMPUTE, D3D12_COMMAND_LIST_TYPE_DIRECT, D3D12_BARRIER_TYPE_GLOBAL,
+    D3D_FEATURE_LEVEL_12_1, D3D_FEATURE_LEVEL_12_2, D3D_SHADER_MODEL_6_5, E_FAIL,
+    E_NOINTERFACE,
 };
 use mh_d3d12_raw::vtables::{
     slots, ID3D12CommandList, ID3D12CommandQueue, ID3D12Device, ID3D12Device1, ID3D12Device2,
@@ -164,7 +168,6 @@ static T_DEV_QUERY_INTERFACE: SlotTab = SlotTab::new();
 
 /// Opt-in command-list hook trace state: 0 = unresolved, 1 = off, 2 = on.
 static TRACE_CL_STATE: AtomicU8 = AtomicU8::new(0);
-static TRACE_FILE_LOCK: Mutex<()> = Mutex::new(());
 
 thread_local! {
     /// Reentrancy guard for the hooked `IUnknown::QueryInterface` of command lists.
@@ -269,6 +272,24 @@ fn trace_cl_enabled() -> bool {
     }
 }
 
+/// Formats one `cl_trace` JSON line. `cl_type` is used for the command-list
+/// type so the `"type"` object discriminator stays unique (`"cl_trace"`).
+#[allow(clippy::too_many_arguments)]
+fn cl_trace_line(
+    event: &str,
+    cl: usize,
+    vtable_before: usize,
+    vtable_after: usize,
+    typ: u32,
+    has_list6: bool,
+    has_list7: bool,
+    hooked: bool,
+) -> String {
+    format!(
+        r#"{{"type":"cl_trace","event":"{event}","cl":"0x{cl:x}","vtable_before":"0x{vtable_before:x}","vtable_after":"0x{vtable_after:x}","cl_type":{typ},"has_list6":{has_list6},"has_list7":{has_list7},"hooked":{hooked}}}"#
+    )
+}
+
 /// Appends one compact `{"type":"cl_trace",...}` line to the log directory's
 /// `capture.jsonl`. Zero-cost when `MESH_HYBRID_TRACE_CL` is not `1`.
 #[allow(clippy::too_many_arguments)]
@@ -285,26 +306,33 @@ fn emit_cl_trace(
     if !trace_cl_enabled() {
         return;
     }
-    let _guard = match TRACE_FILE_LOCK.lock() {
-        Ok(g) => g,
-        Err(p) => p.into_inner(),
-    };
+    // Serialize with `mh_emu::cache::capture_log` / `emit_capture_line` using the
+    // shared capture file lock so JSONL writes from different threads cannot
+    // interleave inside the same line.
+    let line = cl_trace_line(
+        event,
+        cl,
+        vtable_before,
+        vtable_after,
+        typ,
+        has_list6,
+        has_list7,
+        hooked,
+    );
     let log_dir = mh_emu::cache::get_paths().log_dir;
     if log_dir.as_os_str().is_empty() {
         return;
     }
     let _ = std::fs::create_dir_all(&log_dir);
     let path = log_dir.join("capture.jsonl");
+    let _capture_guard = mh_emu::cache::capture_file_lock();
     if let Ok(mut f) = std::fs::OpenOptions::new()
         .create(true)
         .append(true)
         .open(path)
     {
         use std::io::Write;
-        let _ = writeln!(
-            f,
-            r#"{{"type":"cl_trace","event":"{event}","cl":"0x{cl:x}","vtable_before":"0x{vtable_before:x}","vtable_after":"0x{vtable_after:x}","type":{typ},"has_list6":{has_list6},"has_list7":{has_list7},"hooked":{hooked}}}"#
-        );
+        let _ = writeln!(f, "{line}");
     }
 }
 
@@ -445,6 +473,242 @@ unsafe fn ensure_command_list_hooked(cl: *mut c_void) {
     if !unsafe { cl_core_hooks_installed(cl) } {
         // SAFETY: `cl` is null or a live COM command-list pointer.
         unsafe { hook_command_list(cl) };
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Command-list vtable ownership helpers
+// ---------------------------------------------------------------------------
+
+const PRIVATE_VT_MAX_SLOTS: usize = 96;
+/// Enough slots for `ID3D12VideoEncodeCommandList` (25) and `ID3D12CommandList` (9).
+const NON_GRAPHICS_CL_VTABLE_SLOTS: usize = 32;
+const CL_VTBL_SLOTS_BASE_GFX: usize = 60;
+const CL_VTBL_SLOTS_LIST4: usize = 77;
+const CL_VTBL_SLOTS_LIST6: usize = 80;
+const CL_VTBL_SLOTS_LIST7: usize = 81;
+const CL_VTBL_SLOTS_LIST8: usize = 82;
+const CL_VTBL_SLOTS_LIST9: usize = 84;
+const CL_VTBL_SLOTS_LIST10: usize = 86;
+
+#[derive(Clone, Copy)]
+struct PrivateClVtable {
+    obj: usize,
+    source: usize,
+    buf: usize,
+    len: usize,
+}
+
+/// Per-object private copies of shared module-image CL vtables. D3D12Core
+/// templates (image `.rdata`/`.data`) must never be patched with state-dependent
+/// hooks because future per-instance heap copies inherit the hook without a way
+/// to recover their own original function pointer.
+static PRIVATE_CL_VTABLES: Mutex<Vec<PrivateClVtable>> = Mutex::new(Vec::new());
+/// Last known per-instance heap vtable (`MEM_PRIVATE`) per command list so a
+/// final `Release` can unregister it even after Reset/Close vtable swaps.
+static CL_HEAP_VTABLES: Mutex<Vec<(usize, usize)>> = Mutex::new(Vec::new());
+
+/// Number of leading pointer-sized slots at `addr` that lie in committed,
+/// readable memory. Bounds copies from image vtables so sizing a private copy
+/// can never touch an unmapped page past a section boundary.
+fn readable_prefix_slots(addr: usize, max_slots: usize) -> usize {
+    use windows_sys::Win32::System::Memory::{
+        VirtualQuery, MEMORY_BASIC_INFORMATION, MEM_COMMIT, PAGE_GUARD, PAGE_NOACCESS,
+    };
+    let mut copied = 0usize;
+    while copied < max_slots {
+        let cur = addr.wrapping_add(copied * size_of::<usize>());
+        let mut mbi = MEMORY_BASIC_INFORMATION::default();
+        // SAFETY: `mbi` is a valid writable `MEMORY_BASIC_INFORMATION`; VirtualQuery
+        // only inspects address metadata and never dereferences `cur`.
+        let q = unsafe {
+            VirtualQuery(
+                cur as *const c_void,
+                &mut mbi,
+                size_of::<MEMORY_BASIC_INFORMATION>(),
+            )
+        };
+        if q != size_of::<MEMORY_BASIC_INFORMATION>()
+            || mbi.State != MEM_COMMIT
+            || (mbi.Protect & (PAGE_GUARD | PAGE_NOACCESS)) != 0
+        {
+            break;
+        }
+        let base = mbi.BaseAddress as usize;
+        let end = base.saturating_add(mbi.RegionSize);
+        if end <= cur {
+            break;
+        }
+        let avail = (end - cur) / size_of::<usize>();
+        if avail == 0 {
+            break;
+        }
+        copied += avail.min(max_slots - copied);
+    }
+    copied
+}
+
+#[inline]
+fn lock_ignore_poison<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    match m.lock() {
+        Ok(g) => g,
+        Err(p) => p.into_inner(),
+    }
+}
+
+fn is_private_cl_vtable(vt: usize) -> bool {
+    if vt == 0 {
+        return false;
+    }
+    let g = lock_ignore_poison(&PRIVATE_CL_VTABLES);
+    g.iter().any(|e| e.buf == vt)
+}
+
+unsafe fn free_private_cl_vtable_entry(entry: PrivateClVtable) {
+    unregister_cl_vtable(entry.buf);
+    // SAFETY: `entry.buf` was allocated as `Box<[usize; PRIVATE_VT_MAX_SLOTS]>`
+    // and is no longer referenced by any live COM object.
+    unsafe {
+        drop(Box::from_raw(
+            entry.buf as *mut [usize; PRIVATE_VT_MAX_SLOTS],
+        ));
+    }
+}
+
+/// Ensures `obj`'s vtable is a private heap copy when the runtime points it at
+/// a shared module-image template. Per-instance heap vtables (`MEM_PRIVATE`) are
+/// left in place and patched with exact per-vtable dynamic originals.
+///
+/// Returns the effective vtable address.
+///
+/// # Safety
+/// `obj` must be null or a live COM interface pointer starting with a vtable pointer.
+unsafe fn ensure_private_cl_vtable(obj: *mut c_void, min_slots: usize) -> usize {
+    if obj.is_null() {
+        return 0;
+    }
+    // SAFETY: Caller guarantees `obj` is a live COM interface starting with its vtable pointer.
+    let vt = unsafe { vtable_ptr(obj) };
+    if vt == 0 {
+        return 0;
+    }
+    let target = min_slots.clamp(1, PRIVATE_VT_MAX_SLOTS);
+    let mut old_entry: Option<PrivateClVtable> = None;
+    let effective = {
+        let mut g = lock_ignore_poison(&PRIVATE_CL_VTABLES);
+        if let Some(e) = g.iter_mut().find(|e| e.buf == vt) {
+            if e.len < target {
+                let copy_slots = readable_prefix_slots(e.source, target);
+                if copy_slots > e.len {
+                    // SAFETY: `e.source` has `copy_slots` readable slots and
+                    // `e.buf` is our allocation of `PRIVATE_VT_MAX_SLOTS` entries.
+                    unsafe {
+                        let src = e.source as *const usize;
+                        let dst = e.buf as *mut usize;
+                        for i in e.len..copy_slots {
+                            *dst.add(i) = *src.add(i);
+                        }
+                    }
+                }
+                e.len = target;
+            }
+            vt
+        } else if !crate::slottab::is_image_page(vt as *const c_void) {
+            // Per-instance heap vtable: keep it (state swaps happen in place and
+            // D3D12Core may rely on this exact pointer) and patch exact originals.
+            vt
+        } else {
+            if let Some(pos) = g.iter().position(|e| e.obj == obj as usize) {
+                old_entry = Some(g.remove(pos));
+            }
+            let buf = Box::into_raw(Box::new([0usize; PRIVATE_VT_MAX_SLOTS])) as usize;
+            let copy_slots = readable_prefix_slots(vt, target);
+            // SAFETY: `vt` has `copy_slots` readable slots in committed memory;
+            // `buf` is a fresh allocation of `PRIVATE_VT_MAX_SLOTS` zeroed entries.
+            unsafe {
+                let src = vt as *const usize;
+                let dst = buf as *mut usize;
+                for i in 0..copy_slots {
+                    *dst.add(i) = *src.add(i);
+                }
+            }
+            g.push(PrivateClVtable {
+                obj: obj as usize,
+                source: vt,
+                buf,
+                len: target,
+            });
+            // SAFETY: `obj` is a live COM interface whose first word is an aligned
+            // vtable pointer; publishing the private copy before hooking its slots.
+            unsafe {
+                (*(obj as *const AtomicPtr<c_void>))
+                    .store(buf as *mut c_void, Ordering::Release);
+            }
+            buf
+        }
+    };
+    if let Some(entry) = old_entry {
+        // SAFETY: `entry.buf` is replaced and no longer referenced by `obj`.
+        unsafe { free_private_cl_vtable_entry(entry) };
+    }
+    effective
+}
+
+fn cleanup_private_cl_vtable(obj: usize) {
+    let entry = {
+        let mut g = lock_ignore_poison(&PRIVATE_CL_VTABLES);
+        g.iter()
+            .position(|e| e.obj == obj)
+            .map(|pos| g.remove(pos))
+    };
+    if let Some(entry) = entry {
+        // SAFETY: Called after the final COM `Release` (object destroyed).
+        unsafe { free_private_cl_vtable_entry(entry) };
+    }
+}
+
+fn record_cl_heap_vtable(cl: usize, vt: usize) {
+    if cl == 0 || vt == 0 {
+        return;
+    }
+    if crate::slottab::is_image_page(vt as *const c_void) {
+        return;
+    }
+    if is_private_cl_vtable(vt) {
+        return;
+    }
+    let old = {
+        let mut g = lock_ignore_poison(&CL_HEAP_VTABLES);
+        if let Some(entry) = g.iter_mut().find(|(c, _)| *c == cl) {
+            if entry.1 == vt {
+                return;
+            }
+            let old = entry.1;
+            entry.1 = vt;
+            Some(old)
+        } else {
+            g.push((cl, vt));
+            None
+        }
+    };
+    if let Some(old_vt) = old {
+        if old_vt != 0 {
+            unregister_cl_vtable(old_vt);
+        }
+    }
+}
+
+fn cleanup_cl_heap_vtable(cl: usize) {
+    let old = {
+        let mut g = lock_ignore_poison(&CL_HEAP_VTABLES);
+        g.iter()
+            .position(|(c, _)| *c == cl)
+            .map(|pos| g.remove(pos).1)
+    };
+    if let Some(vt) = old {
+        if vt != 0 {
+            unregister_cl_vtable(vt);
+        }
     }
 }
 
@@ -757,64 +1021,54 @@ fn make_emu_device_ops() -> EmuDeviceOps {
     }
 }
 
-/// Returns a cached `EmuClOps` table keyed by command-list vtable pointer.
+// ---------------------------------------------------------------------------
+// EmuClOps cache keyed by `(cl_addr, current_vtable)`
+// ---------------------------------------------------------------------------
+
+const CL_OPS_CACHE_CAP: usize = 256;
+
+#[derive(Clone, Copy)]
+struct ClOpsCacheEntry {
+    cl: usize,
+    vtbl: usize,
+    ops: EmuClOps,
+}
+
+static CL_OPS_CACHE: Mutex<Vec<ClOpsCacheEntry>> = Mutex::new(Vec::new());
+
+/// Drops every cached `EmuClOps` entry for `cl`. Must be called on
+/// Release/Reset/Close because an object can be reused or swap its vtable
+/// (D3D12Core per-instance heap vtables) while keeping the same address.
+fn invalidate_cl_ops(cl: usize) {
+    if cl == 0 {
+        return;
+    }
+    let mut g = lock_ignore_poison(&CL_OPS_CACHE);
+    g.retain(|e| e.cl != cl);
+}
+
+/// Returns a cached `EmuClOps` table keyed by `(cl_addr, current_vtable)`.
 ///
-/// D3D12 command lists almost always share 1-2 vtable pointers per process, so
-/// caching avoids 20 `SlotTab` lookups on every `DispatchMesh` / `ExecuteIndirect`.
+/// The cache is invalidated on Release/Reset/Close and by vtable pointer; it
+/// never returns originals from a previous command list/type that reused the
+/// same vtable heap address.
 ///
 /// # Safety
 /// `cl` must be a live hooked `ID3D12GraphicsCommandList*`.
 unsafe fn make_emu_cl_ops(cl: *mut c_void) -> EmuClOps {
-    use core::sync::atomic::AtomicUsize;
-    use std::sync::RwLock;
-
-    struct SyncOps(core::cell::UnsafeCell<EmuClOps>);
-    // SAFETY: `FAST_OPS` is written once under `CACHE` write lock before `FAST_VTBL` Release store.
-    unsafe impl Sync for SyncOps {}
-
-    const CACHE_CAP: usize = 4;
-    static FAST_VTBL: AtomicUsize = AtomicUsize::new(0);
-    static FAST_OPS: SyncOps = SyncOps(core::cell::UnsafeCell::new(EmuClOps {
-        resource_barrier: None,
-        set_pipeline_state: None,
-        set_compute_rs: None,
-        set_graphics_rs: None,
-        set_compute_table: None,
-        set_graphics_table: None,
-        set_compute_consts: None,
-        set_graphics_consts: None,
-        set_compute_cbv: None,
-        set_graphics_cbv: None,
-        set_compute_srv: None,
-        set_graphics_srv: None,
-        set_compute_uav: None,
-        set_graphics_uav: None,
-        ia_set_index_buffer: None,
-        ia_set_primitive_topology: None,
-        dispatch: None,
-        draw_indexed_instanced: None,
-        draw_instanced: None,
-        execute_indirect: None,
-        copy_buffer_region: None,
-        end_query: None,
-        resolve_query_data: None,
-        create_buffer: None,
-        create_command_signature: None,
-        create_compute_pso: None,
-        create_gfx_pso: None,
-        create_root_signature: None,
-    }));
-    static CACHE: RwLock<Vec<(usize, EmuClOps)>> = RwLock::new(Vec::new());
-
+    if cl.is_null() {
+        return EmuClOps::default();
+    }
+    let cl_addr = cl as usize;
     // SAFETY: `cl` is a live COM object whose first pointer field is its vtable.
     let vtbl = unsafe { *(cl as *const usize) };
-    if vtbl != 0 && FAST_VTBL.load(Ordering::Acquire) == vtbl {
-        // SAFETY: `FAST_OPS` is written once before `FAST_VTBL` is published with Release.
-        return unsafe { *FAST_OPS.0.get() };
-    }
-    if let Ok(g) = CACHE.read() {
-        if let Some((_, ops)) = g.iter().find(|(v, _)| *v == vtbl) {
-            return *ops;
+    if vtbl != 0 {
+        let g = lock_ignore_poison(&CL_OPS_CACHE);
+        if let Some(e) = g
+            .iter()
+            .find(|e| e.cl == cl_addr && e.vtbl == vtbl)
+        {
+            return e.ops;
         }
     }
     // SAFETY: `cl` is a live command list whose vtable slots were recorded in `SlotTab`.
@@ -841,14 +1095,8 @@ unsafe fn make_emu_cl_ops(cl: *mut c_void) -> EmuClOps {
             draw_instanced: orig_fn(&T_CL_DRAW_INSTANCED, cl),
             execute_indirect: orig_fn(&T_CL_EXECUTE_INDIRECT, cl),
             copy_buffer_region: orig_fn(&T_CL_COPY_BUFFER_REGION, cl),
-            end_query: orig_fn(&T_CL_END_QUERY, cl).or_else(|| {
-                let gcl = cl as *mut ID3D12GraphicsCommandList;
-                Some((*(*gcl).vtbl).end_query)
-            }),
-            resolve_query_data: orig_fn(&T_CL_RESOLVE_QUERY_DATA, cl).or_else(|| {
-                let gcl = cl as *mut ID3D12GraphicsCommandList;
-                Some((*(*gcl).vtbl).resolve_query_data)
-            }),
+            end_query: orig_fn(&T_CL_END_QUERY, cl),
+            resolve_query_data: orig_fn(&T_CL_RESOLVE_QUERY_DATA, cl),
             create_buffer: Some(orig_emu_create_buffer),
             create_command_signature: Some(orig_emu_create_command_signature),
             create_compute_pso: Some(orig_emu_create_compute_pso),
@@ -856,30 +1104,38 @@ unsafe fn make_emu_cl_ops(cl: *mut c_void) -> EmuClOps {
             create_root_signature: Some(orig_emu_create_root_signature),
         }
     };
-    if vtbl != 0 && ops.execute_indirect.is_some() && ops.resource_barrier.is_some() {
-        if let Ok(mut g) = CACHE.write() {
-            if let Some((_, existing)) = g.iter_mut().find(|(v, _)| *v == vtbl) {
-                *existing = ops;
-            } else if g.len() < CACHE_CAP {
-                g.push((vtbl, ops));
+    if vtbl != 0 {
+        let mut g = lock_ignore_poison(&CL_OPS_CACHE);
+        if let Some(e) = g
+            .iter_mut()
+            .find(|e| e.cl == cl_addr && e.vtbl == vtbl)
+        {
+            e.ops = ops;
+        } else {
+            if g.len() >= CL_OPS_CACHE_CAP {
+                g.remove(0);
             }
-            if FAST_VTBL.load(Ordering::Acquire) == 0 {
-                // SAFETY: Protected by `CACHE` write lock; published via Release store below.
-                unsafe { *FAST_OPS.0.get() = ops };
-                FAST_VTBL.store(vtbl, Ordering::Release);
-            }
+            g.push(ClOpsCacheEntry {
+                cl: cl_addr,
+                vtbl,
+                ops,
+            });
         }
     }
     ops
 }
 
 fn desc_has_dispatch_mesh(desc: *const D3D12CommandSignatureDesc) -> bool {
+    const MAX_COMMAND_SIGNATURE_ARGS: u32 = 64;
     if desc.is_null() {
         return false;
     }
     // SAFETY: Caller passes a valid `D3D12CommandSignatureDesc*`.
     let d = unsafe { &*desc };
-    if d.p_argument_descs.is_null() || d.num_argument_descs == 0 {
+    if d.p_argument_descs.is_null()
+        || d.num_argument_descs == 0
+        || d.num_argument_descs > MAX_COMMAND_SIGNATURE_ARGS
+    {
         return false;
     }
     let count = d.num_argument_descs as usize;
@@ -1561,9 +1817,16 @@ unsafe fn hook_graphics_cl_ptr(
     has_list4: bool,
     has_list6: bool,
     has_list7: bool,
+    vt_slots: usize,
 ) {
     if ptr.is_null() {
         return;
+    }
+    // Never patch shared module-image CL templates in place: clone into a
+    // per-object heap vtable first (per-instance heap vtables stay in place).
+    // SAFETY: Caller guarantees `ptr` is a live COM interface pointer.
+    unsafe {
+        ensure_private_cl_vtable(ptr, vt_slots);
     }
     // SAFETY: Caller validated `ptr` is a graphics command list (>=60 slots) and
     // each higher interface flag only enables slots within that validated vtable range.
@@ -1584,18 +1847,23 @@ unsafe fn hook_graphics_cl_ptr(
 }
 
 unsafe fn hook_command_list_locked(obj: *mut c_void) {
-    // SAFETY: Caller guarantees `obj` is a live COM pointer; slots 0 and 2 are
-    // IUnknown::QueryInterface/Release on every COM interface.
-    unsafe {
-        hook_cl_query_interface_slot(obj);
-        hook_cl_release_slot(obj);
+    if obj.is_null() {
+        return;
     }
-
     // Validate each interface before touching its slots (out-of-range safety).
+    // Probe first on the original/current vtable so no shared template is mutated
+    // before we decide whether to redirect to a private copy.
     // SAFETY: Caller guarantees `obj` is a live COM pointer; guarded QI avoids recursion.
     let l = unsafe { cl_qi_guarded(obj, &IID_ID3D12_GRAPHICS_COMMAND_LIST) };
     if l.is_null() {
-        // Non-graphics list (COPY/VIDEO_*): IUnknown QI/Release hooks are all that apply.
+        // Non-graphics list (COPY/VIDEO_*): clone image templates before hooking
+        // IUnknown QI/Release; heap vtables are patched in place with exact originals.
+        // SAFETY: `obj` is a live COM pointer with at least IUnknown slots 0 and 2.
+        unsafe {
+            ensure_private_cl_vtable(obj, NON_GRAPHICS_CL_VTABLE_SLOTS);
+            hook_cl_query_interface_slot(obj);
+            hook_cl_release_slot(obj);
+        }
         return;
     }
     // SAFETY: `obj` is a live COM pointer; guarded QI avoids recursion.
@@ -1604,12 +1872,50 @@ unsafe fn hook_command_list_locked(obj: *mut c_void) {
     let l6 = unsafe { cl_qi_guarded(obj, &IID_ID3D12_GRAPHICS_COMMAND_LIST6) };
     // SAFETY: `obj` is a live COM pointer; guarded QI avoids recursion.
     let l7 = unsafe { cl_qi_guarded(obj, &IID_ID3D12_GRAPHICS_COMMAND_LIST7) };
+    // Probe List8/9/10 only to size the private vtable copy; release immediately.
+    // SAFETY: `obj` is a live COM pointer; guarded QI avoids recursion.
+    let l8 = unsafe { cl_qi_guarded(obj, &IID_ID3D12_GRAPHICS_COMMAND_LIST8) };
+    let has_l8 = !l8.is_null();
+    if has_l8 {
+        // SAFETY: Owned temporary reference returned by QueryInterface.
+        unsafe { release_raw(l8) };
+    }
+    // SAFETY: `obj` is a live COM pointer; guarded QI avoids recursion.
+    let l9 = unsafe { cl_qi_guarded(obj, &IID_ID3D12_GRAPHICS_COMMAND_LIST9) };
+    let has_l9 = !l9.is_null();
+    if has_l9 {
+        // SAFETY: Owned temporary reference returned by QueryInterface.
+        unsafe { release_raw(l9) };
+    }
+    // SAFETY: `obj` is a live COM pointer; guarded QI avoids recursion.
+    let l10 = unsafe { cl_qi_guarded(obj, &IID_ID3D12_GRAPHICS_COMMAND_LIST10) };
+    let has_l10 = !l10.is_null();
+    if has_l10 {
+        // SAFETY: Owned temporary reference returned by QueryInterface.
+        unsafe { release_raw(l10) };
+    }
     let has_l7 = !l7.is_null();
     let has_l6 = !l6.is_null() || has_l7;
     let has_l4 = !l4.is_null() || has_l6;
+    let vt_slots = if has_l10 {
+        CL_VTBL_SLOTS_LIST10
+    } else if has_l9 {
+        CL_VTBL_SLOTS_LIST9
+    } else if has_l8 {
+        CL_VTBL_SLOTS_LIST8
+    } else if has_l7 {
+        CL_VTBL_SLOTS_LIST7
+    } else if has_l6 {
+        CL_VTBL_SLOTS_LIST6
+    } else if has_l4 {
+        CL_VTBL_SLOTS_LIST4
+    } else {
+        CL_VTBL_SLOTS_BASE_GFX
+    };
     // Only patch graphics slots on the direct `obj` vtable if the validated
     // `ID3D12GraphicsCommandList` QI shares the same pointer/vtable; otherwise
-    // patch only the validated QI interface pointers (l/l4/l6/l7).
+    // patch only the validated QI interface pointers (l/l4/l6/l7). Compute this
+    // before cloning templates so shared template identity is preserved.
     // SAFETY: `l` and `obj` are live COM interface pointers; `vtable_ptr` only
     // reads the leading vtable pointer word of each.
     let direct_graphics_ok = l == obj || unsafe { vtable_ptr(l) == vtable_ptr(obj) };
@@ -1619,20 +1925,20 @@ unsafe fn hook_command_list_locked(obj: *mut c_void) {
     // QI pointers, and on `obj` only when it shares the validated graphics vtable.
     unsafe {
         if direct_graphics_ok {
-            hook_graphics_cl_ptr(obj, has_l4, has_l6, has_l7);
+            hook_graphics_cl_ptr(obj, has_l4, has_l6, has_l7, vt_slots);
         } else {
-            hook_graphics_cl_ptr(l, false, false, false);
+            hook_graphics_cl_ptr(l, false, false, false, vt_slots);
         }
         if has_l4 {
-            hook_graphics_cl_ptr(l4, true, false, false);
+            hook_graphics_cl_ptr(l4, true, false, false, vt_slots);
             release_raw(l4);
         }
         if has_l6 {
-            hook_graphics_cl_ptr(l6, true, true, false);
+            hook_graphics_cl_ptr(l6, true, true, false, vt_slots);
             release_raw(l6);
         }
         if has_l7 {
-            hook_graphics_cl_ptr(l7, true, true, true);
+            hook_graphics_cl_ptr(l7, true, true, true, vt_slots);
             release_raw(l7);
         }
         release_raw(l);
@@ -2153,6 +2459,9 @@ unsafe extern "system" fn hk_dev_create_command_list(
             let before_vt = if trace { unsafe { vtable_ptr(cl) } } else { 0 };
             // SAFETY: `cl` is the newly returned command list.
             unsafe { hook_command_list(cl) };
+            invalidate_cl_ops(cl as usize);
+            // SAFETY: `cl` is a live command list after hooking.
+            record_cl_heap_vtable(cl as usize, unsafe { vtable_ptr(cl) });
             track::on_cmd_reset(cl as usize, initial_state as usize);
             if trace {
                 // SAFETY: `cl` is a live command list.
@@ -2197,6 +2506,9 @@ unsafe extern "system" fn hk_dev_create_command_list1(
             let before_vt = if trace { unsafe { vtable_ptr(cl) } } else { 0 };
             // SAFETY: `cl` is the newly returned command list.
             unsafe { hook_command_list(cl) };
+            invalidate_cl_ops(cl as usize);
+            // SAFETY: `cl` is a live command list after hooking.
+            record_cl_heap_vtable(cl as usize, unsafe { vtable_ptr(cl) });
             track::on_cmd_reset(cl as usize, 0);
             if trace {
                 // SAFETY: `cl` is a live command list.
@@ -2858,17 +3170,63 @@ unsafe extern "system" fn hk_dev_create_command_signature(
     };
     let has_mesh = desc_has_dispatch_mesh(desc);
     // SAFETY: Forwards exact caller arguments to original COM method.
-    let hr = unsafe { o(self_, desc, root_sig, riid, pp_sig) };
-    if hr >= 0 && !pp_sig.is_null() {
-        // SAFETY: Succeeded and `pp_sig` is non-null.
-        let sig = unsafe { *pp_sig };
-        if !sig.is_null() {
-            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                // SAFETY: `sig` and `desc` are valid per caller contract.
-                unsafe { mh_emu::register_command_signature(sig, desc, root_sig, has_mesh) };
-            }));
+    let mut hr = unsafe { o(self_, desc, root_sig, riid, pp_sig) };
+    if has_mesh && hr < 0 {
+        // Mirror C++ `Hk_DevCreateCommandSignature`: the runtime may reject
+        // `DISPATCH_MESH` on GPUs without mesh shaders. Retry with a stand-in
+        // signature using the exact same stride/layout/root signature but with
+        // `DISPATCH_MESH` replaced by `DISPATCH` (only used as a key).
+        let retry = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            // SAFETY: `desc_has_dispatch_mesh` validated `desc`, non-null
+            // `p_argument_descs` and `num_argument_descs` within `1..=64`.
+            let d = unsafe { &*desc };
+            let count = d.num_argument_descs as usize;
+            // SAFETY: Caller guarantees `num_argument_descs` readable entries.
+            let args = unsafe { core::slice::from_raw_parts(d.p_argument_descs, count) };
+            let mut standin: Vec<D3D12IndirectArgumentDesc> = args.to_vec();
+            for a in &mut standin {
+                if a.typ == D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH_MESH {
+                    a.typ = D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH;
+                }
+            }
+            let d2 = D3D12CommandSignatureDesc {
+                p_argument_descs: standin.as_ptr(),
+                ..*d
+            };
+            // SAFETY: `d2` and `standin` stay alive across the call; forwards
+            // exact caller args except the stand-in DISPATCH descriptor list.
+            let hr2 = unsafe { o(self_, &d2, root_sig, riid, pp_sig) };
+            (hr2, standin)
+        }));
+        if let Ok((hr2, _standin)) = retry {
+            mh_emu::cache::capture_log(
+                "warn",
+                &format!(
+                    "emu: CreateCommandSignature(DISPATCH_MESH) rechazado hr=0x{:08x}; stand-in DISPATCH -> 0x{:08x}",
+                    hr as u32, hr2 as u32
+                ),
+            );
+            if hr2 >= 0 {
+                hr = hr2;
+            }
         }
     }
+    let succeeded = hr >= 0;
+    let sig = if succeeded && !pp_sig.is_null() {
+        // SAFETY: Succeeded and `pp_sig` is a non-null output cell.
+        unsafe { *pp_sig }
+    } else {
+        // Never read `*pp_sig` after a failed call.
+        ptr::null_mut()
+    };
+    let mesh_registered = has_mesh && succeeded;
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        // SAFETY: `sig` is null or the successfully created signature; `desc`
+        // and `root_sig` follow the original caller contract.
+        unsafe {
+            mh_emu::register_command_signature(sig, desc, root_sig, mesh_registered);
+        }
+    }));
     hr
 }
 
@@ -3092,8 +3450,14 @@ unsafe extern "system" fn hk_cl_release(self_: *mut IUnknown) -> u32 {
     };
     // SAFETY: Forwards the Release call to the original slot implementation.
     let r = unsafe { o(self_) };
+    let cl = self_ as usize;
+    invalidate_cl_ops(cl);
     if r == 0 {
-        unregister_cl_vtable(vt);
+        cleanup_private_cl_vtable(cl);
+        cleanup_cl_heap_vtable(cl);
+        if vt != 0 && !crate::slottab::is_image_page(vt as *const c_void) {
+            unregister_cl_vtable(vt);
+        }
         mh_emu::on_cl_destroyed(self_ as *mut c_void);
     }
     r
@@ -3115,9 +3479,15 @@ unsafe extern "system" fn hk_cl_close(self_: *mut ID3D12GraphicsCommandList) -> 
     };
     // SAFETY: Passthrough to original COM method.
     let hr = unsafe { o(self_) };
+    invalidate_cl_ops(self_ as usize);
+    if hr >= 0 {
+        mh_emu::track::on_cmd_close(self_ as usize);
+    }
     // D3D12Core may swap the vtable on OPEN -> CLOSED; re-hook the current vtable.
     // SAFETY: `self_` is still a live command list after Close.
     unsafe { hook_command_list(self_ as *mut c_void) };
+    // SAFETY: `self_` is a live command list after Close/hooking.
+    record_cl_heap_vtable(self_ as usize, unsafe { vtable_ptr(self_ as *mut c_void) });
     if trace {
         // SAFETY: `self_` is a live command list.
         let after_vt = unsafe { vtable_ptr(self_ as *mut c_void) };
@@ -3165,12 +3535,15 @@ unsafe extern "system" fn hk_cl_reset(
     };
     // SAFETY: Forwards to original COM method.
     let hr = unsafe { o(self_, alloc, real_init) };
+    invalidate_cl_ops(self_ as usize);
     if hr >= 0 {
         mh_emu::on_cl_reset(self_ as *mut c_void);
         track::on_cmd_reset(self_ as usize, init_pso as usize);
         // D3D12Core may swap the vtable on CLOSED -> OPEN: re-hook the current vtable.
         // SAFETY: `self_` is a live command list after a successful Reset.
         unsafe { hook_command_list(self_ as *mut c_void) };
+        // SAFETY: `self_` is a live command list after Reset/hooking.
+        record_cl_heap_vtable(self_ as usize, unsafe { vtable_ptr(self_ as *mut c_void) });
         if trace {
             // SAFETY: `self_` is a live command list.
             let after_vt = unsafe { vtable_ptr(self_ as *mut c_void) };
@@ -3211,6 +3584,7 @@ unsafe extern "system" fn hk_cl_clear_state(
     if let Some(o) = unsafe { orig_fn::<FnClClearState>(&T_CL_CLEAR_STATE, self_ as *mut _) } {
         // SAFETY: Forwards to original COM method.
         unsafe { o(self_, real_init) };
+        invalidate_cl_ops(self_ as usize);
         track::on_cmd_clear_state(self_ as usize, init_pso as usize);
     }
 }
@@ -3763,6 +4137,8 @@ unsafe extern "system" fn hk_cl_barrier(
     // SAFETY: Flush deferred Barrier Fusion dispatches and restore emu state before
     // an Enhanced Barrier so the GPU barrier is not reordered across emulated work.
     unsafe { maybe_flush_pending(self_ as *mut ID3D12GraphicsCommandList) };
+    // Mark this CL so TopologyCache enters fail-safe (no mixing legacy/enhanced).
+    mh_emu::track::on_cl_enhanced_barrier(self_ as usize);
     if track::any_emu_active() {
         // SAFETY: `self_` is a live hooked command list.
         let ops = unsafe { make_emu_cl_ops(self_ as *mut c_void) };
@@ -4055,34 +4431,38 @@ unsafe extern "system" fn hk_cl_execute_indirect(
     cnt_buf: *mut c_void,
     cnt_off: u64,
 ) {
-    if !sig.is_null() {
-        let mut outcome = mh_emu::ExecuteIndirectOutcome::NotMesh;
-        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            // SAFETY: Arguments match `ExecuteIndirect` contract; `self_` is a live hooked CL.
-            outcome = unsafe {
-                mh_emu::try_handle_execute_indirect_mesh(
-                    self_,
-                    sig,
-                    max_count,
-                    arg_buf as *mut ID3D12Resource,
-                    arg_off,
-                    cnt_buf as *mut ID3D12Resource,
-                    cnt_off,
-                    || make_emu_cl_ops(self_ as *mut c_void),
-                )
-            };
-        }));
-        match outcome {
-            mh_emu::ExecuteIndirectOutcome::Emulated => {
-                mh_emu::cache::capture_dispatch_mesh(max_count, 1, 1, true, true);
-                return;
-            }
-            mh_emu::ExecuteIndirectOutcome::Failed => {
-                mh_emu::cache::capture_dispatch_mesh(max_count, 1, 1, false, true);
-                return; // Never invoke native ExecuteIndirect(DISPATCH_MESH) on non-mesh GPUs.
-            }
-            mh_emu::ExecuteIndirectOutcome::NotMesh => {}
+    if sig.is_null() {
+        // Fail-safe: never forward a null command signature to native
+        // `ExecuteIndirect` (NV driver dereferences it and crashes on `rcx=-1`).
+        mh_emu::cache::capture_log("warn", "emu: ExecuteIndirect(sig=null) omitido (fail-safe)");
+        return;
+    }
+    let mut outcome = mh_emu::ExecuteIndirectOutcome::NotMesh;
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        // SAFETY: Arguments match `ExecuteIndirect` contract; `self_` is a live hooked CL.
+        outcome = unsafe {
+            mh_emu::try_handle_execute_indirect_mesh(
+                self_,
+                sig,
+                max_count,
+                arg_buf as *mut ID3D12Resource,
+                arg_off,
+                cnt_buf as *mut ID3D12Resource,
+                cnt_off,
+                || make_emu_cl_ops(self_ as *mut c_void),
+            )
+        };
+    }));
+    match outcome {
+        mh_emu::ExecuteIndirectOutcome::Emulated => {
+            mh_emu::cache::capture_dispatch_mesh(max_count, 1, 1, true, true);
+            return;
         }
+        mh_emu::ExecuteIndirectOutcome::Failed => {
+            mh_emu::cache::capture_dispatch_mesh(max_count, 1, 1, false, true);
+            return; // Never invoke native ExecuteIndirect(DISPATCH_MESH) on non-mesh GPUs.
+        }
+        mh_emu::ExecuteIndirectOutcome::NotMesh => {}
     }
     if track::any_emu_active() {
         // SAFETY: `self_` is a live hooked command list.
@@ -4090,7 +4470,10 @@ unsafe extern "system" fn hk_cl_execute_indirect(
         // SAFETY: Restores game state if an emulated dispatch left emu state active.
         unsafe { mh_emu::flush_emu_state_if_active(self_, &ops) };
     }
-    // SAFETY: `self_` is a live command list.
+    // SAFETY: `self_` is a live command list and `sig` is non-null (checked above).
+    if sig.is_null() {
+        return;
+    }
     if let Some(o) =
         unsafe { orig_fn::<FnClExecuteIndirect>(&T_CL_EXECUTE_INDIRECT, self_ as *mut _) }
     {
@@ -4320,6 +4703,7 @@ mod tests {
     }
 
     use mh_d3d12_raw::guids::guid_eq;
+    use mh_d3d12_raw::guids::IID_ID3D12_COMMAND_SIGNATURE;
     use mh_d3d12_raw::types::{
         D3D12BarrierGroupUnion, D3D12_BARRIER_ACCESS_SHADER_RESOURCE, E_NOINTERFACE,
     };
@@ -4347,6 +4731,78 @@ mod tests {
     static FAKE_BARRIER_CALLS: AtomicUsize = AtomicUsize::new(0);
     static FAKE_CLOSE_CALLS: AtomicUsize = AtomicUsize::new(0);
     static FAKE_RESET_CALLS: AtomicUsize = AtomicUsize::new(0);
+    static FAKE_CMD_SIG_CALLS: AtomicUsize = AtomicUsize::new(0);
+    static FAKE_CMD_SIG_LAST_WAS_MESH: AtomicBool = AtomicBool::new(false);
+    static FAKE_CMD_SIG_ACCEPT_STANDIN: AtomicBool = AtomicBool::new(false);
+    static FAKE_CMD_SIG_OUT: AtomicUsize = AtomicUsize::new(0);
+    static FAKE_EXEC_INDIRECT_CALLS: AtomicUsize = AtomicUsize::new(0);
+
+    unsafe extern "system" fn fake_orig_create_command_signature(
+        _this: *mut ID3D12Device,
+        desc: *const D3D12CommandSignatureDesc,
+        _root: *mut c_void,
+        _riid: *const GUID,
+        pp_sig: *mut *mut c_void,
+    ) -> HRESULT {
+        FAKE_CMD_SIG_CALLS.fetch_add(1, Ordering::Relaxed);
+        let mut is_mesh = false;
+        let mut has_dispatch = false;
+        if !desc.is_null() {
+            // SAFETY: Fake test descriptors are valid stack structs.
+            let d = unsafe { &*desc };
+            let n = d.num_argument_descs as usize;
+            if !d.p_argument_descs.is_null() && n > 0 && n <= 64 {
+                // SAFETY: Caller passed `n` readable argument descriptors.
+                let args = unsafe { core::slice::from_raw_parts(d.p_argument_descs, n) };
+                for a in args {
+                    if a.typ == D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH_MESH {
+                        is_mesh = true;
+                    }
+                    if a.typ == D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH {
+                        has_dispatch = true;
+                    }
+                }
+            }
+        }
+        FAKE_CMD_SIG_LAST_WAS_MESH.store(is_mesh, Ordering::Relaxed);
+        if is_mesh {
+            return E_FAIL;
+        }
+        if has_dispatch
+            && FAKE_CMD_SIG_ACCEPT_STANDIN.load(Ordering::Relaxed)
+            && !pp_sig.is_null()
+        {
+            let out = FAKE_CMD_SIG_OUT.load(Ordering::Relaxed) as *mut c_void;
+            // SAFETY: `pp_sig` is non-null in the success test.
+            unsafe { *pp_sig = out };
+            return 0;
+        }
+        E_FAIL
+    }
+
+    unsafe extern "system" fn fake_orig_exec_indirect_a(
+        _this: *mut ID3D12GraphicsCommandList,
+        _sig: *mut c_void,
+        _max_count: u32,
+        _arg_buf: *mut c_void,
+        _arg_off: u64,
+        _cnt_buf: *mut c_void,
+        _cnt_off: u64,
+    ) {
+        FAKE_EXEC_INDIRECT_CALLS.fetch_add(1, Ordering::Relaxed);
+    }
+
+    unsafe extern "system" fn fake_orig_exec_indirect_b(
+        _this: *mut ID3D12GraphicsCommandList,
+        _sig: *mut c_void,
+        _max_count: u32,
+        _arg_buf: *mut c_void,
+        _arg_off: u64,
+        _cnt_buf: *mut c_void,
+        _cnt_off: u64,
+    ) {
+        FAKE_EXEC_INDIRECT_CALLS.fetch_add(100, Ordering::Relaxed);
+    }
 
     unsafe extern "system" fn fake_query_interface(
         this: *mut IUnknown,
@@ -5524,6 +5980,320 @@ mod tests {
         drop(dev4);
         drop(dev);
         drop(window);
+    }
+
+    #[test]
+    fn create_command_signature_mesh_fallback_registers_emulated_failure() {
+        let _serial = lock_tests();
+        reset_all_hook_tables_for_tests();
+
+        let vt: &'static mut [*mut c_void; 96] =
+            Box::leak(Box::new([fake_unused_slot as *const () as *mut c_void; 96]));
+        vt[slots::DEV_CREATE_COMMAND_SIGNATURE] =
+            fake_orig_create_command_signature as *const () as *mut c_void;
+        let mut dev = FakeComObject {
+            vtbl: vt.as_ptr() as *const c_void,
+            caps: 0,
+            alt: ptr::null_mut(),
+            swap_to: ptr::null(),
+        };
+        // SAFETY: `dev` is a live fake object with slot 41 populated.
+        unsafe {
+            T_DEV_CREATE_COMMAND_SIGNATURE.hook_slot(
+                &mut dev as *mut FakeComObject as *mut c_void,
+                slots::DEV_CREATE_COMMAND_SIGNATURE,
+                hk_dev_create_command_signature as *const () as *mut c_void,
+            );
+        }
+
+        let mut arg: mh_d3d12_raw::types::D3D12IndirectArgumentDesc =
+            // SAFETY: `D3D12IndirectArgumentDesc` is a plain POD union/struct (all zero is valid).
+            unsafe { core::mem::zeroed() };
+        arg.typ = D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH_MESH;
+        let desc = D3D12CommandSignatureDesc {
+            byte_stride: 12,
+            num_argument_descs: 1,
+            p_argument_descs: &arg as *const _,
+            node_mask: 0,
+        };
+
+        let mut sig_dummy = 0usize;
+        let sig_ptr = &mut sig_dummy as *mut usize as *mut c_void;
+        FAKE_CMD_SIG_CALLS.store(0, Ordering::Relaxed);
+        FAKE_CMD_SIG_LAST_WAS_MESH.store(false, Ordering::Relaxed);
+        FAKE_CMD_SIG_ACCEPT_STANDIN.store(true, Ordering::Relaxed);
+        FAKE_CMD_SIG_OUT.store(sig_ptr as usize, Ordering::Relaxed);
+
+        let mut out: *mut c_void = ptr::null_mut();
+        // SAFETY: `dev`, `desc` and `out` are valid per the CreateCommandSignature contract.
+        let hr = unsafe {
+            hk_dev_create_command_signature(
+                &mut dev as *mut FakeComObject as *mut ID3D12Device,
+                &desc,
+                ptr::null_mut(),
+                &IID_ID3D12_COMMAND_SIGNATURE,
+                &mut out,
+            )
+        };
+        assert_eq!(hr, 0, "stand-in fallback must return S_OK");
+        assert_eq!(out, sig_ptr);
+        assert_eq!(
+            FAKE_CMD_SIG_CALLS.load(Ordering::Relaxed),
+            2,
+            "original + stand-in attempt expected"
+        );
+        assert!(
+            !FAKE_CMD_SIG_LAST_WAS_MESH.load(Ordering::Relaxed),
+            "stand-in must change DISPATCH_MESH to DISPATCH"
+        );
+        assert!(
+            mh_emu::is_mesh_command_signature(out),
+            "successful mesh signature must be registered"
+        );
+
+        // The registered signature must produce Emulated/Failed, never NotMesh
+        // (which would forward native ExecuteIndirect).
+        let mut cl_dummy = 0usize;
+        let cl_ptr = &mut cl_dummy as *mut usize as *mut ID3D12GraphicsCommandList;
+        // SAFETY: `out` is registered as a mesh signature; max_count=0 short-circuits
+        // to Emulated without dereferencing resource pointers.
+        let emulated = unsafe {
+            mh_emu::try_handle_execute_indirect_mesh(
+                cl_ptr,
+                out,
+                0,
+                ptr::null_mut(),
+                0,
+                ptr::null_mut(),
+                0,
+                EmuClOps::default,
+            )
+        };
+        assert_eq!(emulated, mh_emu::ExecuteIndirectOutcome::Emulated);
+        // SAFETY: max_count=1 with null args fails validation -> Failed, not NotMesh.
+        let failed = unsafe {
+            mh_emu::try_handle_execute_indirect_mesh(
+                cl_ptr,
+                out,
+                1,
+                ptr::null_mut(),
+                0,
+                ptr::null_mut(),
+                0,
+                EmuClOps::default,
+            )
+        };
+        assert_eq!(failed, mh_emu::ExecuteIndirectOutcome::Failed);
+
+        // End-to-end through `hk_cl_execute_indirect`: both Emulated and Failed
+        // outcomes must return without invoking the native original.
+        let cl_vt = make_vtable();
+        cl_vt[slots::CL_EXECUTE_INDIRECT] =
+            fake_orig_exec_indirect_a as *const () as *mut c_void;
+        let mut cl_obj = fake_cl(
+            cl_vt.as_ptr() as *const c_void,
+            CAP_GRAPHICS | CAP_LIST4 | CAP_LIST6 | CAP_LIST7,
+        );
+        // SAFETY: Fake CL vtable with valid 81 slots and slot 59 hooked.
+        unsafe {
+            T_CL_EXECUTE_INDIRECT.hook_slot(
+                &mut cl_obj as *mut FakeComObject as *mut c_void,
+                slots::CL_EXECUTE_INDIRECT,
+                hk_cl_execute_indirect as *const () as *mut c_void,
+            );
+        }
+        FAKE_EXEC_INDIRECT_CALLS.store(0, Ordering::Relaxed);
+        // SAFETY: Arguments match ExecuteIndirect; max_count=0/1 exercise Emulated/Failed.
+        unsafe {
+            hk_cl_execute_indirect(
+                &mut cl_obj as *mut FakeComObject as *mut ID3D12GraphicsCommandList,
+                out,
+                0,
+                ptr::null_mut(),
+                0,
+                ptr::null_mut(),
+                0,
+            );
+            hk_cl_execute_indirect(
+                &mut cl_obj as *mut FakeComObject as *mut ID3D12GraphicsCommandList,
+                out,
+                1,
+                ptr::null_mut(),
+                0,
+                ptr::null_mut(),
+                0,
+            );
+        }
+        assert_eq!(
+            FAKE_EXEC_INDIRECT_CALLS.load(Ordering::Relaxed),
+            0,
+            "Emulated/Failed must never passthrough to native ExecuteIndirect"
+        );
+
+        // Cleanup mesh registration for this fake pointer.
+        // SAFETY: `mesh=false` removes `out` from the signature map without reading `desc`.
+        unsafe {
+            mh_emu::register_command_signature(out, ptr::null(), ptr::null_mut(), false);
+        }
+
+        // Failure path: both attempts fail; `pp_sig` must NOT be dereferenced.
+        FAKE_CMD_SIG_CALLS.store(0, Ordering::Relaxed);
+        FAKE_CMD_SIG_ACCEPT_STANDIN.store(false, Ordering::Relaxed);
+        let bogus_pp = 0x10usize as *mut *mut c_void;
+        // SAFETY: The hook must not read `pp_sig` when the call fails; `bogus_pp`
+        // verifies no dereference occurs.
+        let hr_fail = unsafe {
+            hk_dev_create_command_signature(
+                &mut dev as *mut FakeComObject as *mut ID3D12Device,
+                &desc,
+                ptr::null_mut(),
+                &IID_ID3D12_COMMAND_SIGNATURE,
+                bogus_pp,
+            )
+        };
+        assert!(hr_fail < 0);
+        assert_eq!(FAKE_CMD_SIG_CALLS.load(Ordering::Relaxed), 2);
+    }
+
+    #[test]
+    fn execute_indirect_with_null_signature_never_calls_original() {
+        let _serial = lock_tests();
+        reset_all_hook_tables_for_tests();
+        let vt = make_vtable();
+        vt[slots::CL_EXECUTE_INDIRECT] = fake_orig_exec_indirect_a as *const () as *mut c_void;
+        let mut obj = fake_cl(
+            vt.as_ptr() as *const c_void,
+            CAP_GRAPHICS | CAP_LIST4 | CAP_LIST6 | CAP_LIST7,
+        );
+        // SAFETY: Fake CL with a valid 81-slot heap vtable.
+        unsafe {
+            T_CL_EXECUTE_INDIRECT.hook_slot(
+                &mut obj as *mut FakeComObject as *mut c_void,
+                slots::CL_EXECUTE_INDIRECT,
+                hk_cl_execute_indirect as *const () as *mut c_void,
+            );
+        }
+        FAKE_EXEC_INDIRECT_CALLS.store(0, Ordering::Relaxed);
+        // SAFETY: Null sig must be rejected by the hook without calling native ExecuteIndirect.
+        unsafe {
+            hk_cl_execute_indirect(
+                &mut obj as *mut FakeComObject as *mut ID3D12GraphicsCommandList,
+                ptr::null_mut(),
+                1,
+                ptr::null_mut(),
+                0,
+                ptr::null_mut(),
+                0,
+            );
+        }
+        assert_eq!(
+            FAKE_EXEC_INDIRECT_CALLS.load(Ordering::Relaxed),
+            0,
+            "null signature must never be forwarded to the original ExecuteIndirect"
+        );
+    }
+
+    #[test]
+    fn cl_trace_line_has_unique_type_key_and_cl_type_field() {
+        let line = cl_trace_line(
+            "create_command_list",
+            0x1234,
+            0xaa,
+            0xbb,
+            3,
+            true,
+            false,
+            true,
+        );
+        assert_eq!(
+            line.matches(r#""type":"#).count(),
+            1,
+            "JSON object must contain exactly one `type` key: {line}"
+        );
+        assert!(line.contains(r#""type":"cl_trace""#));
+        assert!(line.contains(r#""cl_type":3"#));
+        assert!(!line.contains(r#""type":3"#));
+    }
+
+    #[test]
+    fn reused_cl_vtable_updates_orig_for_and_ops_cache() {
+        let _serial = lock_tests();
+        reset_all_hook_tables_for_tests();
+        type FnExecInd = unsafe extern "system" fn(
+            *mut ID3D12GraphicsCommandList,
+            *mut c_void,
+            u32,
+            *mut c_void,
+            u64,
+            *mut c_void,
+            u64,
+        );
+        let orig_a: FnExecInd = fake_orig_exec_indirect_a;
+        let orig_b: FnExecInd = fake_orig_exec_indirect_b;
+        let vt = make_vtable();
+        vt[slots::CL_EXECUTE_INDIRECT] = fake_orig_exec_indirect_a as *const () as *mut c_void;
+        let mut obj = fake_cl(
+            vt.as_ptr() as *const c_void,
+            CAP_GRAPHICS | CAP_LIST4 | CAP_LIST6 | CAP_LIST7,
+        );
+        let cl_addr = &mut obj as *mut FakeComObject as usize;
+        // SAFETY: Fake CL with a valid 81-slot heap vtable; slot 59 has an original.
+        unsafe {
+            T_CL_EXECUTE_INDIRECT.hook_slot(
+                &mut obj as *mut FakeComObject as *mut c_void,
+                slots::CL_EXECUTE_INDIRECT,
+                hk_cl_execute_indirect as *const () as *mut c_void,
+            );
+            // SAFETY: `obj` is a live fake CL.
+            let ops_a = make_emu_cl_ops(&mut obj as *mut FakeComObject as *mut c_void);
+            assert_eq!(
+                ops_a.execute_indirect.map(|f| f as usize),
+                Some(orig_a as usize),
+                "initial ops must resolve exact original A"
+            );
+
+            // Same object + same vtable address is reused (COPY -> DIRECT);
+            // D3D12Core rewrites the slot contents with original B.
+            vt[slots::CL_EXECUTE_INDIRECT] =
+                fake_orig_exec_indirect_b as *const () as *mut c_void;
+            T_CL_EXECUTE_INDIRECT.hook_slot(
+                &mut obj as *mut FakeComObject as *mut c_void,
+                slots::CL_EXECUTE_INDIRECT,
+                hk_cl_execute_indirect as *const () as *mut c_void,
+            );
+            assert_eq!(
+                T_CL_EXECUTE_INDIRECT.orig_for(&mut obj as *mut FakeComObject as *mut c_void),
+                fake_orig_exec_indirect_b as *const () as *mut c_void,
+                "orig_for must resolve B after same-vtable rewrite"
+            );
+            // Close/Reset/Release invalidation must drop the old cached ops.
+            invalidate_cl_ops(cl_addr);
+            let ops_b = make_emu_cl_ops(&mut obj as *mut FakeComObject as *mut c_void);
+            assert_eq!(
+                ops_b.execute_indirect.map(|f| f as usize),
+                Some(orig_b as usize),
+                "cache must not return stale original A after reuse/invalidation"
+            );
+
+            // A different vtable pointer on the same CL address must also miss
+            // the previous cache entry even without explicit invalidation.
+            let vt2 = make_vtable();
+            vt2[slots::CL_EXECUTE_INDIRECT] =
+                fake_orig_exec_indirect_a as *const () as *mut c_void;
+            obj.vtbl = vt2.as_ptr() as *const c_void;
+            T_CL_EXECUTE_INDIRECT.hook_slot(
+                &mut obj as *mut FakeComObject as *mut c_void,
+                slots::CL_EXECUTE_INDIRECT,
+                hk_cl_execute_indirect as *const () as *mut c_void,
+            );
+            let ops_vt2 = make_emu_cl_ops(&mut obj as *mut FakeComObject as *mut c_void);
+            assert_eq!(
+                ops_vt2.execute_indirect.map(|f| f as usize),
+                Some(orig_a as usize),
+                "cache key must include the current vtable pointer"
+            );
+        }
+        invalidate_cl_ops(cl_addr);
     }
 
     #[test]

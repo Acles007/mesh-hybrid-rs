@@ -50,6 +50,8 @@ use mh_d3d12_raw::types::{
     D3D12_INDIRECT_ARGUMENT_TYPE_SHADER_RESOURCE_VIEW,
     D3D12_INDIRECT_ARGUMENT_TYPE_UNORDERED_ACCESS_VIEW,
     D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_AS, D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_CACHED_PSO,
+    D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_FLAGS,
+    D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_INPUT_LAYOUT,
     D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_MS,
     D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PRIMITIVE_TOPOLOGY,
     D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PS, D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_ROOT_SIGNATURE,
@@ -109,12 +111,12 @@ use crate::logic::{
 };
 use crate::root_sig::{ensure_rs_variants, get_rs_info, RsParamLayout};
 use crate::standin::{is_supported_pso_riid, EmuStandInPso};
-use crate::stream::{AlignedStreamBuf, StreamView};
+use crate::stream::{inspect_stream_bytes, sanitize_gfx_pipeline_flags, AlignedStreamBuf, StreamView};
 use crate::topo_cache::{
     build_topo_deps_key, current_inv_snapshot, is_upload_heap_va, notify_pso_released,
-    resolve_topo_deps, topo_cache_budget_bytes, topo_cache_enabled, try_promote_pending_rb,
-    TopoCacheStore, TopoCompactor, TopoDeps, TopoGpuEntry, TopoRbHandle, TopologyCacheKey,
-    COMPACT_IB_HLSL, COMPACT_MAX_COUNT_SLOTS,
+    plan_topo_miss, resolve_topo_deps, sanitize_resolved_index_count, topo_cache_budget_bytes,
+    topo_cache_enabled, try_promote_pending_rb, TopoCacheStore, TopoCompactor, TopoDeps,
+    TopoGpuEntry, TopoRbHandle, TopologyCacheKey, COMPACT_IB_HLSL, COMPACT_MAX_COUNT_SLOTS,
 };
 use crate::track::{
     any_emu_active, any_pending_dispatches, find_cl_state, get_cl_state, set_emu_active,
@@ -140,6 +142,30 @@ const INDIRECT_NORM_BYTES: u64 = (MAX_INDIRECT_COMMANDS as u64) * (MAX_INDIRECT_
 /// Monotonic event counter for `topo_cache=hit|miss` logs (suffix `seq=<n>`)
 /// so capture dedupe does not drop identical events.
 static TOPO_CACHE_SEQ: AtomicU64 = AtomicU64::new(0);
+static TOPO_EB_SKIP_LOGS: AtomicU64 = AtomicU64::new(0);
+static TOPO_RESOLVED_CLAMP_LOGS: AtomicU64 = AtomicU64::new(0);
+
+fn log_topo_skipped_enhanced_barriers() {
+    let n = TOPO_EB_SKIP_LOGS.fetch_add(1, Ordering::Relaxed);
+    if n < 16 || n.is_multiple_of(4096) {
+        capture_log(
+            "warn",
+            "emu: TopologyCache omitido (enhanced_barriers); fallback a FAST dinamico",
+        );
+    }
+}
+
+fn log_topo_resolved_clamped(resolved: u32, max_indices: u32) {
+    let n = TOPO_RESOLVED_CLAMP_LOGS.fetch_add(1, Ordering::Relaxed);
+    if n < 16 || n.is_multiple_of(4096) {
+        capture_log(
+            "warn",
+            &format!(
+                "emu: TopologyCache resolved_index_count fuera de rango (resolved={resolved} max={max_indices}); se usa max_indices"
+            ),
+        );
+    }
+}
 const INDIRECT_DRAW_REC_BYTES: u64 = 1024;
 const INDIRECT_COUNT_THREADS: u32 = 64;
 const INDIRECT_COUNT_MAX_GROUPS: u32 = 65535;
@@ -607,6 +633,8 @@ struct DeferredFallback {
     gfx_aux_hash: u64,
     pod_safe: bool,
     is_line: bool,
+    orig_rs_flags: u32,
+    gfx_rs_flags: u32,
 }
 
 struct EmuPso {
@@ -1484,14 +1512,48 @@ struct EmuDevice {
     committed_draw_rec_state: D3D12ResourceStates,
     count_prep_rs: Option<ComPtr<ID3D12RootSignature>>,
     count_prep_pso: Option<ComPtr<ID3D12PipelineState>>,
-    internal_sigs: HashMap<(usize, usize, u32, u32), ComPtr<ID3D12CommandSignature>>,
+    internal_sigs: InternalSigMap,
     upload_mu: Mutex<UploadRingState>,
     submit_mu: Mutex<()>,
     first_queue: AtomicUsize,
     multi_queue_disabled: AtomicBool,
+    /// Last fence value signaled on `fence` by `ExecuteCommandLists`. Used to
+    /// stamp `TopologyCache` retired entries so they are held until the next
+    /// submission that could reference them completes.
+    submitted_fence: u64,
     profiler: GpuProfiler,
     topo_cache: TopoCacheStore<TopoGpuEntry>,
     topo_compactor: TopoCompactor,
+}
+
+impl EmuDevice {
+    // SAFETY: `self.fence` is a live COM fence owned by this device.
+    fn completed_fence(&self) -> u64 {
+        self.fence
+            .as_ref()
+            // SAFETY: Fence is live.
+            .map(|f| unsafe { ((*(*f.as_ptr()).vtbl).get_completed_value)(f.as_ptr()) })
+            .unwrap_or(0)
+    }
+
+    /// Fence value used to guard `TopologyCache` retired resources. If no
+    /// device fence exists, `u64::MAX` retains entries until explicit teardown.
+    fn next_topo_retire_fence(&self) -> u64 {
+        if self.fence.is_none() {
+            u64::MAX
+        } else {
+            self.submitted_fence.wrapping_add(1).max(1)
+        }
+    }
+
+    /// Stamps the retire fence and drains previously retired `TopologyCache`
+    /// entries whose fence has completed.
+    fn refresh_topo_retire(&mut self) {
+        let rf = self.next_topo_retire_fence();
+        self.topo_cache.set_retire_fence(rf);
+        let completed = self.completed_fence();
+        self.topo_cache.drain_released(completed);
+    }
 }
 
 // SAFETY: Synchronized by `record_mu` / `upload_mu` / `submit_mu`.
@@ -1597,6 +1659,7 @@ unsafe fn get_or_create_emu_device(
                     submit_mu: Mutex::new(()),
                     first_queue: AtomicUsize::new(0),
                     multi_queue_disabled: AtomicBool::new(false),
+                    submitted_fence: 0,
                     profiler: GpuProfiler::default(),
                     topo_cache: TopoCacheStore::new(topo_cache_budget_bytes()),
                     topo_compactor: TopoCompactor::default(),
@@ -2275,6 +2338,42 @@ unsafe fn create_cs_pso(
     Err(eff_hr)
 }
 
+/// Emits the extended `driver_pso_failure_detail` line describing the exact
+/// pipeline-state stream subobjects and root-signature flags used on a failed
+/// `CreatePipelineState`/`LoadPipeline` attempt.
+fn log_pso_failure_detail(
+    stage: PsoStage,
+    layout_hash: u64,
+    stream: &AlignedStreamBuf,
+    ps_len: usize,
+    orig_rs_flags: u32,
+    gfx_rs_flags: u32,
+) {
+    let diag = inspect_stream_bytes(stream.as_bytes());
+    let subobjs = if diag.ok {
+        diag.description
+    } else {
+        "invalid".to_string()
+    };
+    let flags = match diag.flags {
+        Some(f) => format!("0x{f:x}"),
+        None => "none".to_string(),
+    };
+    capture_log(
+        "warn",
+        &format!(
+            "emu: driver_pso_failure_detail stage={} layout={layout_hash:016x} subobjs=[{}] rs_flags=0x{:x} orig_rs_flags=0x{:x} flags={} ps_len={} input_layout_elems={:?}",
+            pso_stage_name(stage),
+            subobjs,
+            gfx_rs_flags,
+            orig_rs_flags,
+            flags,
+            ps_len,
+            diag.input_layout_elements,
+        ),
+    );
+}
+
 #[allow(clippy::too_many_arguments)]
 // SAFETY: Caller guarantees `dev2` is a live `ID3D12Device2*`, stream/bytecode buffers are valid, and `ops` are unhooked originals.
 unsafe fn create_gfx_pso(
@@ -2289,6 +2388,8 @@ unsafe fn create_gfx_pso(
     aux_hash: u64,
     use_cache: bool,
     is_line: bool,
+    orig_rs_flags: u32,
+    gfx_rs_flags: u32,
 ) -> Result<ComPtr<ID3D12PipelineState>, HRESULT> {
     let create_gfx = ops.create_gfx_pso.ok_or(E_INVALIDARG)?;
     if dev2.is_null() || vs_bytes.is_empty() {
@@ -2376,6 +2477,14 @@ unsafe fn create_gfx_pso(
                     Some(layout_hash),
                 );
             }
+            log_pso_failure_detail(
+                stage,
+                layout_hash,
+                &buf,
+                ps_bytes.len(),
+                orig_rs_flags,
+                gfx_rs_flags,
+            );
             // SAFETY: `dev` is live.
             if unsafe { is_device_removed_hr(dev, eff_hr) } {
                 return Err(eff_hr);
@@ -2437,6 +2546,14 @@ unsafe fn create_gfx_pso(
                     reason_suffix
                 ),
             );
+            log_pso_failure_detail(
+                stage,
+                layout_hash,
+                &cached_buf,
+                ps_bytes.len(),
+                orig_rs_flags,
+                gfx_rs_flags,
+            );
             // SAFETY: `dev` is live.
             if unsafe { is_device_removed_hr(dev, eff_hr) } {
                 return Err(eff_hr);
@@ -2472,6 +2589,14 @@ unsafe fn create_gfx_pso(
             Some(layout_hash),
         );
     }
+    log_pso_failure_detail(
+        stage,
+        layout_hash,
+        &buf,
+        ps_bytes.len(),
+        orig_rs_flags,
+        gfx_rs_flags,
+    );
     Err(eff_hr)
 }
 
@@ -2533,6 +2658,8 @@ unsafe fn ensure_fallback_variant(e: &mut EmuPso, ops: &EmuDeviceOps) -> bool {
             df.gfx_aux_hash,
             df.pod_safe,
             df.is_line,
+            df.orig_rs_flags,
+            df.gfx_rs_flags,
         )
     }) else {
         e.deferred_fallback = None;
@@ -2739,6 +2866,8 @@ pub unsafe fn handle_create_mesh_pipeline_state(
         compute_param_map,
         rs_params,
         rs_param_sig_info,
+        orig_rs_flags,
+        gfx_rs_flags,
     ) = if let Some(c) = rs_info_cell {
         if let Ok(info) = c.lock() {
             (
@@ -2770,6 +2899,8 @@ pub unsafe fn handle_create_mesh_pipeline_state(
                 Arc::clone(&info.compute_param_map),
                 Arc::clone(&info.params),
                 Arc::clone(&info.param_sig_info),
+                info.orig_flags,
+                info.gfx_flags,
             )
         } else {
             (
@@ -2787,6 +2918,8 @@ pub unsafe fn handle_create_mesh_pipeline_state(
                 Arc::from(&[][..]),
                 Arc::from(&[][..]),
                 Arc::from(&[][..]),
+                0,
+                0,
             )
         }
     } else {
@@ -2805,6 +2938,8 @@ pub unsafe fn handle_create_mesh_pipeline_state(
             Arc::from(&[][..]),
             Arc::from(&[][..]),
             Arc::from(&[][..]),
+            0,
+            0,
         )
     };
     prof.rs_us += elapsed_us(t_rs0, prof.mark());
@@ -2824,6 +2959,30 @@ pub unsafe fn handle_create_mesh_pipeline_state(
             | D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_CACHED_PSO
             | D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PRIMITIVE_TOPOLOGY
             | D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_ROOT_SIGNATURE => {}
+            // The converted graphics PSO gets a canonical empty INPUT_LAYOUT
+            // (added below before ROOT_SIGNATURE). Never carry a non-empty
+            // mesh-stream input layout into a vertex+pixel PSO.
+            D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_INPUT_LAYOUT => {}
+            D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_FLAGS => {
+                // Sanitize unknown FLAGS bits for the converted PSO while
+                // keeping `pod_stream` raw/hash-consistent with the cache ABI.
+                let f = if raw.len() >= 8 {
+                    let mut b = [0u8; 4];
+                    b.copy_from_slice(&raw[4..8]);
+                    u32::from_le_bytes(b)
+                } else {
+                    0
+                };
+                emu_base_stream.append_subobj(
+                    D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_FLAGS,
+                    sanitize_gfx_pipeline_flags(f),
+                );
+                if is_safe_pod_gfx_subobject(it.typ) {
+                    pod_stream.append_raw(raw);
+                } else {
+                    pod_safe = false;
+                }
+            }
             _ => {
                 emu_base_stream.append_raw(raw);
                 if is_safe_pod_gfx_subobject(it.typ) {
@@ -2837,6 +2996,11 @@ pub unsafe fn handle_create_mesh_pipeline_state(
     if pod_stream.is_empty() || !pod_stream.len_bytes().is_multiple_of(8) {
         pod_safe = false;
     }
+    // Converted graphics PSO: empty input layout is required because the root
+    // signature variant allows IA input layout while the emulated vertices are
+    // produced by VS/CS without an IA input layout. This does NOT change
+    // `pod_stream`/`gfx_aux_hash` (cache keyed by aux hash) nor ABI.
+    emu_base_stream.append_empty_input_layout();
     if !gfx_rs.is_null() {
         emu_base_stream.append_subobj(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_ROOT_SIGNATURE, gfx_rs);
     }
@@ -3099,6 +3263,14 @@ pub unsafe fn handle_create_mesh_pipeline_state(
                                                 Some(entry.layout_hash),
                                             );
                                         }
+                                        log_pso_failure_detail(
+                                            PsoStage::GfxFast,
+                                            entry.layout_hash,
+                                            &gfx_buf,
+                                            ps_bytes.len(),
+                                            orig_rs_flags,
+                                            gfx_rs_flags,
+                                        );
                                         // SAFETY: `dev` is live.
                                         if unsafe { is_device_removed_hr(dev, eff_hr) } {
                                             write_failure_json(
@@ -3243,6 +3415,8 @@ pub unsafe fn handle_create_mesh_pipeline_state(
                                     gfx_aux_hash: entry.gfx_aux_hash,
                                     pod_safe: true,
                                     is_line: false,
+                                    orig_rs_flags,
+                                    gfx_rs_flags,
                                 })
                             } else {
                                 None
@@ -3729,6 +3903,8 @@ pub unsafe fn handle_create_mesh_pipeline_state(
                 gfx_aux_hash,
                 pod_safe,
                 false,
+                orig_rs_flags,
+                gfx_rs_flags,
             )
         };
         if let Err(hr) = &gfx_res {
@@ -3774,6 +3950,8 @@ pub unsafe fn handle_create_mesh_pipeline_state(
                 gfx_aux_hash,
                 pod_safe,
                 false,
+                orig_rs_flags,
+                gfx_rs_flags,
             )
         };
         match tier0_res {
@@ -3858,6 +4036,8 @@ pub unsafe fn handle_create_mesh_pipeline_state(
                 gfx_aux_hash,
                 pod_safe,
                 is_line,
+                orig_rs_flags,
+                gfx_rs_flags,
             });
         } else {
             let t_fb = prof.mark();
@@ -3896,6 +4076,8 @@ pub unsafe fn handle_create_mesh_pipeline_state(
                     gfx_aux_hash,
                     pod_safe,
                     is_line,
+                    orig_rs_flags,
+                    gfx_rs_flags,
                 )
             };
             if let Err(hr) = &gfx_res {
@@ -4833,6 +5015,9 @@ pub unsafe fn handle_execute_command_lists(
                     );
                 }
             }
+            if sv != 0 {
+                d.submitted_fence = sv;
+            }
             if let Some(st) = touched_scratch {
                 d.committed_scratch_state = st;
             }
@@ -5338,6 +5523,20 @@ pub unsafe fn handle_dispatch_mesh(
         && e.fast.max_groups > 0
         && e.fast.max_prims > 0
         && topo_cache_enabled()
+        && s.enhanced_barriers_seen
+    {
+        log_topo_skipped_enhanced_barriers();
+    }
+    if sel.choice == VariantChoice::Fast
+        && e.fast.available
+        && !e.has_as
+        && !e.is_line
+        && !e.fast.compacted
+        && e.fast.index_r16
+        && e.fast.max_groups > 0
+        && e.fast.max_prims > 0
+        && topo_cache_enabled()
+        && !s.enhanced_barriers_seen
     {
         if e.topo_deps.is_none() {
             let deps = if let Some(ms_bytes) = e.ms_dxbc_for_topo.take() {
@@ -5365,6 +5564,10 @@ pub unsafe fn handle_dispatch_mesh(
                     };
                     let (cx, cy, cz) = compute_chunk_dims(x, y, z, e.fast.max_groups);
                     if cx > 0 && cy > 0 && cz > 0 {
+                        // Order matters: stamp the retire fence BEFORE any
+                        // invalidation can retire entries, then drain entries
+                        // whose stamped fence already completed.
+                        d.refresh_topo_retire();
                         d.topo_cache.sync_global_invalidations();
                         let cl = self_ as *mut ID3D12GraphicsCommandList;
                         let draw_sig_ptr = d
@@ -5385,17 +5588,28 @@ pub unsafe fn handle_dispatch_mesh(
                                     let nx = cx.min(x - ox);
                                     let ny = cy.min(y - oy);
                                     let nz = cz.min(z - oz);
-                                    let groups64 = u64::from(nx) * u64::from(ny) * u64::from(nz);
-                                    let max_prims64 = groups64 * u64::from(e.fast.max_prims);
-                                    let max_indices64 = max_prims64 * 3;
-                                    if groups64 == 0
-                                        || max_prims64 == 0
-                                        || max_indices64 > u64::from(u32::MAX)
-                                        || max_indices64 * 2 > u64::from(K_SCRATCH_CAP)
-                                    {
+                                    let need_compact = !deps.no_degenerates;
+                                    let Some(plan) = plan_topo_miss(
+                                        nx,
+                                        ny,
+                                        nz,
+                                        e.fast.max_prims,
+                                        deps.max_verts,
+                                        e.fast.max_groups,
+                                        e.fast.index_r16,
+                                        need_compact,
+                                    ) else {
+                                        capture_log(
+                                            "warn",
+                                            &format!(
+                                                "emu: TopologyCache omitido (limites/plan invalido nx={nx} ny={ny} nz={nz} max_prims={} max_verts={} max_groups={}); fallback a FAST dinamico",
+                                                e.fast.max_prims, deps.max_verts, e.fast.max_groups
+                                            ),
+                                        );
                                         handled_all = false;
                                         break 'topo_outer;
-                                    }
+                                    };
+                                    let max_indices64 = plan.max_indices;
                                     let key = TopologyCacheKey {
                                         pso_key,
                                         ox,
@@ -5451,16 +5665,26 @@ pub unsafe fn handle_dispatch_mesh(
                                                     );
                                                 }
                                             }
-                                            Some((
-                                                entry.ib_res.as_ptr() as *mut c_void,
-                                                entry.ib_va,
-                                                entry.ib_size_bytes,
-                                                entry.ib_fmt,
-                                                entry.args_offset,
-                                                entry.dims_va,
-                                                entry.off_va,
-                                                entry.resolved_index_count,
-                                            ))
+                                            let valid_entry = !entry.ib_res.as_ptr().is_null()
+                                                && entry.ib_va != 0
+                                                && entry.dims_va != 0
+                                                && entry.off_va != 0
+                                                && entry.ib_size_bytes != 0
+                                                && entry.ib_fmt == DXGI_FORMAT_R16_UINT;
+                                            if valid_entry {
+                                                Some((
+                                                    entry.ib_res.as_ptr() as *mut c_void,
+                                                    entry.ib_va,
+                                                    entry.ib_size_bytes,
+                                                    entry.ib_fmt,
+                                                    entry.args_offset,
+                                                    entry.dims_va,
+                                                    entry.off_va,
+                                                    entry.resolved_index_count,
+                                                ))
+                                            } else {
+                                                None
+                                            }
                                         } else {
                                             None
                                         }
@@ -5552,7 +5776,15 @@ pub unsafe fn handle_dispatch_mesh(
                                             // readback is in flight: `cs_count` zero-clears `[0..max_indices)`,
                                             // so tail slots `[live_cnt..max_indices)` are (0,0,0) degenerates.
                                             // This avoids `ExecuteIndirect(1)` command-processor stalls.
-                                            let draw_cnt = resolved.unwrap_or(max_indices64 as u32);
+                                            let max_idx_u32 = plan.max_indices as u32;
+                                            let (draw_cnt, clamped) =
+                                                sanitize_resolved_index_count(resolved, max_idx_u32);
+                                            if clamped {
+                                                log_topo_resolved_clamped(
+                                                    resolved.unwrap_or(0),
+                                                    max_idx_u32,
+                                                );
+                                            }
                                             draw_indexed(cl, draw_cnt, 1, 0, 0, 0);
                                             emitted_any = true;
                                         }
@@ -5579,7 +5811,6 @@ pub unsafe fn handle_dispatch_mesh(
                                             handled_all = false;
                                             break 'topo_outer;
                                         };
-                                        let need_compact = !deps.no_degenerates;
                                         if need_compact && !unsafe { ensure_topo_compactor(&mut d, ops) } {
                                             handled_all = false;
                                             break 'topo_outer;
@@ -5588,15 +5819,12 @@ pub unsafe fn handle_dispatch_mesh(
                                             handled_all = false;
                                             break 'topo_outer;
                                         }
-                                        let idx_bytes_aligned = (max_indices64 * 2 + 255) & !255;
-                                        let args_off = idx_bytes_aligned;
-                                        let num_blocks = max_prims64.div_ceil(256);
-                                        let blocks_off = args_off + 256;
-                                        let alloc_bytes = if need_compact {
-                                            blocks_off + ((num_blocks * 4 + 255) & !255)
-                                        } else {
-                                            idx_bytes_aligned.max(256)
-                                        };
+                                        let idx_bytes_aligned = plan.idx_bytes_aligned;
+                                        let args_off = plan.args_off;
+                                        let num_blocks = plan.num_blocks;
+                                        let blocks_off = plan.blocks_off;
+                                        let alloc_bytes = plan.alloc_bytes;
+                                        let max_prims64 = plan.max_prims_total;
                                         let mut raw_ib: *mut ID3D12Resource = ptr::null_mut();
                                         // SAFETY: `d.dev` is live; `create_buf` is unhooked original.
                                         let hr_ib = unsafe {
@@ -5621,6 +5849,10 @@ pub unsafe fn handle_dispatch_mesh(
                                                 ib_res.as_ptr(),
                                             )
                                         };
+                                        if ib_va == 0 {
+                                            handled_all = false;
+                                            break 'topo_outer;
+                                        }
                                         // 256-byte UPLOAD buffer: off `[ox,oy,oz,nx,ny,nz]` at +0
                                         // (compact-mode CBV) and dims at +128.
                                         let mut raw_dims: *mut ID3D12Resource = ptr::null_mut();
@@ -5684,6 +5916,10 @@ pub unsafe fn handle_dispatch_mesh(
                                                 dims_res.as_ptr(),
                                             )
                                         };
+                                        if base_va == 0 {
+                                            handled_all = false;
+                                            break 'topo_outer;
+                                        }
                                         let dims_va = base_va + UPLOAD_DIMS_OFFSET;
                                         let off_va = base_va;
 
@@ -5920,8 +6156,10 @@ pub unsafe fn handle_dispatch_mesh(
                                                 off_va,
                                                 e.off_is_cbv,
                                             );
-                                            let draw_cnt =
-                                                resolved_cnt.unwrap_or(max_indices64 as u32);
+                                            let (draw_cnt, _clamped) = sanitize_resolved_index_count(
+                                                resolved_cnt,
+                                                plan.max_indices as u32,
+                                            );
                                             draw_indexed(cl, draw_cnt, 1, 0, 0, 0);
                                             emitted_any = true;
                                         }
@@ -7085,6 +7323,94 @@ unsafe fn ensure_topo_compactor(d: &mut EmuDevice, ops: &EmuClOps) -> bool {
     true
 }
 
+fn internal_sig_layout_fingerprint(
+    layout: &CommandSignatureLayout,
+    tail_type: u32,
+    tail_bytes: u32,
+) -> u64 {
+    let mut bytes = Vec::with_capacity(32 + layout.prefix_args.len() * 24);
+    bytes.extend_from_slice(&layout.byte_stride.to_le_bytes());
+    bytes.extend_from_slice(&layout.prefix_bytes.to_le_bytes());
+    bytes.extend_from_slice(&tail_type.to_le_bytes());
+    bytes.extend_from_slice(&tail_bytes.to_le_bytes());
+    bytes.extend_from_slice(&(layout.prefix_args.len() as u32).to_le_bytes());
+    for p in &layout.prefix_args {
+        bytes.extend_from_slice(&p.typ.to_le_bytes());
+        bytes.extend_from_slice(&p.offset.to_le_bytes());
+        bytes.extend_from_slice(&p.size.to_le_bytes());
+        bytes.extend_from_slice(&p.root_param_index.to_le_bytes());
+        bytes.extend_from_slice(&p.dest_offset_dwords.to_le_bytes());
+        bytes.extend_from_slice(&p.num_dwords.to_le_bytes());
+    }
+    fnv1a64(&bytes)
+}
+
+/// Pure validation of `ExecuteIndirect` layout/stride/count limits.
+fn validate_indirect_layout(
+    layout: &CommandSignatureLayout,
+    max_count: u32,
+) -> Result<(), &'static str> {
+    if !layout.supported {
+        return Err("firma no soportada");
+    }
+    if layout.byte_stride < 4
+        || layout.byte_stride > MAX_INDIRECT_RECORD_STRIDE
+        || (layout.byte_stride & 3) != 0
+    {
+        return Err("stride de firma fuera de limite/alineacion");
+    }
+    if max_count > MAX_INDIRECT_COMMANDS {
+        return Err("maxCount excede limite practico 4096");
+    }
+    let mesh_end = u64::from(layout.mesh_offset).saturating_add(12);
+    if mesh_end > u64::from(layout.byte_stride) {
+        return Err("mesh_offset fuera del record");
+    }
+    Ok(())
+}
+
+/// Pure validation of the active `EmuPso` state for `ExecuteIndirect`.
+/// Returns false if the PSO degraded to a dummy/null-VS stand-in or has no
+/// usable emulated variant.
+#[allow(clippy::too_many_arguments)]
+fn indirect_pso_ready(
+    rejected: bool,
+    cl_gfx_rs: usize,
+    pso_game_rs: usize,
+    compute_rs: usize,
+    gfx_rs: usize,
+    emu_indices: [i32; 6],
+    has_fast: bool,
+    has_fallback: bool,
+) -> bool {
+    if rejected || pso_game_rs == 0 || cl_gfx_rs != pso_game_rs {
+        return false;
+    }
+    if compute_rs == 0 || gfx_rs == 0 {
+        return false;
+    }
+    if emu_indices.iter().any(|&v| v < 0) {
+        return false;
+    }
+    if !has_fast && !has_fallback {
+        return false;
+    }
+    true
+}
+
+static INDIRECT_SKIP_LOGS: AtomicU64 = AtomicU64::new(0);
+
+fn indirect_skip(why: &str) -> bool {
+    let n = INDIRECT_SKIP_LOGS.fetch_add(1, Ordering::Relaxed);
+    if n < 64 || n.is_multiple_of(4096) {
+        capture_log(
+            "warn",
+            &format!("emu: ExecuteIndirect(DISPATCH_MESH) omitido ({why}); draw saltado"),
+        );
+    }
+    false
+}
+
 // SAFETY: `d` is locked, `ops` holds unhooked originals, and `target_rs` is live or null per caller contract.
 unsafe fn get_or_create_internal_sig(
     d: &mut EmuDevice,
@@ -7095,13 +7421,75 @@ unsafe fn get_or_create_internal_sig(
     tail_type: u32,
     tail_bytes: u32,
 ) -> *mut ID3D12CommandSignature {
-    let key = (game_sig as usize, target_rs as usize, tail_type, tail_bytes);
-    if let Some(existing) = d.internal_sigs.get(&key) {
-        return existing.as_ptr();
-    }
+    // Never return an internal cached pointer when the device cannot create
+    // command signatures at all (parity with C++ early capability check).
     let Some(create_sig) = ops.create_command_signature else {
         return ptr::null_mut();
     };
+    // SAFETY: `d` is locked; `d.dev` is live; `create_sig` is the unhooked original.
+    unsafe {
+        internal_sig_cached(
+            &mut d.internal_sigs,
+            d.dev.as_ptr(),
+            create_sig,
+            game_sig,
+            layout,
+            target_rs,
+            tail_type,
+            tail_bytes,
+        )
+    }
+}
+
+type InternalSigMap =
+    HashMap<(usize, usize, u32, u32, u64), ComPtr<ID3D12CommandSignature>>;
+
+#[allow(clippy::too_many_arguments)]
+// SAFETY: `dev` must be a live `ID3D12Device*` when a new signature needs to be created;
+// `create_sig` is the unhooked original `CreateCommandSignature`.
+unsafe fn internal_sig_cached(
+    internal_sigs: &mut InternalSigMap,
+    dev: *mut ID3D12Device,
+    create_sig: FnCreateCommandSignature,
+    game_sig: *const c_void,
+    layout: &CommandSignatureLayout,
+    target_rs: *mut ID3D12RootSignature,
+    tail_type: u32,
+    tail_bytes: u32,
+) -> *mut ID3D12CommandSignature {
+    if game_sig.is_null() || target_rs.is_null() || dev.is_null() || !layout.supported {
+        return ptr::null_mut();
+    }
+    match (tail_type, tail_bytes) {
+        (D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH, 12)
+        | (D3D12_INDIRECT_ARGUMENT_TYPE_DRAW_INDEXED, 20) => {}
+        _ => return ptr::null_mut(),
+    }
+    if layout.num_args == 0
+        || layout.num_args > 64
+        || layout.prefix_bytes == 0
+        || layout.prefix_args.len() + 1 != layout.num_args as usize
+    {
+        return ptr::null_mut();
+    }
+    let Some(stride_u64) = u64::from(layout.prefix_bytes).checked_add(u64::from(tail_bytes)) else {
+        return ptr::null_mut();
+    };
+    if stride_u64 == 0
+        || stride_u64 > u64::from(MAX_INDIRECT_RECORD_STRIDE)
+        || (stride_u64 & 3) != 0
+    {
+        return ptr::null_mut();
+    }
+    let stride = stride_u64 as u32;
+    let fingerprint = internal_sig_layout_fingerprint(layout, tail_type, tail_bytes);
+    let key = (game_sig as usize, target_rs as usize, tail_type, tail_bytes, fingerprint);
+    if let Some(existing) = internal_sigs.get(&key) {
+        return existing.as_ptr();
+    }
+    if internal_sigs.len() >= 4096 {
+        return ptr::null_mut();
+    }
     let mut descs = Vec::with_capacity(layout.prefix_args.len() + 1);
     for p in &layout.prefix_args {
         let data = match IndirectArgType::from_u32(p.typ) {
@@ -7139,11 +7527,6 @@ unsafe fn get_or_create_internal_sig(
             },
         },
     });
-    let stride = if tail_type == D3D12_INDIRECT_ARGUMENT_TYPE_DRAW_INDEXED {
-        layout.prefix_bytes + tail_bytes
-    } else {
-        layout.byte_stride
-    };
     let csd = D3D12CommandSignatureDesc {
         byte_stride: stride,
         num_argument_descs: descs.len() as u32,
@@ -7151,10 +7534,10 @@ unsafe fn get_or_create_internal_sig(
         node_mask: 0,
     };
     let mut raw: *mut c_void = ptr::null_mut();
-    // SAFETY: `d.dev`, `csd`, `descs`, and `target_rs` are valid.
+    // SAFETY: `dev`, `csd`, `descs`, and `target_rs` are valid.
     let hr = unsafe {
         create_sig(
-            d.dev.as_ptr(),
+            dev,
             &csd,
             target_rs,
             &IID_ID3D12_COMMAND_SIGNATURE,
@@ -7169,7 +7552,7 @@ unsafe fn get_or_create_internal_sig(
         return ptr::null_mut();
     };
     let ptr_out = sig.as_ptr();
-    d.internal_sigs.insert(key, sig);
+    internal_sigs.insert(key, sig);
     ptr_out
 }
 
@@ -7250,21 +7633,20 @@ unsafe fn handle_execute_indirect_mesh_inner(
     ops: &EmuClOps,
 ) -> bool {
     if self_.is_null() {
-        return false;
+        return indirect_skip("self nulo");
     }
     if max_count == 0 {
         return true;
     }
     let layout = &sig_info.layout;
-    if !layout.supported
-        || layout.byte_stride == 0
-        || (layout.byte_stride & 3) != 0
-        || layout.byte_stride > MAX_INDIRECT_RECORD_STRIDE
-        || max_count > MAX_INDIRECT_COMMANDS
-        || args.is_null()
-        || (args_off & 3) != 0
-    {
-        return false;
+    if let Err(why) = validate_indirect_layout(layout, max_count) {
+        return indirect_skip(why);
+    }
+    if args.is_null() {
+        return indirect_skip("argument buffer nulo");
+    }
+    if (args_off & 3) != 0 {
+        return indirect_skip("ArgumentBufferOffset no alineado a 4");
     }
     let mut args_desc = D3D12ResourceDesc::default();
     // SAFETY: `args` is live; MSVC x64 hidden out-ptr ABI.
@@ -7272,29 +7654,29 @@ unsafe fn handle_execute_indirect_mesh_inner(
         ((*(*args).vtbl).get_desc)(args, &mut args_desc);
     }
     if args_desc.dimension != D3D12_RESOURCE_DIMENSION_BUFFER {
-        return false;
+        return indirect_skip("argument buffer no es buffer");
     }
     if !compute_indirect_batch_range(args_off, max_count, layout.byte_stride, args_desc.width).ok {
-        return false;
+        return indirect_skip("argument buffer rango invalido");
     }
     // SAFETY: Buffer resource yields GPU VA.
     let args_va0 = unsafe { ((*(*args).vtbl).get_gpu_virtual_address)(args) };
     if args_va0 == 0 {
-        return false;
+        return indirect_skip("argument buffer sin GPU VA");
     }
     // SAFETY: `args` is live.
     let Some(args_heap) = (unsafe { query_heap_type(args) }) else {
-        return false;
+        return indirect_skip("argument buffer heap desconocido");
     };
     if args_heap == D3D12_HEAP_TYPE_READBACK {
-        return false;
+        return indirect_skip("argument buffer en readback heap");
     }
 
     let mut count_va0 = 0u64;
     let mut count_heap = D3D12_HEAP_TYPE_DEFAULT;
     if !count_buf.is_null() {
         if (count_off & 3) != 0 {
-            return false;
+            return indirect_skip("CountBufferOffset no alineado a 4");
         }
         let mut cd = D3D12ResourceDesc::default();
         // SAFETY: `count_buf` is live.
@@ -7304,19 +7686,19 @@ unsafe fn handle_execute_indirect_mesh_inner(
         if cd.dimension != D3D12_RESOURCE_DIMENSION_BUFFER
             || count_off.checked_add(4).is_none_or(|end| end > cd.width)
         {
-            return false;
+            return indirect_skip("count buffer rango invalido");
         }
         // SAFETY: Buffer resource yields GPU VA.
         count_va0 = unsafe { ((*(*count_buf).vtbl).get_gpu_virtual_address)(count_buf) };
         if count_va0 == 0 {
-            return false;
+            return indirect_skip("count buffer sin GPU VA");
         }
         // SAFETY: `count_buf` is live.
         let Some(ch) = (unsafe { query_heap_type(count_buf) }) else {
-            return false;
+            return indirect_skip("count buffer heap desconocido");
         };
         if ch == D3D12_HEAP_TYPE_READBACK {
-            return false;
+            return indirect_skip("count buffer en readback heap");
         }
         count_heap = ch;
     }
@@ -7351,17 +7733,17 @@ unsafe fn handle_execute_indirect_mesh_inner(
         ops.copy_buffer_region,
     )
     else {
-        return false;
+        return indirect_skip("EmuClOps incompleto");
     };
 
     let Some(cl_arc) = get_cl_state(self_ as usize) else {
-        return false;
+        return indirect_skip("sin ClState");
     };
     let Ok(mut s) = cl_arc.lock() else {
-        return false;
+        return indirect_skip("ClState lock fallo");
     };
     let Some(pso_cell) = find_emu_pso(s.pso) else {
-        return false;
+        return indirect_skip("PSO no emulado");
     };
     let dev_ops = EmuDeviceOps {
         create_compute_pso: ops.create_compute_pso,
@@ -7402,31 +7784,41 @@ unsafe fn handle_execute_indirect_mesh_inner(
         unsafe { flush_pending_dispatches_locked(self_.cast::<ID3D12GraphicsCommandList>(), &mut s, &mut d, ops) };
     }
     let Ok(mut e) = pso_cell.lock() else {
-        return false;
+        return indirect_skip("EmuPso lock fallo");
     };
-    if e.rejected || s.gfx.rs != e.game_rs || e.compute_rs.is_null() || e.gfx_rs.is_null() {
-        return false;
-    }
-    if e.emu_uav < 0
-        || e.emu_srv < 0
-        || e.emu_args_gfx < 0
-        || e.emu_args_compute < 0
-        || e.emu_off_gfx < 0
-        || e.emu_off_compute < 0
-    {
-        return false;
+    if !indirect_pso_ready(
+        e.rejected,
+        s.gfx.rs,
+        e.game_rs,
+        e.compute_rs as usize,
+        e.gfx_rs as usize,
+        [
+            e.emu_uav,
+            e.emu_srv,
+            e.emu_args_gfx,
+            e.emu_args_compute,
+            e.emu_off_gfx,
+            e.emu_off_compute,
+        ],
+        e.fast.available,
+        e.fallback.available,
+    ) {
+        return indirect_skip("PSO degradado/sin variante o root signature no coincide");
     }
     if e.off_is_cbv && (ops.set_compute_cbv.is_none() || ops.set_graphics_cbv.is_none()) {
-        return false;
+        return indirect_skip("off_is_cbv sin setters CBV");
+    }
+    if sig_info.root_sig != 0 && sig_info.root_sig != e.game_rs {
+        return indirect_skip("root signature de firma no coincide con el PSO");
     }
 
     let has_prefix = layout.has_prefix_args;
     if has_prefix {
         if sig_info.root_sig == 0 || sig_info.root_sig != e.game_rs {
-            return false;
+            return indirect_skip("firma con prefijos sin pRootSignature coincidente");
         }
         if validate_prefix_args_against_root_params(layout, &e.rs_param_sig_info) != "ok" {
-            return false;
+            return indirect_skip("prefijos incompatibles con root signature");
         }
     }
 
@@ -7441,7 +7833,7 @@ unsafe fn handle_execute_indirect_mesh_inner(
         }
     }
     if sel.choice == VariantChoice::None {
-        return false;
+        return indirect_skip("sin variante FAST/FALLBACK valida");
     }
     let use_fb_for_prefix = has_prefix && sel.choice == VariantChoice::Fast && e.fast.compacted;
     if use_fb_for_prefix && !e.fallback.available && e.deferred_fallback.is_some() {
@@ -7454,34 +7846,51 @@ unsafe fn handle_execute_indirect_mesh_inner(
         &e.fast
     };
     if !v.available || (use_fb_for_prefix && (v.compacted || v.index_r16)) {
-        return false;
+        return indirect_skip("variante seleccionada invalida");
     }
     if v.cs.is_none() || v.gfx.is_none() || v.max_groups == 0 || v.max_prims == 0 {
-        return false;
+        return indirect_skip("variante seleccionada incompleta");
     }
-    if d.zero_blob.is_none() || d.dispatch_sig.is_none() || d.draw_indexed_sig.is_none() {
-        return false;
+    if d.scratch.is_none()
+        || d.scratch_va == 0
+        || d.zero_blob.is_none()
+        || d.zero_va == 0
+        || d.dispatch_sig.is_none()
+        || d.draw_indexed_sig.is_none()
+    {
+        return indirect_skip("recursos emu/command signatures internas no disponibles");
     }
     if e.has_as && (e.as_cs_pso.is_none() || d.as_dispatch_arg_buf.is_none()) {
-        return false;
+        return indirect_skip("variante AS+MS incompleta");
     }
 
     if !count_buf.is_null() {
         if indirect_norm_range(max_count, layout.byte_stride, INDIRECT_NORM_BYTES).is_none() {
-            return false;
+            return indirect_skip("registros exceden buffer normalizado");
         }
         // SAFETY: `d` is locked and `ops` are unhooked originals.
         if unsafe { !ensure_norm_buffer(&mut d, ops) || !ensure_count_prepass(&mut d, ops) } {
-            return false;
+            return indirect_skip("norm buffer / count prepass no disponible");
+        }
+        if d.norm_buf.is_none()
+            || d.norm_va == 0
+            || d.count_prep_rs.is_none()
+            || d.count_prep_pso.is_none()
+            || ops.dispatch.is_none()
+        {
+            return indirect_skip("count prepass incompleto");
         }
     }
     if has_prefix {
         if u64::from(layout.prefix_bytes) + DRAW_INDEXED_ARG_BYTES > INDIRECT_DRAW_REC_BYTES {
-            return false;
+            return indirect_skip("prefijo excede buffer draw-record");
         }
         // SAFETY: `d` is locked and `ops` are unhooked originals.
         if unsafe { !ensure_draw_rec_buffer(&mut d, ops) } {
-            return false;
+            return indirect_skip("buffer draw-record combinado no disponible");
+        }
+        if d.draw_rec_buf.is_none() {
+            return indirect_skip("draw_rec_buf no disponible");
         }
     }
 
@@ -7499,7 +7908,7 @@ unsafe fn handle_execute_indirect_mesh_inner(
             )
         };
         if p.is_null() {
-            return false;
+            return indirect_skip("firma interna CS con prefijos no disponible");
         }
         p
     } else {
@@ -7519,7 +7928,7 @@ unsafe fn handle_execute_indirect_mesh_inner(
             )
         };
         if p.is_null() {
-            return false;
+            return indirect_skip("firma interna draw con prefijos no disponible");
         }
         p
     } else {
@@ -8117,5 +8526,599 @@ mod tests {
         assert!(parse_synthetic_standin(Some(" true ")));
         assert!(parse_synthetic_standin(Some("YES")));
         assert!(parse_synthetic_standin(Some("on")));
+    }
+
+    // -----------------------------------------------------------------------
+    // ExecuteIndirect safe-validation tests (no ops invoked on rejection)
+    // -----------------------------------------------------------------------
+
+    use mh_d3d12_raw::vtables::ID3D12ResourceVtbl;
+
+    static INDIRECT_TEST_LOCK: Mutex<()> = Mutex::new(());
+    static OPS_CALLS: AtomicUsize = AtomicUsize::new(0);
+    static EXEC_CALLS: AtomicUsize = AtomicUsize::new(0);
+    static CREATE_SIG_CALLS: AtomicUsize = AtomicUsize::new(0);
+
+    fn tick_op() {
+        OPS_CALLS.fetch_add(1, Ordering::SeqCst);
+    }
+
+    #[repr(C)]
+    struct FakeRes {
+        vtbl: *const ID3D12ResourceVtbl,
+        desc: D3D12ResourceDesc,
+        va: u64,
+        heap: D3D12HeapType,
+    }
+
+    // SAFETY: `this` points to a `FakeRes` whose first field is `vtbl`.
+    unsafe extern "system" fn fake_get_desc(
+        this: *mut ID3D12Resource,
+        out: *mut D3D12ResourceDesc,
+    ) -> *mut D3D12ResourceDesc {
+        // SAFETY: Caller passes a live `FakeRes` cast to `ID3D12Resource*`.
+        let r = unsafe { &*(this as *const FakeRes) };
+        if !out.is_null() {
+            // SAFETY: `out` is non-null writable per COM contract.
+            unsafe {
+                core::ptr::write(out, r.desc);
+            }
+        }
+        out
+    }
+
+    // SAFETY: `this` points to a `FakeRes` whose first field is `vtbl`.
+    unsafe extern "system" fn fake_get_va(this: *mut ID3D12Resource) -> u64 {
+        // SAFETY: Caller passes a live `FakeRes` cast to `ID3D12Resource*`.
+        unsafe { (*(this as *const FakeRes)).va }
+    }
+
+    // SAFETY: `this` points to a `FakeRes`; out pointers are writable per COM contract.
+    unsafe extern "system" fn fake_get_heap(
+        this: *mut ID3D12Resource,
+        hp: *mut D3D12HeapProperties,
+        hf: *mut D3D12HeapFlags,
+    ) -> HRESULT {
+        // SAFETY: Caller passes a live `FakeRes` cast to `ID3D12Resource*`.
+        let r = unsafe { &*(this as *const FakeRes) };
+        if !hp.is_null() {
+            // SAFETY: `hp` is non-null writable.
+            unsafe {
+                *hp = D3D12HeapProperties {
+                    typ: r.heap,
+                    ..Default::default()
+                };
+            }
+        }
+        if !hf.is_null() {
+            // SAFETY: `hf` is non-null writable.
+            unsafe { *hf = 0 };
+        }
+        0
+    }
+
+    fn fake_res_vtbl() -> *const ID3D12ResourceVtbl {
+        static V: OnceLock<usize> = OnceLock::new();
+        let p = *V.get_or_init(|| {
+            // A vtable is plain function pointers. Fill every slot with a valid
+            // non-null function address (never called except the 3 we set), then
+            // overwrite the three slots exercised by validation.
+            let n = core::mem::size_of::<ID3D12ResourceVtbl>() / core::mem::size_of::<usize>();
+            let filler = fake_get_desc as *const () as usize;
+            let slots = vec![filler; n];
+            let mut mu = core::mem::MaybeUninit::<ID3D12ResourceVtbl>::uninit();
+            // SAFETY: `mu` has exactly `n * size_of::<usize>() == size_of::<ID3D12ResourceVtbl>()`
+            // bytes; `slots` holds valid non-null function-pointer bit patterns.
+            let mut v = unsafe {
+                core::ptr::copy_nonoverlapping(
+                    slots.as_ptr() as *const u8,
+                    mu.as_mut_ptr() as *mut u8,
+                    n * core::mem::size_of::<usize>(),
+                );
+                mu.assume_init()
+            };
+            v.get_desc = fake_get_desc;
+            v.get_gpu_virtual_address = fake_get_va;
+            v.get_heap_properties = fake_get_heap;
+            Box::into_raw(Box::new(v)) as usize
+        });
+        p as *const ID3D12ResourceVtbl
+    }
+
+    fn fake_res(desc_width: u64, va: u64, heap: D3D12HeapType) -> FakeRes {
+        let desc = D3D12ResourceDesc {
+            dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+            width: desc_width,
+            height: 1,
+            depth_or_array_size: 1,
+            mip_levels: 1,
+            ..Default::default()
+        };
+        FakeRes {
+            vtbl: fake_res_vtbl(),
+            desc,
+            va,
+            heap,
+        }
+    }
+
+    fn res_ptr(r: &mut FakeRes) -> *mut ID3D12Resource {
+        r as *mut FakeRes as *mut ID3D12Resource
+    }
+
+    // --- counting ops stubs (all bump OPS_CALLS; execute_indirect also EXEC_CALLS)
+    unsafe extern "system" fn op_barrier(
+        _: *mut ID3D12GraphicsCommandList,
+        _: u32,
+        _: *const D3D12ResourceBarrier,
+    ) {
+        tick_op();
+    }
+    unsafe extern "system" fn op_set_pso(_: *mut ID3D12GraphicsCommandList, _: *mut c_void) {
+        tick_op();
+    }
+    unsafe extern "system" fn op_set_rs(_: *mut ID3D12GraphicsCommandList, _: *mut c_void) {
+        tick_op();
+    }
+    unsafe extern "system" fn op_set_table(
+        _: *mut ID3D12GraphicsCommandList,
+        _: u32,
+        _: D3D12GpuDescriptorHandle,
+    ) {
+        tick_op();
+    }
+    unsafe extern "system" fn op_set_consts(
+        _: *mut ID3D12GraphicsCommandList,
+        _: u32,
+        _: u32,
+        _: *const c_void,
+        _: u32,
+    ) {
+        tick_op();
+    }
+    unsafe extern "system" fn op_set_va(_: *mut ID3D12GraphicsCommandList, _: u32, _: u64) {
+        tick_op();
+    }
+    unsafe extern "system" fn op_set_ib(
+        _: *mut ID3D12GraphicsCommandList,
+        _: *const D3D12IndexBufferView,
+    ) {
+        tick_op();
+    }
+    unsafe extern "system" fn op_set_topo(
+        _: *mut ID3D12GraphicsCommandList,
+        _: D3D12PrimitiveTopology,
+    ) {
+        tick_op();
+    }
+    unsafe extern "system" fn op_dispatch(_: *mut ID3D12GraphicsCommandList, _: u32, _: u32, _: u32) {
+        tick_op();
+    }
+    unsafe extern "system" fn op_draw_indexed(
+        _: *mut ID3D12GraphicsCommandList,
+        _: u32,
+        _: u32,
+        _: u32,
+        _: i32,
+        _: u32,
+    ) {
+        tick_op();
+    }
+    unsafe extern "system" fn op_draw_inst(
+        _: *mut ID3D12GraphicsCommandList,
+        _: u32,
+        _: u32,
+        _: u32,
+        _: u32,
+    ) {
+        tick_op();
+    }
+    unsafe extern "system" fn op_exec_indirect(
+        _: *mut ID3D12GraphicsCommandList,
+        _: *mut c_void,
+        _: u32,
+        _: *mut c_void,
+        _: u64,
+        _: *mut c_void,
+        _: u64,
+    ) {
+        tick_op();
+        EXEC_CALLS.fetch_add(1, Ordering::SeqCst);
+    }
+    unsafe extern "system" fn op_copy_buf(
+        _: *mut ID3D12GraphicsCommandList,
+        _: *mut c_void,
+        _: u64,
+        _: *mut c_void,
+        _: u64,
+        _: u64,
+    ) {
+        tick_op();
+    }
+    unsafe extern "system" fn op_end_query(
+        _: *mut ID3D12GraphicsCommandList,
+        _: *mut ID3D12QueryHeap,
+        _: D3D12QueryType,
+        _: u32,
+    ) {
+        tick_op();
+    }
+    unsafe extern "system" fn op_resolve_query(
+        _: *mut ID3D12GraphicsCommandList,
+        _: *mut ID3D12QueryHeap,
+        _: D3D12QueryType,
+        _: u32,
+        _: u32,
+        _: *mut ID3D12Resource,
+        _: u64,
+    ) {
+        tick_op();
+    }
+    unsafe extern "system" fn op_create_buf(
+        _: *mut ID3D12Device,
+        _: D3D12HeapType,
+        _: u64,
+        _: D3D12ResourceFlags,
+        _: D3D12ResourceStates,
+        _: *mut *mut ID3D12Resource,
+    ) -> HRESULT {
+        tick_op();
+        E_FAIL
+    }
+    unsafe extern "system" fn op_create_cs_pso(
+        _: *mut ID3D12Device,
+        _: *const D3D12ComputePipelineStateDesc,
+        _: *const GUID,
+        _: *mut *mut c_void,
+    ) -> HRESULT {
+        tick_op();
+        E_FAIL
+    }
+    unsafe extern "system" fn op_create_gfx_pso(
+        _: *mut ID3D12Device2,
+        _: *const D3D12PipelineStateStreamDesc,
+        _: *const GUID,
+        _: *mut *mut c_void,
+    ) -> HRESULT {
+        tick_op();
+        E_FAIL
+    }
+    unsafe extern "system" fn op_create_rs(
+        _: *mut ID3D12Device,
+        _: u32,
+        _: *const c_void,
+        _: usize,
+        _: *const GUID,
+        _: *mut *mut c_void,
+    ) -> HRESULT {
+        tick_op();
+        E_FAIL
+    }
+    unsafe extern "system" fn op_create_cmd_sig(
+        _: *mut ID3D12Device,
+        _: *const D3D12CommandSignatureDesc,
+        _: *mut ID3D12RootSignature,
+        _: *const GUID,
+        _: *mut *mut c_void,
+    ) -> HRESULT {
+        tick_op();
+        E_FAIL
+    }
+    unsafe extern "system" fn counting_create_sig(
+        _: *mut ID3D12Device,
+        _: *const D3D12CommandSignatureDesc,
+        _: *mut ID3D12RootSignature,
+        _: *const GUID,
+        _: *mut *mut c_void,
+    ) -> HRESULT {
+        CREATE_SIG_CALLS.fetch_add(1, Ordering::SeqCst);
+        E_FAIL
+    }
+
+    fn counting_cl_ops() -> EmuClOps {
+        EmuClOps {
+            resource_barrier: Some(op_barrier),
+            set_pipeline_state: Some(op_set_pso),
+            set_compute_rs: Some(op_set_rs),
+            set_graphics_rs: Some(op_set_rs),
+            set_compute_table: Some(op_set_table),
+            set_graphics_table: Some(op_set_table),
+            set_compute_consts: Some(op_set_consts),
+            set_graphics_consts: Some(op_set_consts),
+            set_compute_cbv: Some(op_set_va),
+            set_graphics_cbv: Some(op_set_va),
+            set_compute_srv: Some(op_set_va),
+            set_graphics_srv: Some(op_set_va),
+            set_compute_uav: Some(op_set_va),
+            set_graphics_uav: Some(op_set_va),
+            ia_set_index_buffer: Some(op_set_ib),
+            ia_set_primitive_topology: Some(op_set_topo),
+            dispatch: Some(op_dispatch),
+            draw_indexed_instanced: Some(op_draw_indexed),
+            draw_instanced: Some(op_draw_inst),
+            execute_indirect: Some(op_exec_indirect),
+            copy_buffer_region: Some(op_copy_buf),
+            end_query: Some(op_end_query),
+            resolve_query_data: Some(op_resolve_query),
+            create_buffer: Some(op_create_buf),
+            create_command_signature: Some(op_create_cmd_sig),
+            create_compute_pso: Some(op_create_cs_pso),
+            create_gfx_pso: Some(op_create_gfx_pso),
+            create_root_signature: Some(op_create_rs),
+        }
+    }
+
+    fn simple_layout(stride: u32) -> CommandSignatureLayout {
+        CommandSignatureLayout {
+            supported: true,
+            reason: "ok",
+            byte_stride: stride,
+            num_args: 1,
+            mesh_arg_index: 0,
+            mesh_offset: 0,
+            prefix_bytes: 0,
+            total_arg_bytes: 12,
+            simple: stride == 12,
+            has_prefix_args: false,
+            prefix_args: Vec::new(),
+        }
+    }
+
+    fn assert_no_ops_called() {
+        assert_eq!(
+            OPS_CALLS.load(Ordering::SeqCst),
+            0,
+            "no ops must be invoked when validation fails"
+        );
+        assert_eq!(EXEC_CALLS.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn execute_indirect_rejects_invalid_inputs_without_calling_ops() {
+        let _g = INDIRECT_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let ops = counting_cl_ops();
+        let self_ptr = 0x600D_0001usize as *mut ID3D12GraphicsCommandList;
+        let sig_ptr = 0x600D_0002usize as *mut c_void;
+
+        let call = |sig_info: &MeshSigInfo,
+                    max_count: u32,
+                    args: *mut ID3D12Resource,
+                    args_off: u64,
+                    count_buf: *mut ID3D12Resource,
+                    count_off: u64|
+         -> bool {
+            OPS_CALLS.store(0, Ordering::SeqCst);
+            EXEC_CALLS.store(0, Ordering::SeqCst);
+            // SAFETY: fake inputs are only dereferenced according to their vtables.
+            unsafe {
+                handle_execute_indirect_mesh_inner(
+                    self_ptr,
+                    sig_info,
+                    sig_ptr,
+                    max_count,
+                    args,
+                    args_off,
+                    count_buf,
+                    count_off,
+                    &ops,
+                )
+            }
+        };
+
+        // max_count == 0 is a pure no-op (parity with C++).
+        let ok = MeshSigInfo {
+            root_sig: 0,
+            layout: simple_layout(12),
+        };
+        assert!(call(&ok, 0, ptr::null_mut(), 0, ptr::null_mut(), 0));
+        assert_no_ops_called();
+
+        // Unsupported layout.
+        let mut bad = MeshSigInfo {
+            root_sig: 0,
+            layout: simple_layout(12),
+        };
+        bad.layout.supported = false;
+        assert!(!call(&bad, 1, ptr::null_mut(), 0, ptr::null_mut(), 0));
+        assert_no_ops_called();
+
+        // Stride invalid (0, not multiple of 4, >512, <4).
+        for stride in [0u32, 3, 5, 516, 1024] {
+            let s = MeshSigInfo {
+                root_sig: 0,
+                layout: simple_layout(stride),
+            };
+            assert!(!call(&s, 1, ptr::null_mut(), 0, ptr::null_mut(), 0));
+            assert_no_ops_called();
+        }
+        // Stride < 4 fabricated supported layout.
+        let mut tiny = MeshSigInfo {
+            root_sig: 0,
+            layout: simple_layout(12),
+        };
+        tiny.layout.byte_stride = 1;
+        assert!(!call(&tiny, 1, ptr::null_mut(), 0, ptr::null_mut(), 0));
+        assert_no_ops_called();
+
+        // max_count > 4096.
+        assert!(!call(&ok, 4097, ptr::null_mut(), 0, ptr::null_mut(), 0));
+        assert_no_ops_called();
+        // max_count == 4096 with null args still rejects (no ops).
+        assert!(!call(&ok, 4096, ptr::null_mut(), 0, ptr::null_mut(), 0));
+        assert_no_ops_called();
+
+        // mesh_offset outside record.
+        let mut bad_off = MeshSigInfo {
+            root_sig: 0,
+            layout: simple_layout(12),
+        };
+        bad_off.layout.mesh_offset = 4;
+        assert!(!call(&bad_off, 1, ptr::null_mut(), 0, ptr::null_mut(), 0));
+        assert_no_ops_called();
+
+        // args null / misaligned.
+        assert!(!call(&ok, 1, ptr::null_mut(), 0, ptr::null_mut(), 0));
+        assert_no_ops_called();
+        let mut args = fake_res(128, 0x1_0000, D3D12_HEAP_TYPE_DEFAULT);
+        let aptr = res_ptr(&mut args);
+        assert!(!call(&ok, 1, aptr, 2, ptr::null_mut(), 0));
+        assert_no_ops_called();
+
+        // args out of range (width 16, max_count=2 stride=12 -> 24 > 16).
+        let mut small_args = fake_res(16, 0x1_0000, D3D12_HEAP_TYPE_DEFAULT);
+        let sptr = res_ptr(&mut small_args);
+        assert!(!call(&ok, 2, sptr, 0, ptr::null_mut(), 0));
+        assert_no_ops_called();
+
+        // args VA == 0.
+        let mut no_va_args = fake_res(128, 0, D3D12_HEAP_TYPE_DEFAULT);
+        let nvp = res_ptr(&mut no_va_args);
+        assert!(!call(&ok, 1, nvp, 0, ptr::null_mut(), 0));
+        assert_no_ops_called();
+
+        // args in READBACK heap.
+        let mut rb_args = fake_res(128, 0x1_0000, D3D12_HEAP_TYPE_READBACK);
+        let rbp = res_ptr(&mut rb_args);
+        assert!(!call(&ok, 1, rbp, 0, ptr::null_mut(), 0));
+        assert_no_ops_called();
+
+        // count_buf offset not aligned to 4.
+        let mut count = fake_res(32, 0x2_0000, D3D12_HEAP_TYPE_DEFAULT);
+        let cptr = res_ptr(&mut count);
+        assert!(!call(&ok, 1, aptr, 0, cptr, 2));
+        assert_no_ops_called();
+        // count_buf out of range (width 8, offset 8 -> needs 4 bytes).
+        let mut count_small = fake_res(8, 0x2_0000, D3D12_HEAP_TYPE_DEFAULT);
+        let csp = res_ptr(&mut count_small);
+        assert!(!call(&ok, 1, aptr, 0, csp, 8));
+        assert_no_ops_called();
+        // count_buf offset overflow.
+        assert!(!call(&ok, 1, aptr, 0, cptr, u64::MAX - 1));
+        assert_no_ops_called();
+        // count_buf VA == 0.
+        let mut count_nova = fake_res(32, 0, D3D12_HEAP_TYPE_DEFAULT);
+        let cnp = res_ptr(&mut count_nova);
+        assert!(!call(&ok, 1, aptr, 0, cnp, 0));
+        assert_no_ops_called();
+        // count_buf READBACK.
+        let mut count_rb = fake_res(32, 0x2_0000, D3D12_HEAP_TYPE_READBACK);
+        let crp = res_ptr(&mut count_rb);
+        assert!(!call(&ok, 1, aptr, 0, crp, 0));
+        assert_no_ops_called();
+
+        // Valid geometry but no emulated PSO on the CL -> reject, still no ops.
+        assert!(!call(&ok, 1, aptr, 0, cptr, 0));
+        assert_no_ops_called();
+        crate::track::on_cmd_destroyed(self_ptr as usize);
+    }
+
+    #[test]
+    fn execute_indirect_pso_ready_rejects_degraded_or_missing_variants() {
+        let good = [0i32, 1, 2, 3, 4, 5];
+        assert!(indirect_pso_ready(
+            false, 0x10, 0x10, 0x20, 0x30, good, true, false
+        ));
+        assert!(indirect_pso_ready(
+            false, 0x10, 0x10, 0x20, 0x30, good, false, true
+        ));
+        // Degraded dummy / null_vs PSO: neither variant available.
+        assert!(!indirect_pso_ready(
+            false, 0x10, 0x10, 0x20, 0x30, good, false, false
+        ));
+        // Rejected PSO.
+        assert!(!indirect_pso_ready(
+            true, 0x10, 0x10, 0x20, 0x30, good, true, true
+        ));
+        // Command list root signature mismatches PSO game root signature.
+        assert!(!indirect_pso_ready(
+            false, 0x11, 0x10, 0x20, 0x30, good, true, true
+        ));
+        // Null/zero root signatures.
+        assert!(!indirect_pso_ready(
+            false, 0x10, 0x10, 0, 0x30, good, true, true
+        ));
+        assert!(!indirect_pso_ready(
+            false, 0x10, 0x10, 0x20, 0, good, true, true
+        ));
+        // Negative emu index (invalid variant metadata).
+        let mut bad_idx = good;
+        bad_idx[2] = -1;
+        assert!(!indirect_pso_ready(
+            false, 0x10, 0x10, 0x20, 0x30, bad_idx, true, true
+        ));
+    }
+
+    #[test]
+    fn internal_sig_validation_does_not_call_create_on_invalid_inputs() {
+        let _g = INDIRECT_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let mut map: InternalSigMap = HashMap::new();
+        let layout = simple_layout(12);
+        let dev = ptr::dangling_mut::<ID3D12Device>();
+        let rs = ptr::dangling_mut::<ID3D12RootSignature>();
+        let game_sig = ptr::dangling_mut::<c_void>();
+        CREATE_SIG_CALLS.store(0, Ordering::SeqCst);
+
+        let call = |map: &mut InternalSigMap,
+                    dev: *mut ID3D12Device,
+                    game_sig: *const c_void,
+                    layout: &CommandSignatureLayout,
+                    rs: *mut ID3D12RootSignature,
+                    tail_type: u32,
+                    tail_bytes: u32|
+         -> *mut ID3D12CommandSignature {
+            // SAFETY: invalid inputs return before dereferencing dev/rs/game_sig;
+            // the valid-shape case calls a stub that returns E_FAIL without deref.
+            unsafe {
+                internal_sig_cached(
+                    map,
+                    dev,
+                    counting_create_sig,
+                    game_sig,
+                    layout,
+                    rs,
+                    tail_type,
+                    tail_bytes,
+                )
+            }
+        };
+
+        // Null game sig / target rs / dev.
+        assert!(call(&mut map, dev, ptr::null(), &layout, rs, D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH, 12).is_null());
+        assert!(call(&mut map, dev, game_sig, &layout, ptr::null_mut(), D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH, 12).is_null());
+        assert!(call(&mut map, ptr::null_mut(), game_sig, &layout, rs, D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH, 12).is_null());
+        // Unsupported layout.
+        let mut unsupported = layout.clone();
+        unsupported.supported = false;
+        assert!(call(&mut map, dev, game_sig, &unsupported, rs, D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH, 12).is_null());
+        // Invalid tail type/bytes.
+        assert!(call(&mut map, dev, game_sig, &layout, rs, 0u32, 20).is_null());
+        assert!(call(&mut map, dev, game_sig, &layout, rs, D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH, 20).is_null());
+        assert!(call(&mut map, dev, game_sig, &layout, rs, D3D12_INDIRECT_ARGUMENT_TYPE_DRAW_INDEXED, 12).is_null());
+        // Prefix count/bytes mismatch.
+        assert!(call(&mut map, dev, game_sig, &layout, rs, D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH, 12).is_null());
+        assert_eq!(CREATE_SIG_CALLS.load(Ordering::SeqCst), 0, "invalid inputs never reach create_command_signature");
+
+        // Valid shape with prefix args reaches create_sig once; stub returns E_FAIL -> null.
+        let mut pref = layout.clone();
+        pref.prefix_bytes = 4;
+        pref.byte_stride = 16;
+        pref.num_args = 2;
+        pref.mesh_arg_index = 1;
+        pref.mesh_offset = 4;
+        pref.has_prefix_args = true;
+        pref.prefix_args = vec![crate::logic::IndirectPrefixArg {
+            typ: crate::logic::IndirectArgType::RootConstant as u32,
+            offset: 0,
+            size: 4,
+            root_param_index: 0,
+            dest_offset_dwords: 0,
+            num_dwords: 1,
+        }];
+        assert!(call(&mut map, dev, game_sig, &pref, rs, D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH, 12).is_null());
+        assert_eq!(CREATE_SIG_CALLS.load(Ordering::SeqCst), 1);
     }
 }

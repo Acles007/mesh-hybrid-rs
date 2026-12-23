@@ -176,6 +176,17 @@ fn capture_lock() -> &'static Mutex<()> {
     L.get_or_init(|| Mutex::new(()))
 }
 
+/// Serializes external log writers (for example `mh-proxy`'s `cl_trace`) with
+/// [`emit_capture_line`] / [`capture_log`] so lines never interleave. The guard
+/// is **not reentrant**: never hold it while calling [`emit_capture_line`] or
+/// [`capture_log`] from the same thread.
+pub fn capture_file_lock() -> std::sync::MutexGuard<'static, ()> {
+    match capture_lock().lock() {
+        Ok(g) => g,
+        Err(p) => p.into_inner(),
+    }
+}
+
 fn json_escape_simple(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for ch in s.chars() {
@@ -196,10 +207,7 @@ pub fn emit_capture_line(line: &str) {
     if !capture_enabled() {
         return;
     }
-    let _g = match capture_lock().lock() {
-        Ok(g) => g,
-        Err(p) => p.into_inner(),
-    };
+    let _g = capture_file_lock();
     let log_dir = get_paths().log_dir;
     if log_dir.as_os_str().is_empty() {
         return;

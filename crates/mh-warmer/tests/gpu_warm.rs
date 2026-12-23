@@ -562,6 +562,7 @@ fn gpu_warm_all_5_stages_zero_rejected_blobs_and_null_vs() {
                 };
                 assert_eq!(e.aux_hash, expect_aux);
                 let mut stream = AlignedStreamBuf::from_bytes_aligned(&gfx_state).unwrap();
+                stream.append_empty_input_layout();
                 stream.append(
                     D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_ROOT_SIGNATURE,
                     min_rs.as_ptr() as *mut c_void,
@@ -688,6 +689,7 @@ fn gpu_warm_all_5_stages_zero_rejected_blobs_and_null_vs() {
                     _ => unreachable!(),
                 };
                 let mut stream = AlignedStreamBuf::from_bytes_aligned(&gfx_state).unwrap();
+                stream.append_empty_input_layout();
                 stream.append(
                     D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_ROOT_SIGNATURE,
                     min_rs.as_ptr() as *mut c_void,

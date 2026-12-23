@@ -12,6 +12,7 @@ use std::sync::{Mutex, OnceLock};
 use mh_abi::mix64;
 use mh_d3d12_raw::vtables::{ID3D12PipelineState, ID3D12Resource, ID3D12RootSignature};
 use mh_d3d12_raw::ComPtr;
+use mh_dxil::meta::K_SCRATCH_CAP;
 
 use crate::root_sig::RsParamLayout;
 use crate::track::{BindState, RootArg};
@@ -418,6 +419,126 @@ pub fn current_inv_snapshot() -> InvSnapshot {
 }
 
 // ---------------------------------------------------------------------------
+// TopologyCache miss plan / limits (pure, unit-testable)
+// ---------------------------------------------------------------------------
+
+/// D3D12 maximum thread groups per Dispatch dimension.
+pub const MAX_DISPATCH_DIM: u32 = 65535;
+/// D3D12 maximum thread groups per Dimension for `Dispatch`.
+pub const MAX_COMPUTE_GROUPS_PER_DIM: u32 = 65535;
+
+/// Hardware/contract maximum distinct R16 vertex indices (0..=65535 -> 65536 values).
+pub const R16_INDEX_LIMIT: u64 = 65536;
+
+/// Validated memory layout for a `TopologyCache` miss chunk.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct TopoMissPlan {
+    pub groups: u64,
+    pub max_prims_total: u64,
+    pub max_indices: u64,
+    pub num_blocks: u64,
+    pub idx_bytes_aligned: u64,
+    pub args_off: u64,
+    pub blocks_off: u64,
+    pub blocks_bytes: u64,
+    pub alloc_bytes: u64,
+}
+
+/// Plans a `TopologyCache` miss allocation, returning `None` (fail-safe to
+/// dynamic FAST) whenever any D3D12 limit, alignment, overflow, or R16 index
+/// contract cannot be guaranteed. Pure so the guards are unit-testable.
+#[allow(clippy::too_many_arguments)]
+pub fn plan_topo_miss(
+    nx: u32,
+    ny: u32,
+    nz: u32,
+    max_prims: u32,
+    max_verts: u32,
+    max_groups: u32,
+    index_r16: bool,
+    need_compact: bool,
+) -> Option<TopoMissPlan> {
+    if nx == 0 || ny == 0 || nz == 0 {
+        return None;
+    }
+    if nx > MAX_DISPATCH_DIM || ny > MAX_DISPATCH_DIM || nz > MAX_DISPATCH_DIM {
+        return None;
+    }
+    let groups = u64::from(nx)
+        .checked_mul(u64::from(ny))?
+        .checked_mul(u64::from(nz))?;
+    if groups == 0 || max_groups == 0 || groups > u64::from(max_groups) {
+        return None;
+    }
+    // R16 indices are uint16: the full chunk must fit in 0..=65535 vertices.
+    if index_r16 {
+        if max_verts == 0 {
+            return None;
+        }
+        let verts = u64::from(max_verts).checked_mul(groups)?;
+        if verts > R16_INDEX_LIMIT {
+            return None;
+        }
+    }
+    let max_prims_total = groups.checked_mul(u64::from(max_prims))?;
+    if max_prims_total == 0 || max_prims_total > u64::from(u32::MAX) {
+        return None;
+    }
+    let max_indices = max_prims_total.checked_mul(3)?;
+    if max_indices == 0 || max_indices > u64::from(u32::MAX) {
+        return None;
+    }
+    let idx_bytes = max_indices.checked_mul(2)?;
+    if idx_bytes > u64::from(K_SCRATCH_CAP) {
+        return None;
+    }
+    let idx_bytes_aligned = idx_bytes.checked_add(255)? & !255u64;
+    let num_blocks = max_prims_total.div_ceil(256);
+    if num_blocks == 0 || num_blocks > u64::from(MAX_COMPUTE_GROUPS_PER_DIM) {
+        return None;
+    }
+    let args_off = idx_bytes_aligned;
+    if args_off > u64::from(u32::MAX) {
+        return None;
+    }
+    let blocks_off = args_off.checked_add(256)?;
+    if blocks_off > u64::from(u32::MAX) {
+        return None;
+    }
+    let blocks_bytes = num_blocks.checked_mul(4)?.checked_add(255)? & !255u64;
+    let alloc_bytes = if need_compact {
+        blocks_off.checked_add(blocks_bytes)?
+    } else {
+        args_off.max(256)
+    };
+    if alloc_bytes == 0 {
+        return None;
+    }
+    Some(TopoMissPlan {
+        groups,
+        max_prims_total,
+        max_indices,
+        num_blocks,
+        idx_bytes_aligned,
+        args_off,
+        blocks_off,
+        blocks_bytes,
+        alloc_bytes,
+    })
+}
+
+/// Clamps an async readback `resolved_index_count` to the buffer's real
+/// `max_indices`. Returns `(draw_count, invalid_was_clamped)`. A zero or
+/// out-of-range readback is ignored and the uncompacted upper bound is used.
+pub fn sanitize_resolved_index_count(resolved: Option<u32>, max_indices: u32) -> (u32, bool) {
+    match resolved {
+        Some(n) if n > 0 && n <= max_indices => (n, false),
+        Some(_) => (max_indices, true),
+        None => (max_indices, false),
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Generic LRU + Invalidation Cache Store (pure, unit-testable without GPU)
 // ---------------------------------------------------------------------------
 
@@ -433,6 +554,12 @@ struct StoreEntry<V> {
 
 pub struct TopoCacheStore<V> {
     entries: HashMap<TopologyCacheKey, StoreEntry<V>>,
+    /// Retired values awaiting GPU completion before their COM resources may be
+    /// released. Each entry stores the fence value that must complete first.
+    pending_release: Vec<(V, u64)>,
+    /// Fence value stamped on values retired from now on. `u64::MAX` means
+    /// "hold until reset/final teardown" (no usable device fence).
+    retire_fence: u64,
     max_bytes: u64,
     total_bytes: u64,
     tick: u64,
@@ -448,6 +575,8 @@ impl<V> TopoCacheStore<V> {
     pub fn new(max_bytes: u64) -> Self {
         Self {
             entries: HashMap::new(),
+            pending_release: Vec::new(),
+            retire_fence: u64::MAX,
             max_bytes: max_bytes.max(MIN_ENTRY_BYTES),
             total_bytes: 0,
             tick: 0,
@@ -458,6 +587,49 @@ impl<V> TopoCacheStore<V> {
             evictions: 0,
             invalidations: 0,
         }
+    }
+
+    /// Sets the fence value stamped on subsequently retired entries. The engine
+    /// stamps this with the next device submission fence value so an entry is
+    /// never destroyed while a command list that referenced it may still be in
+    /// flight.
+    pub fn set_retire_fence(&mut self, fence: u64) {
+        self.retire_fence = fence.max(1);
+    }
+
+    /// Number of retired values retained awaiting GPU completion.
+    pub fn pending_release_len(&self) -> usize {
+        self.pending_release.len()
+    }
+
+    /// Minimum fence value among pending retired entries (for diagnostics/tests).
+    pub fn pending_release_min_fence(&self) -> Option<u64> {
+        self.pending_release.iter().map(|(_, f)| *f).min()
+    }
+
+    /// Drops retired values whose stamped fence value has completed
+    /// (`fence <= completed_fence`). Entries stamped `u64::MAX` are retained.
+    pub fn drain_released(&mut self, completed_fence: u64) -> usize {
+        let before = self.pending_release.len();
+        let mut kept = Vec::with_capacity(before);
+        for (v, fence) in self.pending_release.drain(..) {
+            if fence != u64::MAX && fence <= completed_fence {
+                drop(v);
+            } else {
+                kept.push((v, fence));
+            }
+        }
+        self.pending_release = kept;
+        before - self.pending_release.len()
+    }
+
+    /// Releases every pending retained value (device reset / final teardown).
+    pub fn clear_pending_release(&mut self) {
+        self.pending_release.clear();
+    }
+
+    fn retire_value(&mut self, value: V) {
+        self.pending_release.push((value, self.retire_fence));
     }
 
     pub fn len(&self) -> usize {
@@ -517,6 +689,7 @@ impl<V> TopoCacheStore<V> {
                 self.total_bytes = self.total_bytes.saturating_sub(removed.byte_size);
                 self.invalidations += 1;
                 self.misses += 1;
+                self.retire_value(removed.value);
                 return None;
             }
         }
@@ -548,6 +721,7 @@ impl<V> TopoCacheStore<V> {
         }
         if let Some(old) = self.entries.remove(&key) {
             self.total_bytes = self.total_bytes.saturating_sub(old.byte_size);
+            self.retire_value(old.value);
         }
         while self.total_bytes.saturating_add(cost) > self.max_bytes && !self.entries.is_empty() {
             let lru_key = self
@@ -559,6 +733,7 @@ impl<V> TopoCacheStore<V> {
                 if let Some(ev) = self.entries.remove(&k) {
                     self.total_bytes = self.total_bytes.saturating_sub(ev.byte_size);
                     self.evictions += 1;
+                    self.retire_value(ev.value);
                 }
             } else {
                 break;
@@ -582,43 +757,55 @@ impl<V> TopoCacheStore<V> {
 
     pub fn invalidate_va_range(&mut self, va: u64, size: u64) {
         let end = va.saturating_add(size.max(1));
-        let before = self.entries.len();
+        let hit_keys: Vec<TopologyCacheKey> = self
+            .entries
+            .iter()
+            .filter(|(_, e)| e.tracked_vas.iter().any(|&t| t >= va && t < end))
+            .map(|(k, _)| *k)
+            .collect();
         let mut freed = 0u64;
-        self.entries.retain(|_, e| {
-            let hit = e.tracked_vas.iter().any(|&t| t >= va && t < end);
-            if hit {
-                freed = freed.saturating_add(e.byte_size);
+        for k in &hit_keys {
+            if let Some(ev) = self.entries.remove(k) {
+                freed = freed.saturating_add(ev.byte_size);
+                self.retire_value(ev.value);
             }
-            !hit
-        });
-        let removed = before.saturating_sub(self.entries.len());
-        if removed > 0 {
+        }
+        if !hit_keys.is_empty() {
             self.total_bytes = self.total_bytes.saturating_sub(freed);
-            self.invalidations += removed as u64;
+            self.invalidations += hit_keys.len() as u64;
         }
     }
 
     pub fn invalidate_pso(&mut self, pso_key: u64) {
-        let before = self.entries.len();
+        let hit_keys: Vec<TopologyCacheKey> = self
+            .entries
+            .iter()
+            .filter(|(k, _)| k.pso_key == pso_key)
+            .map(|(k, _)| *k)
+            .collect();
         let mut freed = 0u64;
-        self.entries.retain(|k, e| {
-            let hit = k.pso_key == pso_key;
-            if hit {
-                freed = freed.saturating_add(e.byte_size);
+        for k in &hit_keys {
+            if let Some(ev) = self.entries.remove(k) {
+                freed = freed.saturating_add(ev.byte_size);
+                self.retire_value(ev.value);
             }
-            !hit
-        });
-        let removed = before.saturating_sub(self.entries.len());
-        if removed > 0 {
+        }
+        if !hit_keys.is_empty() {
             self.total_bytes = self.total_bytes.saturating_sub(freed);
-            self.invalidations += removed as u64;
+            self.invalidations += hit_keys.len() as u64;
         }
     }
 
     pub fn invalidate_all(&mut self) {
         if !self.entries.is_empty() {
-            self.invalidations += self.entries.len() as u64;
-            self.entries.clear();
+            let n = self.entries.len() as u64;
+            let keys: Vec<TopologyCacheKey> = self.entries.keys().copied().collect();
+            for k in keys {
+                if let Some(ev) = self.entries.remove(&k) {
+                    self.retire_value(ev.value);
+                }
+            }
+            self.invalidations += n;
             self.total_bytes = 0;
         }
     }
@@ -1435,5 +1622,111 @@ mod tests {
             current_inv_snapshot(),
         );
         assert_eq!(*store.get_mut(&k_new).unwrap(), 33);
+    }
+
+    #[test]
+    fn topology_miss_plan_guards_limits_and_forensic_130_case() {
+        // Forensic hang case from v0.10.5: x=130, max_prims=128, R16, compact.
+        let p = plan_topo_miss(130, 1, 1, 128, 64, 1024, true, true).expect("130 chunk must plan");
+        assert_eq!(p.groups, 130);
+        assert_eq!(p.max_prims_total, 130 * 128);
+        assert_eq!(p.max_indices, 130 * 128 * 3);
+        assert_eq!(p.num_blocks, 65);
+        assert_eq!(p.idx_bytes_aligned, (130 * 128 * 3 * 2 + 255) & !255);
+        assert_eq!(p.args_off, p.idx_bytes_aligned);
+        assert_eq!(p.blocks_off, p.idx_bytes_aligned + 256);
+        assert_eq!(p.alloc_bytes, 100608, "matches forensic bytes=100608");
+        let p52 = plan_topo_miss(52, 1, 1, 128, 64, 1024, true, true).expect("52 chunk");
+        assert_eq!(p52.alloc_bytes, 40448, "matches forensic bytes=40448");
+
+        // Dimension limit > 65535 for Dispatch.
+        assert!(plan_topo_miss(0, 1, 1, 128, 64, 1024, true, true).is_none());
+        assert!(plan_topo_miss(65536, 1, 1, 128, 64, 1024, true, true).is_none());
+        assert!(plan_topo_miss(1, 70000, 1, 128, 64, 1024, true, true).is_none());
+        // Groups > max_groups contract.
+        assert!(plan_topo_miss(130, 1, 1, 128, 64, 129, true, true).is_none());
+        // R16 vertex range overflow: groups * max_verts > 65536.
+        assert!(plan_topo_miss(130, 1, 1, 128, 505, 1024, true, true).is_none());
+        assert!(plan_topo_miss(130, 1, 1, 128, 504, 1024, true, true).is_some());
+        assert!(plan_topo_miss(130, 1, 1, 128, 0, 1024, true, true).is_none());
+        // Non-R16 does not enforce the R16 vertex limit.
+        assert!(plan_topo_miss(130, 1, 1, 128, 0, 1024, false, true).is_some());
+        // num_blocks > 65535 -> reject (would overflow Dispatch dimension).
+        let max_prims_huge = 20_000_000u32;
+        assert!(
+            u64::from(max_prims_huge).div_ceil(256) > 65535,
+            "test input must exceed the D3D12 dispatch limit"
+        );
+        assert!(
+            plan_topo_miss(1, 1, 1, max_prims_huge, 64, 1024, false, true).is_none(),
+            "num_blocks exceeds 65535"
+        );
+        // Exactly 65535 blocks is allowed.
+        let max_prims_edge = 65535u32 * 256;
+        let pe = plan_topo_miss(1, 1, 1, max_prims_edge, 64, 1024, false, true)
+            .expect("65535 blocks allowed");
+        assert_eq!(pe.num_blocks, 65535);
+        // max_indices overflow beyond u32.
+        assert!(plan_topo_miss(1290, 1, 1, 1_000_000, 64, 65535, false, true).is_none());
+        // Non-compact allocation does not include blocks region.
+        let pn = plan_topo_miss(130, 1, 1, 128, 64, 1024, true, false).unwrap();
+        assert_eq!(pn.alloc_bytes, pn.idx_bytes_aligned.max(256));
+    }
+
+    #[test]
+    fn resolved_index_count_is_clamped_to_max_indices() {
+        assert_eq!(sanitize_resolved_index_count(Some(120), 200), (120, false));
+        assert_eq!(sanitize_resolved_index_count(Some(200), 200), (200, false));
+        assert_eq!(sanitize_resolved_index_count(Some(201), 200), (200, true));
+        assert_eq!(sanitize_resolved_index_count(Some(u32::MAX), 200), (200, true));
+        assert_eq!(sanitize_resolved_index_count(Some(0), 200), (200, true));
+        assert_eq!(sanitize_resolved_index_count(None, 200), (200, false));
+    }
+
+    #[test]
+    fn deferred_pending_release_holds_entries_until_fence_completes() {
+        let mut store: TopoCacheStore<u32> = TopoCacheStore::new(2048);
+        let inv = current_inv_snapshot();
+        store.set_retire_fence(11);
+        let k1 = mk_key(301, 1, 1, 1);
+        let k2 = mk_key(301, 2, 1, 1);
+        let k3 = mk_key(301, 3, 1, 1);
+        let k4 = mk_key(301, 4, 1, 1);
+        store.insert(k1, 1, vec![0x1000], false, 1024, inv);
+        store.insert(k2, 2, vec![0x2000], false, 1024, inv);
+        assert_eq!(store.pending_release_len(), 0);
+        assert_eq!(store.len(), 2);
+
+        // Inserting k3 evicts k1 -> moved to pending (not dropped yet), still 2 active entries.
+        store.insert(k3, 3, vec![], false, 1024, inv);
+        assert_eq!(store.evictions, 1);
+        assert_eq!(store.len(), 2);
+        assert_eq!(store.total_bytes(), 2048);
+        assert_eq!(store.pending_release_len(), 1);
+        assert_eq!(store.pending_release_min_fence(), Some(11));
+
+        // Incomplete fence never releases.
+        assert_eq!(store.drain_released(10), 0);
+        assert_eq!(store.pending_release_len(), 1);
+
+        // Invalidations also retire rather than drop.
+        store.invalidate_va_range(0x2000, 0x100);
+        assert_eq!(store.pending_release_len(), 2);
+        store.invalidate_pso(301);
+        assert_eq!(store.pending_release_len(), 3, "k2 + k3 invalidated (k1 already retired)");
+        assert_eq!(store.len(), 0);
+
+        // Completed fence releases all entries stamped <= 11.
+        assert_eq!(store.drain_released(11), 3);
+        assert_eq!(store.pending_release_len(), 0);
+
+        // Default `retire_fence = u64::MAX` holds forever until clear.
+        let mut hold: TopoCacheStore<u32> = TopoCacheStore::new(1024);
+        hold.insert(k4, 4, vec![], false, 512, inv);
+        hold.invalidate_all();
+        assert_eq!(hold.pending_release_len(), 1);
+        assert_eq!(hold.drain_released(u64::MAX - 1), 0);
+        hold.clear_pending_release();
+        assert_eq!(hold.pending_release_len(), 0);
     }
 }

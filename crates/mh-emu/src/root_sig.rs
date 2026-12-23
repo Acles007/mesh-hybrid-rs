@@ -20,8 +20,16 @@ use mh_d3d12_raw::types::{
     D3D12_ROOT_DESCRIPTOR_FLAG_DATA_VOLATILE, D3D12_ROOT_DESCRIPTOR_FLAG_NONE,
     D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS, D3D12_ROOT_PARAMETER_TYPE_CBV,
     D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE, D3D12_ROOT_PARAMETER_TYPE_SRV,
-    D3D12_ROOT_PARAMETER_TYPE_UAV, D3D12_ROOT_SIGNATURE_FLAG_CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED,
+    D3D12_ROOT_PARAMETER_TYPE_UAV,
+    D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT,
+    D3D12_ROOT_SIGNATURE_FLAG_ALLOW_STREAM_OUTPUT,
+    D3D12_ROOT_SIGNATURE_FLAG_CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED,
+    D3D12_ROOT_SIGNATURE_FLAG_DENY_AMPLIFICATION_SHADER_ROOT_ACCESS,
+    D3D12_ROOT_SIGNATURE_FLAG_DENY_DOMAIN_SHADER_ROOT_ACCESS,
+    D3D12_ROOT_SIGNATURE_FLAG_DENY_GEOMETRY_SHADER_ROOT_ACCESS,
     D3D12_ROOT_SIGNATURE_FLAG_DENY_HULL_SHADER_ROOT_ACCESS,
+    D3D12_ROOT_SIGNATURE_FLAG_DENY_MESH_SHADER_ROOT_ACCESS,
+    D3D12_ROOT_SIGNATURE_FLAG_DENY_PIXEL_SHADER_ROOT_ACCESS,
     D3D12_ROOT_SIGNATURE_FLAG_DENY_VERTEX_SHADER_ROOT_ACCESS,
     D3D12_ROOT_SIGNATURE_FLAG_LOCAL_ROOT_SIGNATURE,
     D3D12_ROOT_SIGNATURE_FLAG_SAMPLER_HEAP_DIRECTLY_INDEXED, D3D12_SHADER_VISIBILITY_ALL,
@@ -47,6 +55,31 @@ const OVERHEAD_FULL: u32 = 3 * 2 + EMU_OFF_DWORDS;
 /// Compact auxiliary parameters: `u0` (2) + `t0` (2) + `t1` (2) + `b0` CBV (2).
 const OVERHEAD_COMPACT: u32 = 3 * 2 + 2;
 
+/// Every `DENY_*_SHADER_ROOT_ACCESS` flag: the converted GFX/compute host
+/// root signatures must not deny access to any shader stage (the original
+/// mesh pipeline may set DENY_PIXEL/DENY_MESH/etc., which makes a converted
+/// vertex+pixel PSO fail with E_INVALIDARG).
+const FLAG_DENY_ANY_SHADER_ROOT_ACCESS: u32 = D3D12_ROOT_SIGNATURE_FLAG_DENY_VERTEX_SHADER_ROOT_ACCESS
+    | D3D12_ROOT_SIGNATURE_FLAG_DENY_HULL_SHADER_ROOT_ACCESS
+    | D3D12_ROOT_SIGNATURE_FLAG_DENY_DOMAIN_SHADER_ROOT_ACCESS
+    | D3D12_ROOT_SIGNATURE_FLAG_DENY_GEOMETRY_SHADER_ROOT_ACCESS
+    | D3D12_ROOT_SIGNATURE_FLAG_DENY_PIXEL_SHADER_ROOT_ACCESS
+    | D3D12_ROOT_SIGNATURE_FLAG_DENY_AMPLIFICATION_SHADER_ROOT_ACCESS
+    | D3D12_ROOT_SIGNATURE_FLAG_DENY_MESH_SHADER_ROOT_ACCESS;
+
+/// Converts original flags into GFX/host flags:
+/// clears all `DENY_*` bits and adds `ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT`,
+/// preserving `CBV/SRV/UAV_HEAP_DIRECTLY_INDEXED`, `SAMPLER_HEAP_DIRECTLY_INDEXED`
+/// and `ALLOW_STREAM_OUTPUT` (LOCAL_ROOT_SIGNATURE is rejected earlier).
+fn gfx_root_signature_flags(orig: u32) -> u32 {
+    let without_deny = orig & !FLAG_DENY_ANY_SHADER_ROOT_ACCESS;
+    let kept = without_deny
+        & (D3D12_ROOT_SIGNATURE_FLAG_ALLOW_STREAM_OUTPUT
+            | D3D12_ROOT_SIGNATURE_FLAG_CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED
+            | D3D12_ROOT_SIGNATURE_FLAG_SAMPLER_HEAP_DIRECTLY_INDEXED);
+    kept | D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT
+}
+
 #[derive(Clone, Copy, Debug, Default)]
 pub struct RsParamLayout {
     pub typ: u32,
@@ -62,6 +95,12 @@ pub struct RootSigRewrite {
     pub compute_blob: Vec<u8>,
     pub num_params: u32,
     pub node_mask: u32,
+    /// Original root signature flags (from the game blobs).
+    pub orig_flags: u32,
+    /// Flags used for the GFX variant blob (all `DENY_*` cleared + ALLOW_IA).
+    pub gfx_flags: u32,
+    /// Flags used for the compute variant blob (heap flags only).
+    pub compute_flags: u32,
     /// Compute-variant index of the `space999, u0` scratch UAV.
     pub emu_uav: i32,
     /// GFX-variant index of the `space999, t0` scratch SRV.
@@ -88,6 +127,10 @@ pub struct RootSigRewrite {
 pub struct RsEmuInfo {
     pub original_hash64: u64,
     pub original_blob: Vec<u8>,
+    /// Original game root signature flags (for `driver_pso_failure_detail`).
+    pub orig_flags: u32,
+    /// Flags used for the converted GFX variant root signature.
+    pub gfx_flags: u32,
     pub node_mask: u32,
     pub num_params: u32,
     pub emu_uav: i32,
@@ -401,9 +444,7 @@ pub fn build_host_root_signature_blob(blob: &[u8]) -> Option<Vec<u8>> {
     for s in &mut samplers {
         s.shader_visibility = remap_vis(s.shader_visibility);
     }
-    let flags = d.flags
-        & !(D3D12_ROOT_SIGNATURE_FLAG_DENY_VERTEX_SHADER_ROOT_ACCESS
-            | D3D12_ROOT_SIGNATURE_FLAG_DENY_HULL_SHADER_ROOT_ACCESS);
+    let flags = gfx_root_signature_flags(d.flags);
     let desc = D3D12RootSignatureDesc1 {
         num_parameters: params.len() as u32,
         p_parameters: if params.is_empty() {
@@ -679,9 +720,7 @@ pub fn build_root_signature_variants(
     };
     let compute_blob = serialize_desc1(serialize, &cd)?;
 
-    let gflags = d.flags
-        & !(D3D12_ROOT_SIGNATURE_FLAG_DENY_VERTEX_SHADER_ROOT_ACCESS
-            | D3D12_ROOT_SIGNATURE_FLAG_DENY_HULL_SHADER_ROOT_ACCESS);
+    let gflags = gfx_root_signature_flags(d.flags);
     let gd = D3D12RootSignatureDesc1 {
         num_parameters: gparams.len() as u32,
         p_parameters: gparams.as_ptr(),
@@ -701,6 +740,9 @@ pub fn build_root_signature_variants(
         compute_blob,
         num_params: d.num_parameters,
         node_mask: 0,
+        orig_flags: d.flags,
+        gfx_flags: gflags,
+        compute_flags: cflags,
         emu_uav,
         emu_srv,
         emu_args_gfx,
@@ -763,6 +805,8 @@ fn make_rs_info(
     Box::leak(Box::new(Mutex::new(RsEmuInfo {
         original_hash64: hash64,
         original_blob: blob_copy,
+        orig_flags: rw.orig_flags,
+        gfx_flags: rw.gfx_flags,
         node_mask,
         num_params: rw.num_params,
         emu_uav: rw.emu_uav,
@@ -1051,6 +1095,8 @@ pub unsafe fn ensure_rs_variants(
 
     info.gfx_variant_rs = Some(gfx_com);
     info.compute_rs = Some(comp_com);
+    info.orig_flags = rw.orig_flags;
+    info.gfx_flags = rw.gfx_flags;
     info.num_params = rw.num_params;
     info.emu_uav = rw.emu_uav;
     info.emu_srv = rw.emu_srv;
@@ -1611,5 +1657,72 @@ mod tests {
             "DENY_VERTEX/DENY_HULL flags must be cleared"
         );
         assert_eq!(ins.cost, 8);
+    }
+
+    #[test]
+    fn gfx_root_signature_flags_helper_clears_all_deny_and_preserves_optional_bits() {
+        let all = D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT
+            | FLAG_DENY_ANY_SHADER_ROOT_ACCESS
+            | D3D12_ROOT_SIGNATURE_FLAG_ALLOW_STREAM_OUTPUT
+            | D3D12_ROOT_SIGNATURE_FLAG_CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED
+            | D3D12_ROOT_SIGNATURE_FLAG_SAMPLER_HEAP_DIRECTLY_INDEXED;
+        let out = gfx_root_signature_flags(all);
+        assert_eq!(out & FLAG_DENY_ANY_SHADER_ROOT_ACCESS, 0);
+        assert_ne!(out & D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT, 0);
+        assert_ne!(out & D3D12_ROOT_SIGNATURE_FLAG_ALLOW_STREAM_OUTPUT, 0);
+        assert_ne!(out & D3D12_ROOT_SIGNATURE_FLAG_CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED, 0);
+        assert_ne!(out & D3D12_ROOT_SIGNATURE_FLAG_SAMPLER_HEAP_DIRECTLY_INDEXED, 0);
+        assert_eq!(
+            gfx_root_signature_flags(0),
+            D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT
+        );
+    }
+
+    #[test]
+    fn gfx_and_host_root_signatures_clear_all_deny_flags_and_allow_input_layout() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let (ser, deser) = init_cpu_rs_api();
+        let params = [
+            const_param(0, 4, D3D12_SHADER_VISIBILITY_MESH),
+            const_param(1, 4, D3D12_SHADER_VISIBILITY_PIXEL),
+        ];
+        let samplers = [sampler(0, D3D12_SHADER_VISIBILITY_PIXEL)];
+        // Original has every DENY flag plus stream output (serializable on inbox D3D12).
+        let deny_all = FLAG_DENY_ANY_SHADER_ROOT_ACCESS;
+        let orig_flags = deny_all | D3D12_ROOT_SIGNATURE_FLAG_ALLOW_STREAM_OUTPUT;
+        let blob = serialize_test_rs_flags(ser, &params, &samplers, orig_flags);
+
+        let rw = build_root_signature_variants(&blob, false).expect("variants must fit");
+        assert_eq!(rw.orig_flags, orig_flags);
+        let g = inspect_rs_blob(deser, &rw.gfx_blob);
+        assert_eq!(
+            g.flags & FLAG_DENY_ANY_SHADER_ROOT_ACCESS,
+            0,
+            "GFX variant must clear every DENY_*_ROOT_ACCESS bit"
+        );
+        assert_ne!(
+            g.flags & D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT,
+            0,
+            "GFX variant must allow input assembler input layout"
+        );
+        assert_ne!(
+            g.flags & D3D12_ROOT_SIGNATURE_FLAG_ALLOW_STREAM_OUTPUT,
+            0,
+            "GFX variant preserves ALLOW_STREAM_OUTPUT"
+        );
+        assert_eq!(rw.gfx_flags, g.flags);
+
+        // Compute variant keeps only heap-direct bits from the original (none set here).
+        let c = inspect_rs_blob(deser, &rw.compute_blob);
+        assert_eq!(c.flags, 0);
+        assert_eq!(c.flags & D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT, 0);
+        assert_eq!(c.flags & FLAG_DENY_ANY_SHADER_ROOT_ACCESS, 0);
+
+        // Host-safe root signature variant applies the same GFX flag policy.
+        let host = build_host_root_signature_blob(&blob).expect("host blob");
+        let h = inspect_rs_blob(deser, &host);
+        assert_eq!(h.flags & FLAG_DENY_ANY_SHADER_ROOT_ACCESS, 0);
+        assert_ne!(h.flags & D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT, 0);
+        assert_ne!(h.flags & D3D12_ROOT_SIGNATURE_FLAG_ALLOW_STREAM_OUTPUT, 0);
     }
 }
