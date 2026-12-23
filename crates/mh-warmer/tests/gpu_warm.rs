@@ -743,6 +743,10 @@ fn gpu_warm_all_5_stages_zero_rejected_blobs_and_null_vs() {
     );
 
     drop(pl);
+    // Hotfix v0.10.5 (Bloque 1): `pl_file.blob` stays alive until after the
+    // `ID3D12PipelineLibrary1` created from it has been released (the driver
+    // keeps a raw pointer into the blob for the library lifetime).
+    drop(pl_file);
     drop(min_rs);
     drop(dev2);
     drop(dev1);

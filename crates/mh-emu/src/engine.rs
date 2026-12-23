@@ -88,9 +88,10 @@ use mh_dxil::meta::{
 use crate::cache::{
     auto_fast_enabled, cached_bundle_exists, capture_enabled, capture_log, capture_pso,
     convert_or_load_bundle,
-    get_paths, get_pipeline_library_ptr, get_pso_cache_state, global_registry,
-    init_pso_cache_locked, lookup_cached_pso, lower_ps_if_needed, packed_attr_enabled,
-    queue_shader_sidecar, write_failure_json, write_gfx_state_sidecar_if_missing,
+    get_paths, get_pipeline_library_ptr, get_pso_cache_state, global_registry, hr_symbolic_name,
+    init_pso_cache_locked, is_device_removed_hr, log_driver_pso_failure, lookup_cached_pso,
+    lower_ps_if_needed, packed_attr_enabled, pso_stage_name, queue_shader_sidecar,
+    removed_reason_field, write_failure_json, write_gfx_state_sidecar_if_missing,
     ConvertBundleRequest,
 };
 use crate::logic::{
@@ -802,9 +803,9 @@ unsafe fn create_dummy_compute_pso(
     if dev.is_null() || compute_rs.is_null() {
         return None;
     }
-    let try_one = |cs: &[u8]| -> Option<ComPtr<ID3D12PipelineState>> {
+    let try_one = |cs: &[u8]| -> (Option<ComPtr<ID3D12PipelineState>>, bool) {
         if cs.is_empty() {
-            return None;
+            return (None, false);
         }
         let cd = D3D12ComputePipelineStateDesc {
             p_root_signature: compute_rs as *mut c_void,
@@ -823,19 +824,36 @@ unsafe fn create_dummy_compute_pso(
         // SAFETY: `dev`, `compute_rs`, and `cd` are valid for the synchronous call.
         let hr = unsafe { create_cs(dev, &cd, &IID_ID3D12_PIPELINE_STATE, &mut raw) };
         if hr < 0 || raw.is_null() {
-            None
+            if !raw.is_null() {
+                // SAFETY: Failed creation may still return an owning COM ref.
+                unsafe {
+                    drop(ComPtr::from_raw(raw as *mut ID3D12PipelineState));
+                }
+            }
+            let eff_hr = if hr < 0 { hr } else { E_FAIL };
+            // SAFETY: `dev` is live.
+            unsafe {
+                log_driver_pso_failure("dummy_compute", "live", eff_hr, dev, None);
+            }
+            // SAFETY: `dev` is live.
+            let removed = unsafe { is_device_removed_hr(dev, eff_hr) };
+            (None, removed)
         } else {
             // SAFETY: `create_cs` succeeded with `IID_ID3D12_PIPELINE_STATE`.
-            unsafe { ComPtr::from_raw(raw as *mut ID3D12PipelineState) }
+            (unsafe { ComPtr::from_raw(raw as *mut ID3D12PipelineState) }, false)
         }
     };
     if let Some(hint) = cs_hint {
-        if let Some(p) = try_one(hint) {
-            return Some(p);
+        let (p, removed) = try_one(hint);
+        if p.is_some() {
+            return p;
+        }
+        if removed {
+            return None;
         }
     }
     let min = minimal_dummy_cs()?;
-    try_one(min)
+    try_one(min).0
 }
 
 fn is_pso_pointer_collision(addr: usize, emu_id: usize) -> bool {
@@ -1054,15 +1072,116 @@ unsafe fn try_create_stream_fallback(
         },
     );
     let sd = fallback_buf.as_mut_stream_desc();
-    // SAFETY: `dev2`, `sd`, `riid`, and `out` are valid per CreatePipelineState contract.
-    let hr = unsafe { create_gfx(dev2, &sd, riid, out) };
-    if hr < 0 {
-        return Err(hr);
+    let mut raw_out: *mut c_void = ptr::null_mut();
+    let mut used_cache = false;
+    let stand_key = fnv1a64(fallback_buf.as_bytes()) ^ if is_line { 0x101 } else { 0 };
+    let dev = dev2 as *mut ID3D12Device;
+
+    // 1. Try cached stand-in blob (`pso_cache` source) if present.
+    let cached_blob = get_pso_cache_state(dev2 as usize).and_then(|cell| {
+        cell.lock().ok().and_then(|pst| {
+            pst.stand_in_blobs
+                .get(&stand_key)
+                .filter(|b| !b.is_empty())
+                .cloned()
+        })
+    });
+    if let Some(blob) = cached_blob {
+        let mut cached_buf = fallback_buf.clone();
+        cached_buf.append_subobj(
+            D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_CACHED_PSO,
+            D3D12CachedPipelineState {
+                p_cached_blob: blob.as_ptr() as *const c_void,
+                cached_blob_size_in_bytes: blob.len(),
+            },
+        );
+        let cd = cached_buf.as_mut_stream_desc();
+        // SAFETY: `dev2`, `cd` (blob buffer and cached_buf stay alive), `riid`, and `raw_out` are valid.
+        let hr = unsafe { create_gfx(dev2, &cd, riid, &mut raw_out) };
+        if hr >= 0 && !raw_out.is_null() {
+            used_cache = true;
+        } else {
+            if !raw_out.is_null() {
+                // SAFETY: Failed creation may still return an owning COM ref.
+                unsafe {
+                    release_unknown(raw_out);
+                }
+                raw_out = ptr::null_mut();
+            }
+            let eff_hr = if hr < 0 { hr } else { E_FAIL };
+            // SAFETY: `dev` is live.
+            unsafe {
+                log_driver_pso_failure("stream_fallback", "pso_cache", eff_hr, dev, None);
+            }
+            // SAFETY: `dev` is live.
+            if unsafe { is_device_removed_hr(dev, eff_hr) } {
+                return Err(eff_hr);
+            }
+        }
     }
-    // SAFETY: `create_gfx` succeeded and `out` is a valid writable out-pointer.
-    let raw_out = unsafe { *out };
-    if raw_out.is_null() {
-        return Err(E_FAIL);
+
+    // 2. Live creation fallback.
+    if !used_cache {
+        // SAFETY: `dev2`, `sd`, `riid`, and `raw_out` are valid per CreatePipelineState contract.
+        let hr = unsafe { create_gfx(dev2, &sd, riid, &mut raw_out) };
+        if hr < 0 || raw_out.is_null() {
+            if !raw_out.is_null() {
+                // SAFETY: Failed creation may still return an owning COM ref.
+                unsafe {
+                    release_unknown(raw_out);
+                }
+            }
+            let eff_hr = if hr < 0 { hr } else { E_FAIL };
+            // SAFETY: `dev` is live.
+            unsafe {
+                log_driver_pso_failure("stream_fallback", "live", eff_hr, dev, None);
+            }
+            return Err(eff_hr);
+        }
+        // Best-effort: cache the driver's CachedPSO blob for future fallbacks
+        // (parity with `emu.cpp` `standInBlobs`).
+        let unk = raw_out as *mut mh_d3d12_raw::vtables::IUnknown;
+        let mut pso_raw: *mut c_void = ptr::null_mut();
+        // SAFETY: `raw_out` is a live COM object returned by `create_gfx`;
+        // IID matches `ID3D12PipelineState`.
+        let qhr = unsafe {
+            ((*(*unk).vtbl).query_interface)(unk, &IID_ID3D12_PIPELINE_STATE, &mut pso_raw)
+        };
+        if qhr >= 0 && !pso_raw.is_null() {
+            // SAFETY: QueryInterface returned an owning `ID3D12PipelineState`.
+            if let Some(pso) = unsafe { ComPtr::from_raw(pso_raw as *mut ID3D12PipelineState) } {
+                let mut cb_raw: *mut ID3DBlob = ptr::null_mut();
+                // SAFETY: `pso` is live; slot 8 is `GetCachedBlob`.
+                let chr =
+                    unsafe { ((*(*pso.as_ptr()).vtbl).get_cached_blob)(pso.as_ptr(), &mut cb_raw) };
+                if chr >= 0 && !cb_raw.is_null() {
+                    // SAFETY: `GetCachedBlob` returned an owning `ID3DBlob`.
+                    if let Some(cb) = unsafe { ComPtr::from_raw(cb_raw) } {
+                        // SAFETY: `cb` is a live `ID3DBlob`.
+                        let (p, n) = unsafe {
+                            (
+                                ((*(*cb.as_ptr()).vtbl).get_buffer_pointer)(cb.as_ptr())
+                                    as *const u8,
+                                ((*(*cb.as_ptr()).vtbl).get_buffer_size)(cb.as_ptr()),
+                            )
+                        };
+                        if !p.is_null() && n > 0 {
+                            // SAFETY: `p` is readable for `n` bytes while `cb` is alive.
+                            let bytes = unsafe { core::slice::from_raw_parts(p, n) }.to_vec();
+                            if let Some(cell) = get_pso_cache_state(dev2 as usize) {
+                                if let Ok(mut pst) = cell.lock() {
+                                    if pst.stand_in_blobs.len() < 256
+                                        && !pst.stand_in_blobs.contains_key(&stand_key)
+                                    {
+                                        pst.stand_in_blobs.insert(stand_key, bytes);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
     let p = raw_out as *mut ID3D12PipelineState;
     // Retain our own reference while keeping the caller's create reference in `*out`.
@@ -1107,6 +1226,10 @@ unsafe fn try_create_stream_fallback(
             *out = ptr::null_mut();
         }
         return Err(E_FAIL);
+    }
+    // SAFETY: `out` validated non-null by caller; stores the create-owned reference.
+    unsafe {
+        *out = raw_out;
     }
     Ok(())
 }
@@ -2040,6 +2163,27 @@ unsafe fn create_cs_pso(
                     return Ok(pso);
                 }
             }
+            if !out.is_null() {
+                // SAFETY: `LoadComputePipeline` may return an owning COM ref even on failure.
+                unsafe {
+                    drop(ComPtr::from_raw(out as *mut ID3D12PipelineState));
+                }
+            }
+            let eff_hr = if hr < 0 { hr } else { E_FAIL };
+            // SAFETY: `dev` is live.
+            unsafe {
+                log_driver_pso_failure(
+                    pso_stage_name(stage),
+                    "pipeline_lib",
+                    eff_hr,
+                    dev,
+                    Some(layout_hash),
+                );
+            }
+            // SAFETY: `dev` is live.
+            if unsafe { is_device_removed_hr(dev, eff_hr) } {
+                return Err(eff_hr);
+            }
         }
     }
 
@@ -2066,13 +2210,35 @@ unsafe fn create_cs_pso(
                 return Ok(pso);
             }
         }
+        if !out.is_null() {
+            // SAFETY: `create_cs` may return an owning COM ref even on failure.
+            unsafe {
+                drop(ComPtr::from_raw(out as *mut ID3D12PipelineState));
+            }
+        }
+        let eff_hr = if hr < 0 { hr } else { E_FAIL };
+        // SAFETY: `dev` is live.
+        let (rr_field, removed) = unsafe { removed_reason_field(dev) };
+        let reason_suffix = if removed {
+            ""
+        } else {
+            "; reintento sin CachedPSO"
+        };
         capture_log(
             "warn",
             &format!(
-                "emu: pso_cache rechazado stage={} layout={layout_hash:016x} hr=0x{:08x}",
-                stage as u32, hr as u32
+                "emu: pso_cache rechazado stage={} hr=0x{:08x} ({}){}{}",
+                pso_stage_name(stage),
+                eff_hr as u32,
+                hr_symbolic_name(eff_hr),
+                rr_field,
+                reason_suffix
             ),
         );
+        // SAFETY: `dev` is live.
+        if unsafe { is_device_removed_hr(dev, eff_hr) } {
+            return Err(eff_hr);
+        }
         cd.cached_pso = D3D12CachedPipelineState {
             p_cached_blob: ptr::null(),
             cached_blob_size_in_bytes: 0,
@@ -2083,11 +2249,30 @@ unsafe fn create_cs_pso(
     let mut out: *mut c_void = ptr::null_mut();
     // SAFETY: `dev` and `cd` are valid for the call.
     let hr = unsafe { create_cs(dev, &cd, &IID_ID3D12_PIPELINE_STATE, &mut out) };
-    if hr < 0 || out.is_null() {
-        return Err(hr);
+    if hr >= 0 && !out.is_null() {
+        // SAFETY: `create_cs` succeeded.
+        if let Some(pso) = unsafe { ComPtr::from_raw(out as *mut ID3D12PipelineState) } {
+            return Ok(pso);
+        }
     }
-    // SAFETY: `create_cs` succeeded.
-    unsafe { ComPtr::from_raw(out as *mut ID3D12PipelineState) }.ok_or(E_FAIL)
+    if !out.is_null() {
+        // SAFETY: `create_cs` may return an owning COM ref even on failure.
+        unsafe {
+            drop(ComPtr::from_raw(out as *mut ID3D12PipelineState));
+        }
+    }
+    let eff_hr = if hr < 0 { hr } else { E_FAIL };
+    // SAFETY: `dev` is live.
+    unsafe {
+        log_driver_pso_failure(
+            pso_stage_name(stage),
+            "live",
+            eff_hr,
+            dev,
+            Some(layout_hash),
+        );
+    }
+    Err(eff_hr)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2174,11 +2359,34 @@ unsafe fn create_gfx_pso(
                     return Ok(pso);
                 }
             }
+            if !out.is_null() {
+                // SAFETY: `LoadPipeline` may return an owning COM ref even on failure.
+                unsafe {
+                    drop(ComPtr::from_raw(out as *mut ID3D12PipelineState));
+                }
+            }
+            let eff_hr = if hr < 0 { hr } else { E_FAIL };
+            // SAFETY: `dev` is live.
+            unsafe {
+                log_driver_pso_failure(
+                    pso_stage_name(stage),
+                    "pipeline_lib",
+                    eff_hr,
+                    dev,
+                    Some(layout_hash),
+                );
+            }
+            // SAFETY: `dev` is live.
+            if unsafe { is_device_removed_hr(dev, eff_hr) } {
+                return Err(eff_hr);
+            }
         }
 
         // 2. Try pso_cache.bin v2
         // SAFETY: `dev` is a live `ID3D12Device*`.
-        if let Some(blob) = unsafe { lookup_cached_pso(dev, layout_hash, bundle_crc32, stage, aux_hash) } {
+        if let Some(blob) =
+            unsafe { lookup_cached_pso(dev, layout_hash, bundle_crc32, stage, aux_hash) }
+        {
             let mut cached_buf = buf.clone();
             cached_buf.append_subobj(
                 D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_CACHED_PSO,
@@ -2204,13 +2412,35 @@ unsafe fn create_gfx_pso(
                     return Ok(pso);
                 }
             }
+            if !out.is_null() {
+                // SAFETY: `create_gfx` may return an owning COM ref even on failure.
+                unsafe {
+                    drop(ComPtr::from_raw(out as *mut ID3D12PipelineState));
+                }
+            }
+            let eff_hr = if hr < 0 { hr } else { E_FAIL };
+            // SAFETY: `dev` is live.
+            let (rr_field, removed) = unsafe { removed_reason_field(dev) };
+            let reason_suffix = if removed {
+                ""
+            } else {
+                "; reintento sin CachedPSO"
+            };
             capture_log(
                 "warn",
                 &format!(
-                    "emu: pso_cache rechazado stage={} layout={layout_hash:016x} hr=0x{:08x}",
-                    stage as u32, hr as u32
+                    "emu: pso_cache rechazado stage={} hr=0x{:08x} ({}){}{}",
+                    pso_stage_name(stage),
+                    eff_hr as u32,
+                    hr_symbolic_name(eff_hr),
+                    rr_field,
+                    reason_suffix
                 ),
             );
+            // SAFETY: `dev` is live.
+            if unsafe { is_device_removed_hr(dev, eff_hr) } {
+                return Err(eff_hr);
+            }
         }
     }
 
@@ -2219,11 +2449,30 @@ unsafe fn create_gfx_pso(
     let mut out: *mut c_void = ptr::null_mut();
     // SAFETY: `dev2` and `desc` live during the call.
     let hr = unsafe { create_gfx(dev2, &desc, &IID_ID3D12_PIPELINE_STATE, &mut out) };
-    if hr < 0 || out.is_null() {
-        return Err(hr);
+    if hr >= 0 && !out.is_null() {
+        // SAFETY: `create_gfx` succeeded.
+        if let Some(pso) = unsafe { ComPtr::from_raw(out as *mut ID3D12PipelineState) } {
+            return Ok(pso);
+        }
     }
-    // SAFETY: `create_gfx` succeeded.
-    unsafe { ComPtr::from_raw(out as *mut ID3D12PipelineState) }.ok_or(E_FAIL)
+    if !out.is_null() {
+        // SAFETY: `create_gfx` may return an owning COM ref even on failure.
+        unsafe {
+            drop(ComPtr::from_raw(out as *mut ID3D12PipelineState));
+        }
+    }
+    let eff_hr = if hr < 0 { hr } else { E_FAIL };
+    // SAFETY: `dev` is live.
+    unsafe {
+        log_driver_pso_failure(
+            pso_stage_name(stage),
+            "live",
+            eff_hr,
+            dev,
+            Some(layout_hash),
+        );
+    }
+    Err(eff_hr)
 }
 
 // SAFETY: `e` owns retained live COM refs for deferred fallback and `ops` holds unhooked originals.
@@ -2643,6 +2892,7 @@ pub unsafe fn handle_create_mesh_pipeline_state(
                         let mut gfx_pso: Option<ComPtr<ID3D12PipelineState>> = None;
                         let mut tier0_pso: Option<ComPtr<ID3D12PipelineState>> = None;
                         let mut cs_from_ram_dedup = false;
+                        let mut zero_parse_abort_hr: HRESULT = 0;
                         let tier0_blob: Option<&[u8]> = if !has_as
                             && entry.has_flag(mi_flags::TIER0_AVAILABLE)
                             && entry.tier0_vs_crc32 != 0
@@ -2746,11 +2996,43 @@ pub unsafe fn handle_create_mesh_pipeline_state(
                                             }
                                             cs_pso = Some(p);
                                         }
+                                    } else {
+                                        if !raw_cs.is_null() {
+                                            // SAFETY: `LoadComputePipeline` may return an owning
+                                            // COM ref even on failure.
+                                            unsafe {
+                                                drop(ComPtr::from_raw(
+                                                    raw_cs as *mut ID3D12PipelineState,
+                                                ));
+                                            }
+                                        }
+                                        let eff_hr = if hr < 0 { hr } else { E_FAIL };
+                                        // SAFETY: `dev` is live.
+                                        unsafe {
+                                            log_driver_pso_failure(
+                                                "cs_fast",
+                                                "pipeline_lib",
+                                                eff_hr,
+                                                dev,
+                                                Some(entry.layout_hash),
+                                            );
+                                        }
+                                        // SAFETY: `dev` is live.
+                                        if unsafe { is_device_removed_hr(dev, eff_hr) } {
+                                            write_failure_json(
+                                                &format!("unknown_{:016x}", entry.ms_hash64),
+                                                "pipeline_lib",
+                                                eff_hr,
+                                                "device_removed",
+                                                &format!("{:016x}", entry.layout_hash),
+                                            );
+                                            zero_parse_abort_hr = eff_hr;
+                                        }
                                     }
                                 }
 
                                 // 2. GfxFast (direct LoadPipeline; keep emu_base_stream for DeferredFallback)
-                                if cs_pso.is_some() {
+                                if zero_parse_abort_hr == 0 && cs_pso.is_some() {
                                     let mut gfx_buf = emu_base_stream.clone();
                                     if !ps_bytes.is_empty() {
                                         gfx_buf.append_subobj(
@@ -2796,12 +3078,45 @@ pub unsafe fn handle_create_mesh_pipeline_state(
                                         gfx_pso = unsafe {
                                             ComPtr::from_raw(raw_gfx as *mut ID3D12PipelineState)
                                         };
+                                    } else {
+                                        if !raw_gfx.is_null() {
+                                            // SAFETY: `LoadPipeline` may return an owning COM
+                                            // ref even on failure.
+                                            unsafe {
+                                                drop(ComPtr::from_raw(
+                                                    raw_gfx as *mut ID3D12PipelineState,
+                                                ));
+                                            }
+                                        }
+                                        let eff_hr = if hr < 0 { hr } else { E_FAIL };
+                                        // SAFETY: `dev` is live.
+                                        unsafe {
+                                            log_driver_pso_failure(
+                                                "gfx_fast",
+                                                "pipeline_lib",
+                                                eff_hr,
+                                                dev,
+                                                Some(entry.layout_hash),
+                                            );
+                                        }
+                                        // SAFETY: `dev` is live.
+                                        if unsafe { is_device_removed_hr(dev, eff_hr) } {
+                                            write_failure_json(
+                                                &format!("unknown_{:016x}", entry.ms_hash64),
+                                                "pipeline_lib",
+                                                eff_hr,
+                                                "device_removed",
+                                                &format!("{:016x}", entry.layout_hash),
+                                            );
+                                            zero_parse_abort_hr = eff_hr;
+                                        }
                                     }
                                 }
 
                                 // 3. Tier-0 GfxTier0 (non-fatal; fast remains available on miss).
-                                if let Some(t0_vs) = tier0_blob {
-                                    if !has_as && !entry.has_flag(mi_flags::IS_LINE) {
+                                if zero_parse_abort_hr == 0 && cs_pso.is_some() {
+                                    if let Some(t0_vs) = tier0_blob {
+                                        if !has_as && !entry.has_flag(mi_flags::IS_LINE) {
                                         let mut t0_buf = emu_base_stream.clone();
                                         if !ps_bytes.is_empty() {
                                             t0_buf.append_subobj(
@@ -2850,12 +3165,52 @@ pub unsafe fn handle_create_mesh_pipeline_state(
                                                     raw_t0 as *mut ID3D12PipelineState,
                                                 )
                                             };
+                                        } else {
+                                            if !raw_t0.is_null() {
+                                                // SAFETY: `LoadPipeline` may return an owning
+                                                // COM ref even on failure.
+                                                unsafe {
+                                                    drop(ComPtr::from_raw(
+                                                        raw_t0 as *mut ID3D12PipelineState,
+                                                    ));
+                                                }
+                                            }
+                                            let eff_hr = if hr < 0 { hr } else { E_FAIL };
+                                            // SAFETY: `dev` is live.
+                                            unsafe {
+                                                log_driver_pso_failure(
+                                                    "gfx_tier0",
+                                                    "pipeline_lib",
+                                                    eff_hr,
+                                                    dev,
+                                                    Some(entry.layout_hash),
+                                                );
+                                            }
+                                            // SAFETY: `dev` is live.
+                                            if unsafe { is_device_removed_hr(dev, eff_hr) } {
+                                                write_failure_json(
+                                                    &format!(
+                                                        "unknown_{:016x}",
+                                                        entry.ms_hash64
+                                                    ),
+                                                    "pipeline_lib",
+                                                    eff_hr,
+                                                    "device_removed",
+                                                    &format!("{:016x}", entry.layout_hash),
+                                                );
+                                                zero_parse_abort_hr = eff_hr;
+                                            }
                                         }
                                     }
                                 }
                             }
                         }
+                        }
                         prof.pipe_lib_us += elapsed_us(t_pl, prof.mark());
+                        if zero_parse_abort_hr != 0 {
+                            prof.emit();
+                            return zero_parse_abort_hr;
+                        }
 
                         if let (Some(cs), Some(gfx)) = (cs_pso, gfx_pso) {
                             let t_si = prof.mark();
@@ -3340,39 +3695,52 @@ pub unsafe fn handle_create_mesh_pipeline_state(
     if fast_valid && rs_ready && !res.rejected {
         let t_pl = prof.mark();
         // SAFETY: `dev`, `compute_rs`, and `ops` are valid.
-        let fast_pair = (
-            // SAFETY: `dev`, `compute_rs`, and `ops` are valid.
-            unsafe {
-                create_cs_pso(
-                    dev,
-                    compute_rs,
-                    &conv.fast_cs,
-                    ops,
-                    layout_hash,
-                    pso_crc,
-                    PsoStage::CsFast,
-                    0,
-                )
-            },
-            // SAFETY: `dev2`, `emu_base_stream`, bytecode slices, and `ops` are valid.
-            unsafe {
-                create_gfx_pso(
-                    dev2,
-                    &emu_base_stream,
-                    ps_used,
-                    &conv.fast_vs,
-                    ops,
-                    layout_hash,
-                    pso_crc,
-                    PsoStage::GfxFast,
-                    gfx_aux_hash,
-                    pod_safe,
-                    false,
-                )
-            },
-        );
+        let cs_res = unsafe {
+            create_cs_pso(
+                dev,
+                compute_rs,
+                &conv.fast_cs,
+                ops,
+                layout_hash,
+                pso_crc,
+                PsoStage::CsFast,
+                0,
+            )
+        };
+        if let Err(hr) = &cs_res {
+            // SAFETY: `dev` is live.
+            if unsafe { is_device_removed_hr(dev, *hr) } {
+                prof.pipe_lib_us += elapsed_us(t_pl, prof.mark());
+                prof.emit();
+                return *hr;
+            }
+        }
+        // SAFETY: `dev2`, `emu_base_stream`, bytecode slices, and `ops` are valid.
+        let gfx_res = unsafe {
+            create_gfx_pso(
+                dev2,
+                &emu_base_stream,
+                ps_used,
+                &conv.fast_vs,
+                ops,
+                layout_hash,
+                pso_crc,
+                PsoStage::GfxFast,
+                gfx_aux_hash,
+                pod_safe,
+                false,
+            )
+        };
+        if let Err(hr) = &gfx_res {
+            // SAFETY: `dev` is live.
+            if unsafe { is_device_removed_hr(dev, *hr) } {
+                prof.pipe_lib_us += elapsed_us(t_pl, prof.mark());
+                prof.emit();
+                return *hr;
+            }
+        }
         prof.pipe_lib_us += elapsed_us(t_pl, prof.mark());
-        if let (Ok(cs), Ok(gfx)) = fast_pair {
+        if let (Ok(cs), Ok(gfx)) = (cs_res, gfx_res) {
             fast_var = VariantInfo {
                 available: true,
                 cs: Some(cs),
@@ -3393,7 +3761,7 @@ pub unsafe fn handle_create_mesh_pipeline_state(
     if !has_as && !is_line && fast_var.available && !conv.tier0_vs.is_empty() {
         let t_t0 = prof.mark();
         // SAFETY: `dev2`, `emu_base_stream`, bytecode slices, and `ops` are valid.
-        if let Ok(p) = unsafe {
+        let tier0_res = unsafe {
             create_gfx_pso(
                 dev2,
                 &emu_base_stream,
@@ -3407,12 +3775,23 @@ pub unsafe fn handle_create_mesh_pipeline_state(
                 pod_safe,
                 false,
             )
-        } {
-            tier0_info = Tier0Info {
-                available: true,
-                gfx: Some(p),
-                max_prims: fast_var.max_prims,
-            };
+        };
+        match tier0_res {
+            Ok(p) => {
+                tier0_info = Tier0Info {
+                    available: true,
+                    gfx: Some(p),
+                    max_prims: fast_var.max_prims,
+                };
+            }
+            Err(hr) => {
+                // SAFETY: `dev` is live.
+                if unsafe { is_device_removed_hr(dev, hr) } {
+                    prof.pipe_lib_us += elapsed_us(t_t0, prof.mark());
+                    prof.emit();
+                    return hr;
+                }
+            }
         }
         prof.pipe_lib_us += elapsed_us(t_t0, prof.mark());
     }
@@ -3440,6 +3819,11 @@ pub unsafe fn handle_create_mesh_pipeline_state(
                     "emu_as_cs_failed",
                     &layout_hex,
                 );
+                // SAFETY: `dev` is live.
+                if unsafe { is_device_removed_hr(dev, hr) } {
+                    prof.emit();
+                    return hr;
+                }
                 fallback_valid = false;
             }
         }
@@ -3475,9 +3859,10 @@ pub unsafe fn handle_create_mesh_pipeline_state(
                 pod_safe,
                 is_line,
             });
-        } else if let (Ok(cs), Ok(gfx)) = (
+        } else {
+            let t_fb = prof.mark();
             // SAFETY: `dev`, `compute_rs`, and `ops` are valid.
-            unsafe {
+            let cs_res = unsafe {
                 create_cs_pso(
                     dev,
                     compute_rs,
@@ -3488,9 +3873,17 @@ pub unsafe fn handle_create_mesh_pipeline_state(
                     PsoStage::CsFallback,
                     0,
                 )
-            },
+            };
+            if let Err(hr) = &cs_res {
+                // SAFETY: `dev` is live.
+                if unsafe { is_device_removed_hr(dev, *hr) } {
+                    prof.pipe_lib_us += elapsed_us(t_fb, prof.mark());
+                    prof.emit();
+                    return *hr;
+                }
+            }
             // SAFETY: `dev2`, `emu_base_stream`, bytecode slices, and `ops` are valid.
-            unsafe {
+            let gfx_res = unsafe {
                 create_gfx_pso(
                     dev2,
                     &emu_base_stream,
@@ -3504,20 +3897,29 @@ pub unsafe fn handle_create_mesh_pipeline_state(
                     pod_safe,
                     is_line,
                 )
-            },
-        ) {
-            fb_var = VariantInfo {
-                available: true,
-                cs: Some(cs),
-                gfx: Some(gfx),
-                max_prims: conv.meta.fallback.max_prims,
-                max_verts: conv.meta.fallback.max_verts,
-                vertex_bytes: conv.meta.fallback.vertex_bytes,
-                max_groups: conv.meta.fallback.max_groups,
-                idx_region: conv.meta.fallback.idx_region,
-                compacted: false,
-                index_r16: false,
             };
+            if let Err(hr) = &gfx_res {
+                // SAFETY: `dev` is live.
+                if unsafe { is_device_removed_hr(dev, *hr) } {
+                    prof.pipe_lib_us += elapsed_us(t_fb, prof.mark());
+                    prof.emit();
+                    return *hr;
+                }
+            }
+            if let (Ok(cs), Ok(gfx)) = (cs_res, gfx_res) {
+                fb_var = VariantInfo {
+                    available: true,
+                    cs: Some(cs),
+                    gfx: Some(gfx),
+                    max_prims: conv.meta.fallback.max_prims,
+                    max_verts: conv.meta.fallback.max_verts,
+                    vertex_bytes: conv.meta.fallback.vertex_bytes,
+                    max_groups: conv.meta.fallback.max_groups,
+                    idx_region: conv.meta.fallback.idx_region,
+                    compacted: false,
+                    index_r16: false,
+                };
+            }
         }
     }
 
@@ -5203,7 +5605,7 @@ pub unsafe fn handle_dispatch_mesh(
                                                 D3D12_HEAP_TYPE_DEFAULT,
                                                 alloc_bytes,
                                                 D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
-                                                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                                                D3D12_RESOURCE_STATE_COMMON,
                                                 &mut raw_ib,
                                             )
                                         };
@@ -5299,8 +5701,16 @@ pub unsafe fn handle_dispatch_mesh(
                                         let mut pending_rb: Option<TopoRbHandle> = None;
                                         set_emu_active(&mut s, true);
 
-                                        // SAFETY: `cl` is live; `ops` are unhooked originals.
+                                        // SAFETY: `cl` is live; `ops` are unhooked originals; the
+                                        // freshly created `ib_res` starts in COMMON and is
+                                        // transitioned to UNORDERED_ACCESS before any UAV use.
                                         unsafe {
+                                            let tb_ib_init = make_transition(
+                                                ib_res_ptr,
+                                                D3D12_RESOURCE_STATE_COMMON,
+                                                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                                            );
+                                            resource_barrier(cl, 1, &tb_ib_init);
                                             set_cmp_rs(cl, e.compute_rs as *mut c_void);
                                             bind_root_args(
                                                 cl,

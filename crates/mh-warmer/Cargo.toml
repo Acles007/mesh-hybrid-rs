@@ -19,3 +19,6 @@ mh-dxil.workspace = true
 mh-d3d12-raw.workspace = true
 rayon.workspace = true
 windows-sys.workspace = true
+
+[dev-dependencies]
+mh-emu.workspace = true

@@ -22,12 +22,12 @@ use mh_d3d12_raw::guids::{
     IID_ID3D10_DEVICE, IID_ID3D11_DEVICE, IID_ID3D12_DEVICE1, IID_ID3D12_PIPELINE_LIBRARY1,
     IID_IDXGI_ADAPTER1, IID_IDXGI_FACTORY4,
 };
-use mh_d3d12_raw::types::{DxgiAdapterDesc, Luid};
+use mh_d3d12_raw::types::{DxgiAdapterDesc, Luid, E_FAIL};
 use mh_d3d12_raw::vtables::{
     ID3D12Device, ID3D12Device1, ID3D12PipelineLibrary1, ID3D12PipelineState, ID3D12RootSignature,
     IDXGIAdapter, IDXGIAdapter1, IDXGIFactory4,
 };
-use mh_d3d12_raw::{ComPtr, DxcSession, RealDxgi};
+use mh_d3d12_raw::{ComPtr, DxcSession, RealDxgi, HRESULT};
 use mh_dxil::convert_as::convert_as_from_dxbc;
 use mh_dxil::convert_ms::{
     convert_ms_from_dxbc, convert_ms_to_vs_from_dxbc, gen_vs, ConvertMsOptions,
@@ -221,6 +221,174 @@ pub fn capture_log(level: &str, msg: &str) {
     emit_capture_line(&format!(r#"{{"type":"log","level":"{esc_lvl}","msg":"{esc_msg}"}}"#));
 }
 
+// ---------------------------------------------------------------------------
+// Hotfix v0.10.5 (Bloque 1): driver PSO failure diagnostics
+// Ported 1:1 from `refs/mesh-hybrid-cpp/src/proxy/emu.cpp` (`HrSymbolicName`,
+// `RemovedReasonName`, `RemovedReasonField`, `IsDeviceRemovedHr`,
+// `LogDriverPsoFailure`).
+// ---------------------------------------------------------------------------
+
+const DXGI_ERROR_INVALID_CALL: u32 = 0x887A_0001;
+const DXGI_ERROR_NOT_FOUND: u32 = 0x887A_0002;
+const DXGI_ERROR_UNSUPPORTED: u32 = 0x887A_0004;
+const DXGI_ERROR_DEVICE_REMOVED: u32 = 0x887A_0005;
+const DXGI_ERROR_DEVICE_HUNG: u32 = 0x887A_0006;
+const DXGI_ERROR_DEVICE_RESET: u32 = 0x887A_0007;
+const DXGI_ERROR_DRIVER_INTERNAL_ERROR: u32 = 0x887A_0020;
+const D3D12_ERROR_ADAPTER_NOT_FOUND: u32 = 0x887E_0001;
+const D3D12_ERROR_DRIVER_VERSION_MISMATCH: u32 = 0x887E_0002;
+const E_INVALIDARG_U32: u32 = 0x8007_0057;
+const E_OUTOFMEMORY_U32: u32 = 0x8007_000E;
+const E_NOINTERFACE_U32: u32 = 0x8000_4002;
+const E_FAIL_U32: u32 = 0x8000_4005;
+
+/// Symbolic name for common DXGI/D3D12 `HRESULT` values in diagnostics.
+pub fn hr_symbolic_name(hr: HRESULT) -> &'static str {
+    match hr as u32 {
+        DXGI_ERROR_DEVICE_REMOVED => "DXGI_ERROR_DEVICE_REMOVED",
+        DXGI_ERROR_DEVICE_HUNG => "DXGI_ERROR_DEVICE_HUNG",
+        DXGI_ERROR_DEVICE_RESET => "DXGI_ERROR_DEVICE_RESET",
+        DXGI_ERROR_DRIVER_INTERNAL_ERROR => "DXGI_ERROR_DRIVER_INTERNAL_ERROR",
+        DXGI_ERROR_INVALID_CALL => "DXGI_ERROR_INVALID_CALL",
+        DXGI_ERROR_UNSUPPORTED => "DXGI_ERROR_UNSUPPORTED",
+        DXGI_ERROR_NOT_FOUND => "DXGI_ERROR_NOT_FOUND",
+        E_INVALIDARG_U32 => "E_INVALIDARG",
+        E_OUTOFMEMORY_U32 => "E_OUTOFMEMORY",
+        E_NOINTERFACE_U32 => "E_NOINTERFACE",
+        E_FAIL_U32 => "E_FAIL",
+        D3D12_ERROR_ADAPTER_NOT_FOUND => "D3D12_ERROR_ADAPTER_NOT_FOUND",
+        D3D12_ERROR_DRIVER_VERSION_MISMATCH => "D3D12_ERROR_DRIVER_VERSION_MISMATCH",
+        _ => "UNKNOWN",
+    }
+}
+
+/// Symbolic name for `GetDeviceRemovedReason()` values.
+pub fn removed_reason_name(r: HRESULT) -> &'static str {
+    if r == 0 {
+        return "S_OK";
+    }
+    match r as u32 {
+        DXGI_ERROR_DEVICE_HUNG => "DXGI_ERROR_DEVICE_HUNG",
+        DXGI_ERROR_DEVICE_REMOVED => "DXGI_ERROR_DEVICE_REMOVED",
+        DXGI_ERROR_DEVICE_RESET => "DXGI_ERROR_DEVICE_RESET",
+        DXGI_ERROR_DRIVER_INTERNAL_ERROR => "DXGI_ERROR_DRIVER_INTERNAL_ERROR",
+        DXGI_ERROR_INVALID_CALL => "DXGI_ERROR_INVALID_CALL",
+        E_OUTOFMEMORY_U32 => "E_OUTOFMEMORY",
+        E_INVALIDARG_U32 => "E_INVALIDARG",
+        _ => "UNKNOWN",
+    }
+}
+
+/// Queries `ID3D12Device::GetDeviceRemovedReason`.
+///
+/// `mh-d3d12-raw` types vtable slot 37 as `OpaqueSlot` because it returns
+/// `HRESULT`; this transmutes the slot to the exact MSVC x64 signature.
+///
+/// # Safety
+/// `dev` must be null or a valid live `ID3D12Device*`.
+pub unsafe fn query_device_removed_reason(dev: *mut ID3D12Device) -> Option<HRESULT> {
+    if dev.is_null() {
+        return None;
+    }
+    // SAFETY: `dev` is a live COM object whose vtable is `ID3D12DeviceVtbl`;
+    // slot 37 is `GetDeviceRemovedReason` (`HRESULT (ID3D12Device*)`).
+    let slot = unsafe { (*(*dev).vtbl).get_device_removed_reason };
+    // SAFETY: the slot's real ABI is `unsafe extern "system" fn(*mut ID3D12Device) -> HRESULT`
+    // (MSVC x64 this-pointer in RCX, HRESULT in EAX); `OpaqueSlot` omits the return value.
+    let f: unsafe extern "system" fn(*mut ID3D12Device) -> HRESULT =
+        unsafe { core::mem::transmute(slot) };
+    // SAFETY: `dev` is live per caller contract.
+    Some(unsafe { f(dev) })
+}
+
+/// `true` if `hr == DXGI_ERROR_DEVICE_REMOVED` or `GetDeviceRemovedReason()`
+/// fails (device fully removed).
+///
+/// # Safety
+/// `dev` must be null or a valid live `ID3D12Device*`.
+pub unsafe fn is_device_removed_hr(dev: *mut ID3D12Device, hr: HRESULT) -> bool {
+    if hr as u32 == DXGI_ERROR_DEVICE_REMOVED {
+        return true;
+    }
+    if dev.is_null() {
+        return false;
+    }
+    // SAFETY: `dev` is live per caller contract.
+    if let Some(rr) = unsafe { query_device_removed_reason(dev) } {
+        if rr < 0 {
+            return true;
+        }
+    }
+    false
+}
+
+/// Returns the ` removed_reason=...` diagnostic field (with leading space)
+/// and whether the device is removed (`GetDeviceRemovedReason()` failed).
+///
+/// # Safety
+/// `dev` must be null or a valid live `ID3D12Device*`.
+pub unsafe fn removed_reason_field(dev: *mut ID3D12Device) -> (String, bool) {
+    if dev.is_null() {
+        return (" removed_reason=unavailable".to_string(), false);
+    }
+    // SAFETY: `dev` is live per caller contract.
+    let Some(rr) = (unsafe { query_device_removed_reason(dev) }) else {
+        return (" removed_reason=unavailable".to_string(), false);
+    };
+    if rr >= 0 {
+        return (" removed_reason=none".to_string(), false);
+    }
+    (
+        format!(
+            " removed_reason=0x{:08x} ({})",
+            rr as u32,
+            removed_reason_name(rr)
+        ),
+        true,
+    )
+}
+
+/// Emits the unified `driver_pso_failure` diagnostic (`error` when the device
+/// is removed, `warn` otherwise).
+///
+/// # Safety
+/// `dev` must be null or a valid live `ID3D12Device*`.
+pub unsafe fn log_driver_pso_failure(
+    stage: &str,
+    source: &str,
+    hr: HRESULT,
+    dev: *mut ID3D12Device,
+    layout_opt: Option<u64>,
+) {
+    // SAFETY: `dev` is live per caller contract.
+    let (rr_field, removed) = unsafe { removed_reason_field(dev) };
+    let mut msg = format!(
+        "emu: driver_pso_failure stage={} source={} hr=0x{:08x} ({}){}",
+        if stage.is_empty() { "unknown" } else { stage },
+        if source.is_empty() { "unknown" } else { source },
+        hr as u32,
+        hr_symbolic_name(hr),
+        rr_field,
+    );
+    if let Some(lh) = layout_opt {
+        msg.push_str(&format!(" layout={lh:016x}"));
+    }
+    let device_removed = removed || hr as u32 == DXGI_ERROR_DEVICE_REMOVED;
+    capture_log(if device_removed { "error" } else { "warn" }, &msg);
+}
+
+/// Canonical stage name matching `PsoStageName` in `emu.cpp`.
+pub fn pso_stage_name(stage: PsoStage) -> &'static str {
+    match stage {
+        PsoStage::CsFast => "cs_fast",
+        PsoStage::CsFallback => "cs_fallback",
+        PsoStage::GfxFast => "gfx_fast",
+        PsoStage::GfxFallback => "gfx_fallback",
+        PsoStage::AsCs => "as_cs",
+        PsoStage::GfxTier0 => "gfx_tier0",
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn capture_pso(
     layout_hash: u64,
@@ -337,13 +505,32 @@ pub struct PsoCacheDeviceState {
     pub adapter_luid: u64,
     pub driver_version: u64,
     pub blobs: HashMap<PsoCacheKey, Vec<u8>>,
+    /// Hotfix v0.10.5 (Bloque 1): `ID3D12Device1::CreatePipelineLibrary` does
+    /// NOT copy the blob; the driver keeps the raw `pLibraryBlob` pointer for
+    /// the entire lifetime of the returned `ID3D12PipelineLibrary1`. Keep the
+    /// loaded `pipeline_lib.bin` serialized blob alive in a stable heap buffer
+    /// (`Box<[u8]>`) here and never move/reassign/modify it while `pipe_lib`
+    /// lives. Declared AFTER `pipe_lib` so field drop order releases the
+    /// library first; `Drop` also explicitly releases `pipe_lib` first.
     pub pipe_lib: Option<ComPtr<ID3D12PipelineLibrary1>>,
+    pub pipe_lib_blob: Box<[u8]>,
     pub pipe_lib_entries: u32,
     pub meta_index: Option<Arc<MetaIndexTable>>,
     pub cs_pso_cache: HashMap<(usize, u32, u32), ComPtr<ID3D12PipelineState>>,
     pub global_standin_pso: Option<ComPtr<ID3D12PipelineState>>,
     pub stand_in_blobs: HashMap<u64, Vec<u8>>,
     pub rs_cache: HashMap<u64, (ComPtr<ID3D12RootSignature>, ComPtr<ID3D12RootSignature>)>,
+}
+
+impl Drop for PsoCacheDeviceState {
+    fn drop(&mut self) {
+        // Hotfix v0.10.5 (Bloque 1): the driver holds a raw pointer into
+        // `pipe_lib_blob` for as long as `pipe_lib` is alive. Release the COM
+        // library BEFORE any field (in particular `pipe_lib_blob`) is dropped.
+        // `pipe_lib` is also declared before `pipe_lib_blob`; this explicit
+        // assignment guarantees the ordering independent of later field edits.
+        self.pipe_lib = None;
+    }
 }
 
 // SAFETY: Access to `PsoCacheDeviceState` is always serialized through its `Mutex`.
@@ -511,70 +698,134 @@ pub unsafe fn init_pso_cache_locked(dev: *mut ID3D12Device, st: &mut PsoCacheDev
     st.driver_version = dv;
 
     // 1. Try pipeline_lib.bin (MHPL v1) first.
-    if let Ok(lib_file) = PipelineLibFile::load_file(&lib_path, luid, dv, CONVERT_ABI_CURRENT) {
-        let mut dev1_raw: *mut c_void = ptr::null_mut();
-        // SAFETY: `dev` is a live `ID3D12Device`; querying `ID3D12Device1`.
-        let qhr = unsafe {
-            ((*(*dev).vtbl).base.base.query_interface)(
-                dev as *mut _,
-                &IID_ID3D12_DEVICE1,
-                &mut dev1_raw,
-            )
-        };
-        if qhr >= 0 && !dev1_raw.is_null() {
-            // SAFETY: QI succeeded for `ID3D12Device1`.
-            if let Some(dev1) = unsafe { ComPtr::from_raw(dev1_raw as *mut ID3D12Device1) } {
-                let mut pl_raw: *mut c_void = ptr::null_mut();
-                // SAFETY: `lib_file.blob` remains live during `CreatePipelineLibrary`.
-                let lhr = unsafe {
-                    ((*(*dev1.as_ptr()).vtbl).create_pipeline_library)(
-                        dev1.as_ptr(),
-                        lib_file.blob.as_ptr() as *const c_void,
-                        lib_file.blob.len(),
-                        &IID_ID3D12_PIPELINE_LIBRARY1,
-                        &mut pl_raw,
-                    )
-                };
-                if lhr >= 0 && !pl_raw.is_null() {
-                    // SAFETY: `CreatePipelineLibrary` succeeded with `IID_ID3D12_PIPELINE_LIBRARY1`.
-                    st.pipe_lib =
-                        unsafe { ComPtr::from_raw(pl_raw as *mut ID3D12PipelineLibrary1) };
-                    st.pipe_lib_entries = lib_file.entry_count;
-                    capture_log(
-                        "info",
-                        &format!(
-                            "emu: pipeline_lib cargado entries={}",
-                            lib_file.entry_count
-                        ),
-                    );
-                    if meta_index_enabled() {
-                        let mi_path = resolve_meta_index_path(&lib_path);
-                        match MetaIndexTable::load_file(&mi_path, luid, dv, CONVERT_ABI_CURRENT) {
-                            Ok(tbl) => {
-                                let count = tbl.entry_count();
-                                let blobs = tbl.blob_count();
-                                st.meta_index = Some(Arc::new(tbl));
-                                capture_log(
-                                    "info",
-                                    &format!(
-                                        "emu: meta_index cargado entries={count} blobs={blobs}"
-                                    ),
-                                );
-                            }
-                            Err(e) => {
-                                capture_log(
-                                    "warn",
-                                    &format!("emu: meta_index ignorado reason={}", e.0),
-                                );
+    match PipelineLibFile::load_file(&lib_path, luid, dv, CONVERT_ABI_CURRENT) {
+        Ok(lib_file) => {
+            let lib_entries = lib_file.entry_count;
+            let lib_blob = lib_file.blob;
+            let mut dev1_raw: *mut c_void = ptr::null_mut();
+            // SAFETY: `dev` is a live `ID3D12Device`; querying `ID3D12Device1`.
+            let qhr = unsafe {
+                ((*(*dev).vtbl).base.base.query_interface)(
+                    dev as *mut _,
+                    &IID_ID3D12_DEVICE1,
+                    &mut dev1_raw,
+                )
+            };
+            if qhr >= 0 && !dev1_raw.is_null() {
+                // SAFETY: QI succeeded for `ID3D12Device1`.
+                if let Some(dev1) = unsafe { ComPtr::from_raw(dev1_raw as *mut ID3D12Device1) } {
+                    // Hotfix v0.10.5 (Bloque 1): retain the blob in device state
+                    // BEFORE `CreatePipelineLibrary`. `Box<[u8]>` lives on the
+                    // heap with a stable address; it is never reallocated or
+                    // mutated while `st.pipe_lib` is alive.
+                    st.pipe_lib_blob = lib_blob.into_boxed_slice();
+                    let blob_ptr = st.pipe_lib_blob.as_ptr() as *const c_void;
+                    let blob_len = st.pipe_lib_blob.len();
+                    let mut pl_raw: *mut c_void = ptr::null_mut();
+                    // SAFETY: `dev1` is live; `blob_ptr`/`blob_len` point to the
+                    // retained `st.pipe_lib_blob`, which outlives any library
+                    // created here (and is released only after the library).
+                    let lhr = unsafe {
+                        ((*(*dev1.as_ptr()).vtbl).create_pipeline_library)(
+                            dev1.as_ptr(),
+                            blob_ptr,
+                            blob_len,
+                            &IID_ID3D12_PIPELINE_LIBRARY1,
+                            &mut pl_raw,
+                        )
+                    };
+                    if lhr >= 0 && !pl_raw.is_null() {
+                        // SAFETY: `CreatePipelineLibrary` succeeded with `IID_ID3D12_PIPELINE_LIBRARY1`.
+                        st.pipe_lib =
+                            unsafe { ComPtr::from_raw(pl_raw as *mut ID3D12PipelineLibrary1) };
+                        st.pipe_lib_entries = lib_entries;
+                        capture_log(
+                            "info",
+                            &format!(
+                                "emu: pipeline_lib cargado entries={} bytes={}",
+                                lib_entries,
+                                st.pipe_lib_blob.len()
+                            ),
+                        );
+                        if meta_index_enabled() {
+                            let mi_path = resolve_meta_index_path(&lib_path);
+                            match MetaIndexTable::load_file(
+                                &mi_path,
+                                luid,
+                                dv,
+                                CONVERT_ABI_CURRENT,
+                            ) {
+                                Ok(tbl) => {
+                                    let count = tbl.entry_count();
+                                    let blobs = tbl.blob_count();
+                                    st.meta_index = Some(Arc::new(tbl));
+                                    capture_log(
+                                        "info",
+                                        &format!(
+                                            "emu: meta_index cargado entries={count} blobs={blobs}"
+                                        ),
+                                    );
+                                }
+                                Err(e) => {
+                                    if e.0 != "open failed" {
+                                        capture_log(
+                                            "warn",
+                                            &format!("emu: meta_index ignorado reason={}", e.0),
+                                        );
+                                    }
+                                }
                             }
                         }
+                    } else {
+                        if !pl_raw.is_null() {
+                            // SAFETY: `CreatePipelineLibrary` may return an owning
+                            // reference even when failing; release it.
+                            drop(unsafe {
+                                ComPtr::from_raw(pl_raw as *mut ID3D12PipelineLibrary1)
+                            });
+                        }
+                        // The library was not created: clear the retained blob.
+                        st.pipe_lib_blob = Box::default();
+                        let eff_lhr = if lhr < 0 { lhr } else { E_FAIL };
+                        // SAFETY: `dev` is live.
+                        unsafe {
+                            log_driver_pso_failure(
+                                "create_pipeline_library",
+                                "pipeline_lib",
+                                eff_lhr,
+                                dev,
+                                None,
+                            );
+                        }
+                        // SAFETY: `dev` is live.
+                        let removed = unsafe { is_device_removed_hr(dev, eff_lhr) };
+                        if removed {
+                            capture_log(
+                                "warn",
+                                "emu: device removed durante CreatePipelineLibrary; pso_cache no se usa",
+                            );
+                            return;
+                        }
+                        // Recoverable (E_INVALIDARG / adapter-driver mismatch):
+                        // degrade cleanly to pso_cache.bin v2.
+                        capture_log(
+                            "info",
+                            "emu: pipeline_lib rechazado por driver; fallback a pso_cache.bin v2",
+                        );
                     }
-                } else {
-                    capture_log(
-                        "warn",
-                        &format!("emu: pso_cache rechazado pipeline_lib hr=0x{:08x}", lhr as u32),
-                    );
                 }
+            }
+        }
+        Err(e) => {
+            if e.0 != "open failed" {
+                capture_log(
+                    "info",
+                    &format!(
+                        "emu: pipeline_lib ignorado path={} err={}",
+                        lib_path.display(),
+                        e.0
+                    ),
+                );
             }
         }
     }
@@ -1173,5 +1424,121 @@ pub fn convert_or_load_bundle(req: &ConvertBundleRequest<'_>) -> TranslatedBundl
         as_cs,
         tier0_vs,
         reason: "ok".to_string(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use core::sync::atomic::{AtomicUsize, Ordering};
+    use mh_d3d12_raw::types::E_NOINTERFACE;
+    use mh_d3d12_raw::vtables::{IUnknown, IUnknownVtbl};
+    use mh_d3d12_raw::GUID;
+
+    static FAKE_RELEASES: AtomicUsize = AtomicUsize::new(0);
+
+    unsafe extern "system" fn fake_qi(
+        _this: *mut IUnknown,
+        _riid: *const GUID,
+        ppv: *mut *mut c_void,
+    ) -> HRESULT {
+        if !ppv.is_null() {
+            // SAFETY: Caller passed a writable out-pointer per COM contract.
+            unsafe {
+                *ppv = ptr::null_mut();
+            }
+        }
+        E_NOINTERFACE
+    }
+
+    unsafe extern "system" fn fake_add_ref(_this: *mut IUnknown) -> u32 {
+        1
+    }
+
+    unsafe extern "system" fn fake_release(_this: *mut IUnknown) -> u32 {
+        FAKE_RELEASES.fetch_add(1, Ordering::SeqCst);
+        0
+    }
+
+    static FAKE_PL_VTBL: IUnknownVtbl = IUnknownVtbl {
+        query_interface: fake_qi,
+        add_ref: fake_add_ref,
+        release: fake_release,
+    };
+
+    #[repr(C)]
+    struct FakePipelineLibrary {
+        vtbl: *const IUnknownVtbl,
+    }
+
+    /// Hotfix v0.10.5 (Bloque 1) invariants:
+    /// - `ID3D12Device1::CreatePipelineLibrary` retains a raw pointer to the
+    ///   serialized blob; `PsoCacheDeviceState::pipe_lib_blob` is a `Box<[u8]>`
+    ///   whose heap address must stay stable while `pipe_lib` is alive.
+    /// - `pipe_lib` is declared before `pipe_lib_blob` and the explicit `Drop`
+    ///   impl releases `pipe_lib` (`Release()`) before any field (notably the
+    ///   blob) is freed.
+    #[test]
+    fn pipe_lib_blob_address_is_stable_across_moves_and_content_preserved() {
+        let expected: Vec<u8> = (0..97u8).map(|i| i.wrapping_mul(37)).collect();
+        let blob: Box<[u8]> = expected.clone().into_boxed_slice();
+        let ptr = blob.as_ptr();
+        let mut st = PsoCacheDeviceState::default();
+        st.pipe_lib_blob = blob;
+        assert_eq!(st.pipe_lib_blob.as_ptr(), ptr);
+        assert_eq!(&*st.pipe_lib_blob, expected.as_slice());
+
+        // Moving the state into a Box must not move the heap-allocated blob.
+        let boxed = Box::new(st);
+        assert_eq!(boxed.pipe_lib_blob.as_ptr(), ptr);
+        assert_eq!(&*boxed.pipe_lib_blob, expected.as_slice());
+
+        // Moving the whole value again keeps the same address.
+        let moved = *boxed;
+        assert_eq!(moved.pipe_lib_blob.as_ptr(), ptr);
+        assert_eq!(&*moved.pipe_lib_blob, expected.as_slice());
+    }
+
+    #[test]
+    fn drop_releases_pipe_lib_before_releasing_blob() {
+        FAKE_RELEASES.store(0, Ordering::SeqCst);
+        let fake = Box::new(FakePipelineLibrary {
+            vtbl: &FAKE_PL_VTBL as *const IUnknownVtbl,
+        });
+        let fake_ptr = Box::into_raw(fake);
+        // SAFETY: `fake_ptr` is a leaked object whose first field points to a
+        // valid `IUnknownVtbl`; `ComPtr` owns exactly one reference.
+        let pl = unsafe {
+            ComPtr::from_raw(fake_ptr as *mut ID3D12PipelineLibrary1)
+        }
+        .expect("non-null fake pipeline library");
+        let mut st = PsoCacheDeviceState::default();
+        st.pipe_lib = Some(pl);
+        st.pipe_lib_blob = vec![0xAAu8; 128].into_boxed_slice();
+        assert_eq!(FAKE_RELEASES.load(Ordering::SeqCst), 0);
+        drop(st);
+        // Explicit `Drop` (and field order) must have called `Release()` once
+        // while the blob was still allocated.
+        assert_eq!(FAKE_RELEASES.load(Ordering::SeqCst), 1);
+        // SAFETY: no COM references remain; reclaim the fake allocation.
+        unsafe {
+            drop(Box::from_raw(fake_ptr));
+        }
+    }
+
+    #[test]
+    fn hr_and_removed_reason_names_cover_known_codes() {
+        assert_eq!(hr_symbolic_name(0x887A_0005u32 as i32), "DXGI_ERROR_DEVICE_REMOVED");
+        assert_eq!(hr_symbolic_name(0x8007_0057u32 as i32), "E_INVALIDARG");
+        assert_eq!(hr_symbolic_name(0x8000_4005u32 as i32), "E_FAIL");
+        assert_eq!(hr_symbolic_name(1), "UNKNOWN");
+        assert_eq!(removed_reason_name(0), "S_OK");
+        assert_eq!(
+            removed_reason_name(0x887A_0006u32 as i32),
+            "DXGI_ERROR_DEVICE_HUNG"
+        );
+        assert_eq!(removed_reason_name(1), "UNKNOWN");
+        assert_eq!(pso_stage_name(PsoStage::CsFast), "cs_fast");
+        assert_eq!(pso_stage_name(PsoStage::GfxTier0), "gfx_tier0");
     }
 }

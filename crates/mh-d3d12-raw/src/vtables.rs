@@ -427,6 +427,9 @@ pub struct ID3D12DeviceVtbl {
         riid: *const GUID,
         pp_fence: *mut *mut c_void,
     ) -> HRESULT, // 36
+    /// `HRESULT GetDeviceRemovedReason()` (caller-allocated prototype):
+    /// `unsafe extern "system" fn(*mut ID3D12Device) -> HRESULT`. Stored as
+    /// `OpaqueSlot` (slot 37), binary-compatible to transmute at call site.
     pub get_device_removed_reason: OpaqueSlot, // 37
     pub get_copyable_footprints: OpaqueSlot, // 38
     pub create_query_heap: unsafe extern "system" fn(
@@ -1119,6 +1122,7 @@ pub mod slots {
     pub const DEV_CREATE_PLACED_RESOURCE1: usize = 70; // ID3D12Device8
     pub const DEV_CREATE_COMMAND_QUEUE1: usize = 75; // ID3D12Device9
     pub const DEV_CREATE_FENCE: usize = 36;
+    pub const DEV_GET_DEVICE_REMOVED_REASON: usize = 37;
 
     // ID3D12CommandAllocator
     pub const COMMAND_ALLOCATOR_RESET: usize = 8;
@@ -1467,6 +1471,10 @@ mod tests {
         assert_eq!(
             offset_of!(ID3D12DeviceVtbl, create_fence) / PTR,
             slots::DEV_CREATE_FENCE
+        );
+        assert_eq!(
+            offset_of!(ID3D12DeviceVtbl, get_device_removed_reason) / PTR,
+            slots::DEV_GET_DEVICE_REMOVED_REASON
         );
     }
 
