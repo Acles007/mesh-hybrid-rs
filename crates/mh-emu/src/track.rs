@@ -123,6 +123,15 @@ pub struct ClState {
 
     // Dirty-tracking for lazy restore (`flush_emu_state_if_active`)
     pub emu_active: bool,
+    /// Set when emulation (or compactor) mutated compute-side driver state
+    /// (`SetComputeRootSignature`, root bindings, compute PSO) that must be
+    /// restored before the host reuses the compute pipeline without calling
+    /// `SetComputeRootSignature` again.
+    pub compute_state_dirty: bool,
+    /// Set when emulation mutated graphics-side driver state
+    /// (`SetGraphicsRootSignature`, root bindings, PSO, IB, topology) that must
+    /// be restored before the host reuses the graphics pipeline.
+    pub graphics_state_dirty: bool,
     pub emu_bound_topo_tri: bool,
     pub emu_bound_off_valid: bool,
     pub emu_bound_ib_size: u32,
@@ -186,6 +195,8 @@ impl ClState {
             emu_touched_draw_rec: false,
             state_ver: 0,
             emu_active: false,
+            compute_state_dirty: false,
+            graphics_state_dirty: false,
             emu_bound_topo_tri: false,
             emu_bound_off_valid: false,
             emu_bound_ib_size: 0,
@@ -211,8 +222,29 @@ impl ClState {
         self.state_ver = self.state_ver.wrapping_add(1);
     }
 
+    /// Marks compute-side driver state as dirty (owned by emulation).
+    #[inline]
+    pub fn mark_compute_dirty(&mut self) {
+        self.compute_state_dirty = true;
+    }
+
+    /// Marks graphics-side driver state as dirty (owned by emulation).
+    #[inline]
+    pub fn mark_graphics_dirty(&mut self) {
+        self.graphics_state_dirty = true;
+    }
+
+    /// Marks both compute and graphics driver state as dirty.
+    #[inline]
+    pub fn mark_both_dirty(&mut self) {
+        self.compute_state_dirty = true;
+        self.graphics_state_dirty = true;
+    }
+
     pub fn emu_dirty_reset(&mut self) {
         set_emu_active(self, false);
+        self.compute_state_dirty = false;
+        self.graphics_state_dirty = false;
         self.emu_bound_topo_tri = false;
         self.emu_bound_off_valid = false;
         self.emu_bound_ib_size = 0;
@@ -242,6 +274,8 @@ impl ClState {
         self.cmp.reset(0);
         self.clear_pending_dispatches();
         self.emu_dirty_reset();
+        self.compute_state_dirty = false;
+        self.graphics_state_dirty = false;
         self.enhanced_barriers_seen = false;
         self.bump();
     }
@@ -288,6 +322,13 @@ pub fn set_has_pending_dispatches(s: &mut ClState, has: bool) {
 }
 
 pub fn set_emu_active(s: &mut ClState, active: bool) {
+    if active {
+        // Safety net: any time emulation becomes active it may have changed both
+        // compute and graphics driver state, so mark both dirty. Explicit
+        // per-mutation flags refine this at each call site.
+        s.compute_state_dirty = true;
+        s.graphics_state_dirty = true;
+    }
     if s.emu_active == active {
         return;
     }
@@ -377,20 +418,67 @@ pub fn on_cmd_set_pso(cl: usize, pso: usize) {
 /// Mirrors C++ `OnCmdSetRootSignature`: in addition to resetting the bound root
 /// args, invalidates the cached auxiliary root signature/offset bindings that
 /// depend on the active root signature.
+///
+/// Also clears the corresponding emulation dirty flag (the host now owns that
+/// stage's root signature) and drops `emu_active` when neither compute nor
+/// graphics emulation state remains dirty. The proxy hooks are expected to call
+/// `prepare_new_compute_root_signature` / `prepare_new_graphics_root_signature`
+/// first so stale PSO/IB/topology are restored before the host's new root
+/// signature is forwarded.
 pub fn on_cmd_set_root_signature(cl: usize, graphics: bool, rs: usize) {
+    if crate::cache::trace_roots_enabled() {
+        let event = if graphics { "host_gfx_rs" } else { "host_cs_rs" };
+        crate::cache::trace_cl_rs_event(cl, event, graphics, rs);
+    }
     with_cl(cl, |s| {
         if graphics {
             s.gfx.reset(rs);
+            s.graphics_state_dirty = false;
             s.emu_bound_gfx_rs = 0;
             s.emu_bound_args_ver = 0;
             s.emu_bound_off_valid = false;
         } else {
             s.cmp.reset(rs);
+            s.compute_state_dirty = false;
             s.emu_bound_compute_rs = 0;
             s.emu_bound_off_valid = false;
         }
+        if !s.graphics_state_dirty && !s.compute_state_dirty {
+            set_emu_active(s, false);
+        }
         s.bump();
     });
+}
+
+/// Marks compute-side emulation state dirty for `cl` (helper for external
+/// callers/tests; no-op when the command list has no tracked state yet).
+pub fn mark_emu_compute_dirty(cl: usize) {
+    if cl == 0 {
+        return;
+    }
+    let Some(arc) = find_cl_state(cl) else {
+        return;
+    };
+    let mut guard = match arc.lock() {
+        Ok(g) => g,
+        Err(p) => p.into_inner(),
+    };
+    guard.compute_state_dirty = true;
+}
+
+/// Marks graphics-side emulation state dirty for `cl`.
+pub fn mark_emu_graphics_dirty(cl: usize) {
+    if cl == 0 {
+        return;
+    }
+    let Some(arc) = find_cl_state(cl) else {
+        return;
+    };
+    let mut guard = match arc.lock() {
+        Ok(g) => g,
+        Err(p) => p.into_inner(),
+    };
+    guard.graphics_state_dirty = true;
 }
 
 /// Marks that this command list recorded an Enhanced Barrier (`ID3D12GraphicsCommandList7`
@@ -648,6 +736,88 @@ mod tests {
         on_cl_enhanced_barrier(cl);
         arc.lock().unwrap().emu_upload_reset();
         assert!(!arc.lock().unwrap().enhanced_barriers_seen);
+        on_cmd_destroyed(cl);
+    }
+
+    #[test]
+    fn dirty_flags_transitions_via_root_signature_and_resets() {
+        let cl = 0xC105_E010usize;
+        on_cmd_reset(cl, 0);
+        let arc = get_cl_state(cl).expect("cl state");
+        {
+            let s = arc.lock().unwrap();
+            assert!(!s.compute_state_dirty);
+            assert!(!s.graphics_state_dirty);
+        }
+        // Safety net: activating emulation marks both stages dirty.
+        {
+            let mut s = arc.lock().unwrap();
+            set_emu_active(&mut s, true);
+            assert!(s.compute_state_dirty);
+            assert!(s.graphics_state_dirty);
+            assert!(s.emu_active);
+        }
+        // Marking helpers set individual flags without creating state for unknown CLs.
+        mark_emu_compute_dirty(0);
+        mark_emu_graphics_dirty(0);
+        mark_emu_compute_dirty(0xDEAD_BEEF);
+
+        // Graphics RS change clears only graphics dirty; compute still dirty.
+        on_cmd_set_root_signature(cl, true, 0xAA);
+        {
+            let s = arc.lock().unwrap();
+            assert!(!s.graphics_state_dirty);
+            assert!(s.compute_state_dirty);
+            assert!(s.emu_active, "compute dirty keeps emu_active");
+        }
+        // Compute RS change clears compute dirty; both flags are now false so
+        // emu_active must drop.
+        on_cmd_set_root_signature(cl, false, 0xBB);
+        {
+            let s = arc.lock().unwrap();
+            assert!(!s.compute_state_dirty);
+            assert!(!s.graphics_state_dirty);
+            assert!(!s.emu_active);
+        }
+        // Individual marks via free helpers are independent.
+        mark_emu_compute_dirty(cl);
+        {
+            let s = arc.lock().unwrap();
+            assert!(s.compute_state_dirty);
+            assert!(!s.graphics_state_dirty);
+        }
+        mark_emu_graphics_dirty(cl);
+        {
+            let s = arc.lock().unwrap();
+            assert!(s.compute_state_dirty);
+            assert!(s.graphics_state_dirty);
+        }
+
+        // emu_dirty_reset clears flags; full_reset/close also clear them.
+        {
+            let mut s = arc.lock().unwrap();
+            s.mark_both_dirty();
+            s.emu_dirty_reset();
+            assert!(!s.compute_state_dirty);
+            assert!(!s.graphics_state_dirty);
+        }
+        mark_emu_compute_dirty(cl);
+        mark_emu_graphics_dirty(cl);
+        on_cmd_close(cl);
+        {
+            let s = arc.lock().unwrap();
+            assert!(!s.compute_state_dirty);
+            assert!(!s.graphics_state_dirty);
+            assert!(!s.emu_active);
+        }
+        on_cmd_reset(cl, 0);
+        {
+            let mut s = arc.lock().unwrap();
+            s.mark_compute_dirty();
+            s.full_reset(0);
+            assert!(!s.compute_state_dirty);
+            assert!(!s.graphics_state_dirty);
+        }
         on_cmd_destroyed(cl);
     }
 }

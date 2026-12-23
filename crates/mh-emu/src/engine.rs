@@ -93,8 +93,8 @@ use crate::cache::{
     get_paths, get_pipeline_library_ptr, get_pso_cache_state, global_registry, hr_symbolic_name,
     init_pso_cache_locked, is_device_removed_hr, log_driver_pso_failure, lookup_cached_pso,
     lower_ps_if_needed, packed_attr_enabled, pso_stage_name, queue_shader_sidecar,
-    removed_reason_field, write_failure_json, write_gfx_state_sidecar_if_missing,
-    ConvertBundleRequest,
+    removed_reason_field, trace_cl_rs_event, trace_roots_enabled, trace_roots_event,
+    write_failure_json, write_gfx_state_sidecar_if_missing, ConvertBundleRequest,
 };
 use crate::logic::{
     analyze_command_signature, assign_upload_slot_execution, barrier_fusion_enabled_from_env,
@@ -1973,6 +1973,18 @@ fn make_uav_barrier(res: *mut c_void) -> D3D12ResourceBarrier {
     }
 }
 
+#[inline]
+fn trace_rs_event(
+    cl: *mut ID3D12GraphicsCommandList,
+    event: &str,
+    graphics: bool,
+    rs: *mut c_void,
+) {
+    if trace_roots_enabled() {
+        trace_cl_rs_event(cl as usize, event, graphics, rs as usize);
+    }
+}
+
 // SAFETY: Caller guarantees `cl` is live and every `ops` function pointer is an unhooked original.
 unsafe fn bind_root_args(
     cl: *mut ID3D12GraphicsCommandList,
@@ -1989,6 +2001,26 @@ unsafe fn bind_root_args(
             },
             None => i as u32,
         };
+        if trace_roots_enabled() && !matches!(arg, RootArg::None) {
+            let kind = match arg {
+                RootArg::Table(_) => "table",
+                RootArg::Consts(_) => "consts",
+                RootArg::Cbv(_) => "cbv",
+                RootArg::Srv(_) => "srv",
+                RootArg::Uav(_) => "uav",
+                RootArg::None => "none",
+            };
+            trace_roots_event(
+                "bind_root_arg",
+                &format!(
+                    "cl=0x{:x} graphics={} root_param={} kind={}",
+                    cl as usize,
+                    u8::from(graphics),
+                    idx,
+                    kind
+                ),
+            );
+        }
         // SAFETY: Caller guarantees `cl` is live and `ops` function pointers are unhooked originals.
         unsafe {
             match arg {
@@ -4406,6 +4438,11 @@ unsafe fn flush_pending_dispatches_locked(
         return;
     }
 
+    // Emulation is about to mutate both compute and graphics driver state.
+    set_emu_active(s, true);
+    s.compute_state_dirty = true;
+    s.graphics_state_dirty = true;
+
     // Zero-alloc fast paths for homogeneous batches (common case).
     let uniform_bs = batch.len() <= 1 || batch.iter().skip(1).all(|it| it.gfx_args_override.is_none());
     let active_bs: Vec<usize> = if uniform_bs {
@@ -4510,6 +4547,8 @@ unsafe fn flush_pending_dispatches_locked(
             let it = &batch[idx];
             if bound_cmp_rs != it.compute_rs {
                 set_cmp_rs(cl, it.compute_rs as *mut c_void);
+                s.compute_state_dirty = true;
+                trace_rs_event(cl, "emu_cs_rs", false, it.compute_rs as *mut c_void);
                 bound_cmp_rs = it.compute_rs;
                 bound_cmp_args_ver = 0;
                 bound_cmp_off_valid = false;
@@ -4585,6 +4624,8 @@ unsafe fn flush_pending_dispatches_locked(
             let rs_changed = bound_gfx_rs != it.gfx_rs;
             if rs_changed {
                 set_gfx_rs(cl, it.gfx_rs as *mut c_void);
+                s.graphics_state_dirty = true;
+                trace_rs_event(cl, "emu_gfx_rs", true, it.gfx_rs as *mut c_void);
                 bound_gfx_rs = it.gfx_rs;
                 bound_gfx_args_ver = 0;
                 bound_gfx_off_valid = false;
@@ -4813,6 +4854,282 @@ pub unsafe fn flush_emu_state_if_active(cl: *mut ID3D12GraphicsCommandList, ops:
         }
     }
     s.emu_dirty_reset();
+}
+
+/// Restores the host compute pipeline state when emulation left the compute
+/// root signature / bindings / PSO dirty.
+///
+/// Designed for `mh-proxy` wrappers around `SetComputeRoot*` (and any compute
+/// reuse that did not call `SetComputeRootSignature` first): it re-binds the
+/// tracked host compute root signature and its arguments (plus the host PSO when
+/// non-emulated), then clears the compute dirty flag. When no host root
+/// signature was tracked (`s.cmp.rs == 0`) it explicitly unbinds the emulated
+/// compute root signature with `SetComputeRootSignature(null)` so the driver
+/// never retains a truncated emulation/compactor table.
+///
+/// # Safety
+/// `cl` must be null or a valid live `ID3D12GraphicsCommandList*` and `ops`
+/// must hold unhooked originals.
+// SAFETY: Caller guarantees `cl` is live and `ops` are unhooked originals.
+pub unsafe fn restore_host_compute_state_if_dirty(
+    cl: *mut ID3D12GraphicsCommandList,
+    ops: &EmuClOps,
+) {
+    if cl.is_null() {
+        return;
+    }
+    let Some(arc) = find_cl_state(cl as usize) else {
+        return;
+    };
+    let Ok(mut s) = arc.lock() else {
+        return;
+    };
+    if !s.compute_state_dirty {
+        return;
+    }
+    let Some(set_cmp_rs) = ops.set_compute_rs else {
+        // Cannot restore without the compute root signature setter: leave the
+        // dirty flag so a later call with complete ops can still recover.
+        return;
+    };
+    if trace_roots_enabled() {
+        trace_roots_event(
+            "restore_compute",
+            &format!(
+                "cl=0x{:x} cmp_rs=0x{:x} pso=0x{:x} pso_emu={} gfx_dirty={} pending={}",
+                cl as usize,
+                s.cmp.rs,
+                s.pso,
+                is_emu_pso(s.pso as *mut c_void),
+                u8::from(s.graphics_state_dirty),
+                s.pending_dispatches.len()
+            ),
+        );
+    }
+    // SAFETY: `cl` is live and `ops` are unhooked originals per caller contract.
+    unsafe {
+        if let Some(set_pso) = ops.set_pipeline_state {
+            if s.pso != 0 && !is_emu_pso(s.pso as *mut c_void) {
+                set_pso(cl, s.pso as *mut c_void);
+            }
+        }
+        if s.cmp.rs != 0 {
+            set_cmp_rs(cl, s.cmp.rs as *mut c_void);
+            bind_root_args(cl, ops, &s.cmp, false, None);
+        } else {
+            set_cmp_rs(cl, ptr::null_mut());
+        }
+    }
+    s.compute_state_dirty = false;
+    s.emu_bound_compute_rs = 0;
+    s.emu_bound_off_valid = false;
+    if !s.graphics_state_dirty && !s.compute_state_dirty && s.pending_dispatches.is_empty() {
+        set_emu_active(&mut s, false);
+    }
+}
+
+/// Restores the host graphics pipeline state (PSO, root signature + bindings,
+/// index buffer and primitive topology) when emulation left graphics state
+/// dirty.
+///
+/// # Safety
+/// `cl` must be null or a valid live `ID3D12GraphicsCommandList*` and `ops`
+/// must hold unhooked originals.
+// SAFETY: Caller guarantees `cl` is live and `ops` are unhooked originals.
+pub unsafe fn restore_host_graphics_state_if_dirty(
+    cl: *mut ID3D12GraphicsCommandList,
+    ops: &EmuClOps,
+) {
+    if cl.is_null() {
+        return;
+    }
+    let Some(arc) = find_cl_state(cl as usize) else {
+        return;
+    };
+    let Ok(mut s) = arc.lock() else {
+        return;
+    };
+    if !s.graphics_state_dirty {
+        return;
+    }
+    let (Some(set_gfx_rs), Some(set_ib), Some(set_topo)) = (
+        ops.set_graphics_rs,
+        ops.ia_set_index_buffer,
+        ops.ia_set_primitive_topology,
+    ) else {
+        return;
+    };
+    if trace_roots_enabled() {
+        trace_roots_event(
+            "restore_graphics",
+            &format!(
+                "cl=0x{:x} gfx_rs=0x{:x} pso=0x{:x} pso_emu={} topo={} has_ib={} cmp_dirty={} pending={}",
+                cl as usize,
+                s.gfx.rs,
+                s.pso,
+                is_emu_pso(s.pso as *mut c_void),
+                s.topo,
+                u8::from(s.has_ib),
+                u8::from(s.compute_state_dirty),
+                s.pending_dispatches.len()
+            ),
+        );
+    }
+    // SAFETY: `cl` is live and `ops` are unhooked originals per caller contract.
+    unsafe {
+        if let Some(set_pso) = ops.set_pipeline_state {
+            if s.pso != 0 && !is_emu_pso(s.pso as *mut c_void) {
+                set_pso(cl, s.pso as *mut c_void);
+            }
+        }
+        if s.gfx.rs != 0 {
+            set_gfx_rs(cl, s.gfx.rs as *mut c_void);
+            bind_root_args(cl, ops, &s.gfx, true, None);
+        } else {
+            set_gfx_rs(cl, ptr::null_mut());
+        }
+        if s.has_ib {
+            set_ib(cl, &s.ib);
+        } else {
+            set_ib(cl, ptr::null());
+        }
+        set_topo(cl, s.topo);
+    }
+    s.graphics_state_dirty = false;
+    s.emu_bound_gfx_rs = 0;
+    s.emu_bound_args_ver = 0;
+    s.emu_bound_off_valid = false;
+    if !s.graphics_state_dirty && !s.compute_state_dirty && s.pending_dispatches.is_empty() {
+        set_emu_active(&mut s, false);
+    }
+}
+
+/// Prepares the command list for a host `SetComputeRootSignature` call when the
+/// emulation left compute state dirty: restores only the host PSO (when it is
+/// not an emulated stand-in), clears emulation tracking for the compute root
+/// signature and drops `emu_active` when nothing else is dirty.
+///
+/// Must be called by the proxy **before** [`crate::track::on_cmd_set_root_signature`]
+/// and before forwarding the new `SetComputeRootSignature`.
+///
+/// # Safety
+/// `cl` must be null or a valid live `ID3D12GraphicsCommandList*` and `ops`
+/// must hold unhooked originals.
+// SAFETY: Caller guarantees `cl` is live and `ops` are unhooked originals.
+pub unsafe fn prepare_new_compute_root_signature(
+    cl: *mut ID3D12GraphicsCommandList,
+    ops: &EmuClOps,
+) {
+    if cl.is_null() {
+        return;
+    }
+    let Some(arc) = find_cl_state(cl as usize) else {
+        return;
+    };
+    let Ok(mut s) = arc.lock() else {
+        return;
+    };
+    if !s.compute_state_dirty {
+        return;
+    }
+    if trace_roots_enabled() {
+        trace_roots_event(
+            "prepare_new_cs_rs",
+            &format!(
+                "cl=0x{:x} pso=0x{:x} pso_emu={} gfx_dirty={} pending={}",
+                cl as usize,
+                s.pso,
+                is_emu_pso(s.pso as *mut c_void),
+                u8::from(s.graphics_state_dirty),
+                s.pending_dispatches.len()
+            ),
+        );
+    }
+    if let Some(set_pso) = ops.set_pipeline_state {
+        if s.pso != 0 && !is_emu_pso(s.pso as *mut c_void) {
+            // SAFETY: `cl` is live and `set_pso` is an unhooked original.
+            unsafe { set_pso(cl, s.pso as *mut c_void) };
+        }
+    }
+    s.compute_state_dirty = false;
+    s.emu_bound_compute_rs = 0;
+    s.emu_bound_off_valid = false;
+    if !s.graphics_state_dirty && !s.compute_state_dirty && s.pending_dispatches.is_empty() {
+        set_emu_active(&mut s, false);
+    }
+}
+
+/// Prepares the command list for a host `SetGraphicsRootSignature` call when
+/// the emulation left graphics state dirty: restores only the host PSO (when
+/// not emulated), index buffer and primitive topology; the host is about to
+/// bind a new graphics root signature so no old root bindings are replayed.
+///
+/// Must be called by the proxy **before** [`crate::track::on_cmd_set_root_signature`]
+/// with `graphics = true` and before forwarding the new `SetGraphicsRootSignature`.
+///
+/// # Safety
+/// `cl` must be null or a valid live `ID3D12GraphicsCommandList*` and `ops`
+/// must hold unhooked originals.
+// SAFETY: Caller guarantees `cl` is live and `ops` are unhooked originals.
+pub unsafe fn prepare_new_graphics_root_signature(
+    cl: *mut ID3D12GraphicsCommandList,
+    ops: &EmuClOps,
+) {
+    if cl.is_null() {
+        return;
+    }
+    let Some(arc) = find_cl_state(cl as usize) else {
+        return;
+    };
+    let Ok(mut s) = arc.lock() else {
+        return;
+    };
+    if !s.graphics_state_dirty {
+        return;
+    }
+    let (Some(set_ib), Some(set_topo)) = (
+        ops.ia_set_index_buffer,
+        ops.ia_set_primitive_topology,
+    ) else {
+        return;
+    };
+    if trace_roots_enabled() {
+        trace_roots_event(
+            "prepare_new_gfx_rs",
+            &format!(
+                "cl=0x{:x} pso=0x{:x} pso_emu={} topo={} has_ib={} cmp_dirty={} pending={}",
+                cl as usize,
+                s.pso,
+                is_emu_pso(s.pso as *mut c_void),
+                s.topo,
+                u8::from(s.has_ib),
+                u8::from(s.compute_state_dirty),
+                s.pending_dispatches.len()
+            ),
+        );
+    }
+    if let Some(set_pso) = ops.set_pipeline_state {
+        if s.pso != 0 && !is_emu_pso(s.pso as *mut c_void) {
+            // SAFETY: `cl` is live and `set_pso` is an unhooked original.
+            unsafe { set_pso(cl, s.pso as *mut c_void) };
+        }
+    }
+    // SAFETY: `cl` is live and the ops are unhooked originals.
+    unsafe {
+        if s.has_ib {
+            set_ib(cl, &s.ib);
+        } else {
+            set_ib(cl, ptr::null());
+        }
+        set_topo(cl, s.topo);
+    }
+    s.graphics_state_dirty = false;
+    s.emu_bound_gfx_rs = 0;
+    s.emu_bound_args_ver = 0;
+    s.emu_bound_off_valid = false;
+    if !s.graphics_state_dirty && !s.compute_state_dirty && s.pending_dispatches.is_empty() {
+        set_emu_active(&mut s, false);
+    }
 }
 
 fn cleanup_emu_cl_unsubmitted(cl: *mut c_void) {
@@ -5437,10 +5754,13 @@ pub unsafe fn handle_dispatch_mesh(
                             off_va = d.upload_va + u64::from(slot_id) * UPLOAD_SLOT_BYTES;
                         }
                         set_emu_active(&mut s, true);
+                        s.compute_state_dirty = true;
+                        s.graphics_state_dirty = true;
                         // SAFETY: `cl` is live and all `ops` are unhooked originals.
                         unsafe {
                             if need_rs_args {
                                 set_cmp_rs(cl, e.compute_rs as *mut c_void);
+                                trace_rs_event(cl, "emu_cs_rs", false, e.compute_rs as *mut c_void);
                                 bind_root_args(
                                     cl,
                                     ops,
@@ -5449,6 +5769,7 @@ pub unsafe fn handle_dispatch_mesh(
                                     Some(&*e.compute_param_map),
                                 );
                                 set_gfx_rs(cl, e.gfx_rs as *mut c_void);
+                                trace_rs_event(cl, "emu_gfx_rs", true, e.gfx_rs as *mut c_void);
                                 bind_root_args(
                                     cl,
                                     ops,
@@ -5722,10 +6043,12 @@ pub unsafe fn handle_dispatch_mesh(
                                             || !s.emu_bound_off_valid
                                             || s.emu_bound_off != off;
                                         set_emu_active(&mut s, true);
+                                        s.graphics_state_dirty = true;
                                         // SAFETY: `cl` is live; `ops` are unhooked originals; `entry.ib_res` is in INDEX_BUFFER state.
                                         unsafe {
                                             if need_gfx_rs {
                                                 set_gfx_rs(cl, e.gfx_rs as *mut c_void);
+                                                trace_rs_event(cl, "emu_gfx_rs", true, e.gfx_rs as *mut c_void);
                                                 s.emu_bound_gfx_rs = e.gfx_rs as usize;
                                                 set_gfx_srv(cl, e.emu_args_gfx as u32, dims_va);
                                             } else if need_off {
@@ -5936,6 +6259,8 @@ pub unsafe fn handle_dispatch_mesh(
                                         let mut resolved_cnt: Option<u32> = None;
                                         let mut pending_rb: Option<TopoRbHandle> = None;
                                         set_emu_active(&mut s, true);
+                                        s.compute_state_dirty = true;
+                                        s.graphics_state_dirty = true;
 
                                         // SAFETY: `cl` is live; `ops` are unhooked originals; the
                                         // freshly created `ib_res` starts in COMMON and is
@@ -5948,6 +6273,7 @@ pub unsafe fn handle_dispatch_mesh(
                                             );
                                             resource_barrier(cl, 1, &tb_ib_init);
                                             set_cmp_rs(cl, e.compute_rs as *mut c_void);
+                                            trace_rs_event(cl, "emu_cs_rs", false, e.compute_rs as *mut c_void);
                                             bind_root_args(
                                                 cl,
                                                 ops,
@@ -6047,6 +6373,7 @@ pub unsafe fn handle_dispatch_mesh(
                                                     blocks_off as u32,
                                                 ];
                                                 set_cmp_rs(cl, comp_rs);
+                                                trace_rs_event(cl, "compactor_rs", false, comp_rs);
                                                 set_cmp_consts(
                                                     cl,
                                                     0,
@@ -6132,6 +6459,7 @@ pub unsafe fn handle_dispatch_mesh(
 
                                             // Graphics draw on MISS frame.
                                             set_gfx_rs(cl, e.gfx_rs as *mut c_void);
+                                            trace_rs_event(cl, "emu_gfx_rs", true, e.gfx_rs as *mut c_void);
                                             bind_root_args(
                                                 cl,
                                                 ops,
@@ -6453,6 +6781,8 @@ pub unsafe fn handle_dispatch_mesh(
                         is_fast,
                     });
                     set_emu_active(&mut s, true);
+                    s.compute_state_dirty = true;
+                    s.graphics_state_dirty = true;
                     set_has_pending_dispatches(&mut s, true);
                     ox += cx;
                 }
@@ -6493,10 +6823,13 @@ pub unsafe fn handle_dispatch_mesh(
         || s.emu_bound_ib_fmt != ib_fmt;
 
     set_emu_active(&mut s, true);
+    s.compute_state_dirty = true;
+    s.graphics_state_dirty = true;
     // SAFETY: `cl` is live and all `ops` are unhooked originals.
     unsafe {
         if need_compute_rs {
             set_cmp_rs(cl, e.compute_rs as *mut c_void);
+            trace_rs_event(cl, "emu_cs_rs", false, e.compute_rs as *mut c_void);
             s.emu_bound_compute_rs = e.compute_rs as usize;
             s.emu_bound_off_valid = false;
         }
@@ -6508,6 +6841,7 @@ pub unsafe fn handle_dispatch_mesh(
         }
         if need_gfx_rs {
             set_gfx_rs(cl, e.gfx_rs as *mut c_void);
+            trace_rs_event(cl, "emu_gfx_rs", true, e.gfx_rs as *mut c_void);
             s.emu_bound_gfx_rs = e.gfx_rs as usize;
             s.emu_bound_off_valid = false;
         }
@@ -7985,6 +8319,7 @@ unsafe fn handle_execute_indirect_mesh_inner(
     // GPU-side count normalization pre-pass
     if !count_buf.is_null() {
         set_emu_active(&mut s, true);
+        s.compute_state_dirty = true;
         s.emu_bound_compute_rs = 0;
         s.emu_bound_args_ver = 0;
         s.emu_bound_off_valid = false;
@@ -8024,6 +8359,12 @@ unsafe fn handle_execute_indirect_mesh_inner(
                 resource_barrier(cl, 1, &ub);
             }
             set_cmp_rs(cl, d.count_prep_rs.as_ref().unwrap().as_ptr() as *mut c_void);
+            trace_rs_event(
+                cl,
+                "emu_cs_rs",
+                false,
+                d.count_prep_rs.as_ref().unwrap().as_ptr() as *mut c_void,
+            );
             set_pso(cl, d.count_prep_pso.as_ref().unwrap().as_ptr() as *mut c_void);
             s.emu_bound_gfx_pso = d.count_prep_pso.as_ref().unwrap().as_ptr() as usize;
             set_cmp_srv(cl, 1, args_va0 + args_off);
@@ -8122,10 +8463,13 @@ unsafe fn handle_execute_indirect_mesh_inner(
         || s.emu_bound_ib_fmt != ib_fmt;
 
     set_emu_active(&mut s, true);
+    s.compute_state_dirty = true;
+    s.graphics_state_dirty = true;
     // SAFETY: `cl` is live and all `ops` are unhooked originals.
     unsafe {
         if need_compute_rs {
             set_cmp_rs(cl, e.compute_rs as *mut c_void);
+            trace_rs_event(cl, "emu_cs_rs", false, e.compute_rs as *mut c_void);
             s.emu_bound_compute_rs = e.compute_rs as usize;
             s.emu_bound_off_valid = false;
         }
@@ -8137,6 +8481,7 @@ unsafe fn handle_execute_indirect_mesh_inner(
         }
         if need_gfx_rs {
             set_gfx_rs(cl, e.gfx_rs as *mut c_void);
+            trace_rs_event(cl, "emu_gfx_rs", true, e.gfx_rs as *mut c_void);
             s.emu_bound_gfx_rs = e.gfx_rs as usize;
             s.emu_bound_off_valid = false;
         }
@@ -9120,5 +9465,375 @@ mod tests {
         }];
         assert!(call(&mut map, dev, game_sig, &pref, rs, D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH, 12).is_null());
         assert_eq!(CREATE_SIG_CALLS.load(Ordering::SeqCst), 1);
+    }
+
+    // -----------------------------------------------------------------------
+    // Hotfix v0.10.7: host root signature / state restore unit tests (no GPU)
+    // -----------------------------------------------------------------------
+
+    static RESTORE_TEST_LOCK: Mutex<()> = Mutex::new(());
+    static RESTORE_LOG: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+    fn rec_push(s: String) {
+        RESTORE_LOG
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .push(s);
+    }
+
+    fn rec_take() -> Vec<String> {
+        let mut g = RESTORE_LOG.lock().unwrap_or_else(|p| p.into_inner());
+        core::mem::take(&mut *g)
+    }
+
+    unsafe extern "system" fn rec_set_pso(_: *mut ID3D12GraphicsCommandList, pso: *mut c_void) {
+        rec_push(format!("pso:0x{:x}", pso as usize));
+    }
+    unsafe extern "system" fn rec_cmp_rs(_: *mut ID3D12GraphicsCommandList, rs: *mut c_void) {
+        rec_push(format!("cmp_rs:0x{:x}", rs as usize));
+    }
+    unsafe extern "system" fn rec_gfx_rs(_: *mut ID3D12GraphicsCommandList, rs: *mut c_void) {
+        rec_push(format!("gfx_rs:0x{:x}", rs as usize));
+    }
+    unsafe extern "system" fn rec_cmp_table(
+        _: *mut ID3D12GraphicsCommandList,
+        idx: u32,
+        h: D3D12GpuDescriptorHandle,
+    ) {
+        rec_push(format!("cmp_table:{idx}:0x{:x}", h.ptr));
+    }
+    unsafe extern "system" fn rec_gfx_table(
+        _: *mut ID3D12GraphicsCommandList,
+        idx: u32,
+        h: D3D12GpuDescriptorHandle,
+    ) {
+        rec_push(format!("gfx_table:{idx}:0x{:x}", h.ptr));
+    }
+    unsafe extern "system" fn rec_cmp_consts(
+        _: *mut ID3D12GraphicsCommandList,
+        idx: u32,
+        num: u32,
+        _: *const c_void,
+        _: u32,
+    ) {
+        rec_push(format!("cmp_consts:{idx}:{num}"));
+    }
+    unsafe extern "system" fn rec_gfx_consts(
+        _: *mut ID3D12GraphicsCommandList,
+        idx: u32,
+        num: u32,
+        _: *const c_void,
+        _: u32,
+    ) {
+        rec_push(format!("gfx_consts:{idx}:{num}"));
+    }
+    unsafe extern "system" fn rec_cmp_cbv(
+        _: *mut ID3D12GraphicsCommandList,
+        idx: u32,
+        va: u64,
+    ) {
+        rec_push(format!("cmp_cbv:{idx}:0x{va:x}"));
+    }
+    unsafe extern "system" fn rec_gfx_cbv(
+        _: *mut ID3D12GraphicsCommandList,
+        idx: u32,
+        va: u64,
+    ) {
+        rec_push(format!("gfx_cbv:{idx}:0x{va:x}"));
+    }
+    unsafe extern "system" fn rec_set_ib(
+        _: *mut ID3D12GraphicsCommandList,
+        view: *const D3D12IndexBufferView,
+    ) {
+        if view.is_null() {
+            rec_push("ib:null".to_string());
+        } else {
+            // SAFETY: non-null `view` is readable per ops contract.
+            let v = unsafe { *view };
+            rec_push(format!("ib:0x{:x}", v.buffer_location));
+        }
+    }
+    unsafe extern "system" fn rec_set_topo(_: *mut ID3D12GraphicsCommandList, topo: u32) {
+        rec_push(format!("topo:{topo}"));
+    }
+
+    fn recording_restore_ops() -> EmuClOps {
+        EmuClOps {
+            set_pipeline_state: Some(rec_set_pso),
+            set_compute_rs: Some(rec_cmp_rs),
+            set_graphics_rs: Some(rec_gfx_rs),
+            set_compute_table: Some(rec_cmp_table),
+            set_graphics_table: Some(rec_gfx_table),
+            set_compute_consts: Some(rec_cmp_consts),
+            set_graphics_consts: Some(rec_gfx_consts),
+            set_compute_cbv: Some(rec_cmp_cbv),
+            set_graphics_cbv: Some(rec_gfx_cbv),
+            ia_set_index_buffer: Some(rec_set_ib),
+            ia_set_primitive_topology: Some(rec_set_topo),
+            ..Default::default()
+        }
+    }
+
+    fn cl_ptr(addr: usize) -> *mut ID3D12GraphicsCommandList {
+        addr as *mut ID3D12GraphicsCommandList
+    }
+
+    #[test]
+    fn set_emu_active_safety_net_marks_both_dirty() {
+        let mut s = ClState::new();
+        assert!(!s.compute_state_dirty && !s.graphics_state_dirty);
+        set_emu_active(&mut s, true);
+        assert!(s.emu_active);
+        assert!(s.compute_state_dirty);
+        assert!(s.graphics_state_dirty);
+        set_emu_active(&mut s, false);
+        assert!(!s.emu_active);
+    }
+
+    #[test]
+    fn restore_host_compute_state_order_flags_and_noop() {
+        let _g = RESTORE_TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        let cl_addr = 0xFEED_1001usize;
+        let cl = cl_ptr(cl_addr);
+        let ops = recording_restore_ops();
+        crate::track::on_cmd_destroyed(cl_addr);
+        let _ = rec_take();
+
+        // Not dirty -> absolute no-op.
+        // SAFETY: null/valid cl + fake ops; no dirty state means no calls.
+        unsafe { restore_host_compute_state_if_dirty(cl, &ops) };
+        // SAFETY: null cl is explicitly accepted.
+        unsafe { restore_host_compute_state_if_dirty(ptr::null_mut(), &ops) };
+        assert!(rec_take().is_empty());
+
+        crate::track::on_cmd_reset(cl_addr, 0);
+        {
+            let arc = crate::track::find_cl_state(cl_addr).unwrap();
+            let mut s = arc.lock().unwrap();
+            s.pso = 0xABCD;
+            s.cmp.rs = 0x1234;
+            s.cmp.args = vec![
+                RootArg::Table(0x55),
+                RootArg::Consts(vec![7, 8]),
+                RootArg::Cbv(0x7777),
+            ];
+            s.emu_bound_compute_rs = 0x9999;
+            s.emu_bound_off_valid = true;
+            set_emu_active(&mut s, true);
+            s.graphics_state_dirty = false; // only compute dirty for this transition
+        }
+        // SAFETY: fake cl address only used as map key; ops are test stubs.
+        unsafe { restore_host_compute_state_if_dirty(cl, &ops) };
+        assert_eq!(
+            rec_take(),
+            vec![
+                "pso:0xabcd",
+                "cmp_rs:0x1234",
+                "cmp_table:0:0x55",
+                "cmp_consts:1:2",
+                "cmp_cbv:2:0x7777"
+            ]
+        );
+        {
+            let arc = crate::track::find_cl_state(cl_addr).unwrap();
+            let s = arc.lock().unwrap();
+            assert!(!s.compute_state_dirty);
+            assert_eq!(s.emu_bound_compute_rs, 0);
+            assert!(!s.emu_bound_off_valid);
+            assert!(!s.emu_active, "both stages clean -> emu_active drops");
+        }
+        // Second call is a no-op.
+        // SAFETY: fake cl + test stubs; state is clean.
+        unsafe { restore_host_compute_state_if_dirty(cl, &ops) };
+        assert!(rec_take().is_empty());
+
+        // Null host compute RS -> explicit unbind of emulated/compactor RS.
+        {
+            let arc = crate::track::find_cl_state(cl_addr).unwrap();
+            let mut s = arc.lock().unwrap();
+            s.pso = 0;
+            s.cmp.rs = 0;
+            s.compute_state_dirty = true;
+            s.graphics_state_dirty = false;
+            set_emu_active(&mut s, true);
+            s.graphics_state_dirty = false;
+        }
+        // SAFETY: fake cl + test stubs.
+        unsafe { restore_host_compute_state_if_dirty(cl, &ops) };
+        assert_eq!(rec_take(), vec!["cmp_rs:0x0"]);
+
+        // Missing set_compute_rs leaves dirty flag intact and touches nothing.
+        {
+            let arc = crate::track::find_cl_state(cl_addr).unwrap();
+            let mut s = arc.lock().unwrap();
+            s.compute_state_dirty = true;
+        }
+        let mut incomplete = recording_restore_ops();
+        incomplete.set_compute_rs = None;
+        // SAFETY: fake cl + test stubs; missing op returns before driver calls.
+        unsafe { restore_host_compute_state_if_dirty(cl, &incomplete) };
+        assert!(rec_take().is_empty());
+        assert!(crate::track::find_cl_state(cl_addr)
+            .unwrap()
+            .lock()
+            .unwrap()
+            .compute_state_dirty);
+        crate::track::on_cmd_destroyed(cl_addr);
+    }
+
+    #[test]
+    fn restore_host_graphics_state_order_flags_and_null_ib() {
+        let _g = RESTORE_TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        let cl_addr = 0xFEED_1002usize;
+        let cl = cl_ptr(cl_addr);
+        let ops = recording_restore_ops();
+        crate::track::on_cmd_destroyed(cl_addr);
+        let _ = rec_take();
+
+        crate::track::on_cmd_reset(cl_addr, 0);
+        {
+            let arc = crate::track::find_cl_state(cl_addr).unwrap();
+            let mut s = arc.lock().unwrap();
+            s.pso = 0xABCD;
+            s.gfx.rs = 0x4321;
+            s.gfx.args = vec![
+                RootArg::Table(0x66),
+                RootArg::Consts(vec![1, 2, 3]),
+                RootArg::Cbv(0x8888),
+            ];
+            s.topo = D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST;
+            s.has_ib = true;
+            s.ib = D3D12IndexBufferView {
+                buffer_location: 0x9999,
+                size_in_bytes: 12,
+                format: DXGI_FORMAT_R16_UINT,
+            };
+            s.emu_bound_gfx_rs = 0xAAAA;
+            s.emu_bound_args_ver = 7;
+            s.emu_bound_off_valid = true;
+            set_emu_active(&mut s, true);
+            s.compute_state_dirty = false;
+        }
+        // SAFETY: fake cl address used as map key; ops are test stubs.
+        unsafe { restore_host_graphics_state_if_dirty(cl, &ops) };
+        assert_eq!(
+            rec_take(),
+            vec![
+                "pso:0xabcd",
+                "gfx_rs:0x4321",
+                "gfx_table:0:0x66",
+                "gfx_consts:1:3",
+                "gfx_cbv:2:0x8888",
+                "ib:0x9999",
+                "topo:4"
+            ]
+        );
+        {
+            let arc = crate::track::find_cl_state(cl_addr).unwrap();
+            let s = arc.lock().unwrap();
+            assert!(!s.graphics_state_dirty);
+            assert_eq!(s.emu_bound_gfx_rs, 0);
+            assert_eq!(s.emu_bound_args_ver, 0);
+            assert!(!s.emu_bound_off_valid);
+            assert!(!s.emu_active);
+        }
+        // No-op when not dirty.
+        // SAFETY: fake cl + test stubs; state is clean.
+        unsafe { restore_host_graphics_state_if_dirty(cl, &ops) };
+        assert!(rec_take().is_empty());
+
+        // No tracked host graphics RS/IB -> explicit unbind RS + null IB.
+        {
+            let arc = crate::track::find_cl_state(cl_addr).unwrap();
+            let mut s = arc.lock().unwrap();
+            s.pso = 0;
+            s.gfx.rs = 0;
+            s.has_ib = false;
+            s.gfx.args.clear();
+            s.graphics_state_dirty = true;
+            s.compute_state_dirty = false;
+            set_emu_active(&mut s, true);
+            s.compute_state_dirty = false;
+        }
+        // SAFETY: fake cl + test stubs.
+        unsafe { restore_host_graphics_state_if_dirty(cl, &ops) };
+        assert_eq!(rec_take(), vec!["gfx_rs:0x0", "ib:null", "topo:4"]);
+        crate::track::on_cmd_destroyed(cl_addr);
+    }
+
+    #[test]
+    fn prepare_new_root_signature_restores_only_pso_and_ib_topo() {
+        let _g = RESTORE_TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        let ops = recording_restore_ops();
+        let _ = rec_take();
+
+        // Compute prepare: only PSO restored, old compute RS/args not replayed.
+        let cl_addr = 0xFEED_1003usize;
+        let cl = cl_ptr(cl_addr);
+        crate::track::on_cmd_reset(cl_addr, 0);
+        {
+            let arc = crate::track::find_cl_state(cl_addr).unwrap();
+            let mut s = arc.lock().unwrap();
+            s.pso = 0xABCD;
+            s.cmp.rs = 0x1234;
+            s.cmp.args = vec![RootArg::Table(0x55)];
+            s.emu_bound_compute_rs = 0x9999;
+            s.emu_bound_off_valid = true;
+            set_emu_active(&mut s, true);
+            s.graphics_state_dirty = false;
+        }
+        // SAFETY: fake cl + test stubs.
+        unsafe { prepare_new_compute_root_signature(cl, &ops) };
+        assert_eq!(rec_take(), vec!["pso:0xabcd"]);
+        {
+            let arc = crate::track::find_cl_state(cl_addr).unwrap();
+            let s = arc.lock().unwrap();
+            assert!(!s.compute_state_dirty);
+            assert_eq!(s.emu_bound_compute_rs, 0);
+            assert!(!s.emu_bound_off_valid);
+            assert!(!s.emu_active);
+        }
+        // Idempotent no-op once clean.
+        // SAFETY: fake cl + test stubs; state clean.
+        unsafe { prepare_new_compute_root_signature(cl, &ops) };
+        assert!(rec_take().is_empty());
+        crate::track::on_cmd_destroyed(cl_addr);
+
+        // Graphics prepare: PSO + IB + topology, no gfx RS/args replay.
+        let cl_addr = 0xFEED_1004usize;
+        let cl = cl_ptr(cl_addr);
+        crate::track::on_cmd_reset(cl_addr, 0);
+        {
+            let arc = crate::track::find_cl_state(cl_addr).unwrap();
+            let mut s = arc.lock().unwrap();
+            s.pso = 0xABCD;
+            s.gfx.rs = 0x4321;
+            s.gfx.args = vec![RootArg::Table(0x66)];
+            s.has_ib = true;
+            s.ib = D3D12IndexBufferView {
+                buffer_location: 0x9999,
+                size_in_bytes: 12,
+                format: DXGI_FORMAT_R16_UINT,
+            };
+            s.topo = D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST;
+            s.emu_bound_gfx_rs = 0xAAAA;
+            s.emu_bound_args_ver = 7;
+            s.emu_bound_off_valid = true;
+            set_emu_active(&mut s, true);
+            s.compute_state_dirty = false;
+        }
+        // SAFETY: fake cl + test stubs.
+        unsafe { prepare_new_graphics_root_signature(cl, &ops) };
+        assert_eq!(rec_take(), vec!["pso:0xabcd", "ib:0x9999", "topo:4"]);
+        {
+            let arc = crate::track::find_cl_state(cl_addr).unwrap();
+            let s = arc.lock().unwrap();
+            assert!(!s.graphics_state_dirty);
+            assert_eq!(s.emu_bound_gfx_rs, 0);
+            assert_eq!(s.emu_bound_args_ver, 0);
+            assert!(!s.emu_bound_off_valid);
+            assert!(!s.emu_active);
+        }
+        crate::track::on_cmd_destroyed(cl_addr);
     }
 }

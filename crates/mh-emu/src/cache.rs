@@ -230,6 +230,100 @@ pub fn capture_log(level: &str, msg: &str) {
 }
 
 // ---------------------------------------------------------------------------
+// Opt-in root signature / root binding tracing (hotfix v0.10.7)
+// `MESH_HYBRID_TRACE_ROOTS=1` writes `{"type":"roots_trace",...}` lines to
+// `capture.jsonl` even when `MESH_HYBRID_CAPTURE` is off. Zero cost when off:
+// a single cached `OnceLock<bool>` check before any formatting.
+// ---------------------------------------------------------------------------
+
+/// Returns `true` only when `MESH_HYBRID_TRACE_ROOTS` is `"1"` or `"true"`.
+pub fn trace_roots_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        std::env::var("MESH_HYBRID_TRACE_ROOTS")
+            .ok()
+            .is_some_and(|v| {
+                let t = v.trim();
+                t == "1" || t.eq_ignore_ascii_case("true")
+            })
+    })
+}
+
+/// Writes a preformatted JSON line to `capture.jsonl` (in `get_paths().log_dir`)
+/// when [`trace_roots_enabled`] is active, independently of
+/// `MESH_HYBRID_CAPTURE`. Serializes with [`capture_file_lock`].
+///
+/// Not reentrant: never call while already holding [`capture_file_lock`].
+pub fn trace_roots_line(line: &str) {
+    if !trace_roots_enabled() {
+        return;
+    }
+    let _g = capture_file_lock();
+    let log_dir = get_paths().log_dir;
+    if log_dir.as_os_str().is_empty() {
+        return;
+    }
+    let _ = fs::create_dir_all(&log_dir);
+    let path = log_dir.join("capture.jsonl");
+    use std::io::Write;
+    if let Ok(mut f) = fs::OpenOptions::new().create(true).append(true).open(path) {
+        let _ = writeln!(f, "{line}");
+    }
+}
+
+/// Emits one structured `roots_trace` event to `capture.jsonl`.
+/// Cost is a single cached boolean check when `MESH_HYBRID_TRACE_ROOTS` is off.
+pub fn trace_roots_event(event: &str, detail: &str) {
+    if !trace_roots_enabled() {
+        return;
+    }
+    let e = json_escape_simple(event);
+    let d = json_escape_simple(detail);
+    trace_roots_line(&format!(
+        r#"{{"type":"roots_trace","event":"{e}","detail":"{d}"}}"#
+    ));
+}
+
+/// Traces a root signature bind/restore event for command list `cl`
+/// (`event` is e.g. `host_cs_rs`, `host_gfx_rs`, `emu_cs_rs`, `compactor_rs`,
+/// `emu_gfx_rs`, `prepare_new_cs_rs`, `prepare_new_gfx_rs`).
+pub fn trace_cl_rs_event(cl: usize, event: &str, graphics: bool, rs: usize) {
+    if !trace_roots_enabled() {
+        return;
+    }
+    let detail = format!(
+        "cl=0x{cl:x} graphics={} rs=0x{rs:x}",
+        u8::from(graphics)
+    );
+    trace_roots_event(event, &detail);
+}
+
+/// Public hook for `mh-proxy` `Set*Root*` wrappers: records the root parameter
+/// index and setter kind before forwarding to the driver.
+pub fn trace_host_root_param(graphics: bool, idx: u32, kind: &str, cl: usize) {
+    if !trace_roots_enabled() {
+        return;
+    }
+    let detail = format!(
+        "cl=0x{cl:x} graphics={} root_param={idx} kind={kind}",
+        u8::from(graphics)
+    );
+    trace_roots_event("host_root_param", &detail);
+}
+
+/// Variant including a 32-bit value (constants/offset) for diagnostics.
+pub fn trace_root_param(cl: usize, graphics: bool, idx: u32, value: u32, kind: &str) {
+    if !trace_roots_enabled() {
+        return;
+    }
+    let detail = format!(
+        "cl=0x{cl:x} graphics={} root_param={idx} value=0x{value:x} kind={kind}",
+        u8::from(graphics)
+    );
+    trace_roots_event("host_root_param", &detail);
+}
+
+// ---------------------------------------------------------------------------
 // Hotfix v0.10.5 (Bloque 1): driver PSO failure diagnostics
 // Ported 1:1 from `refs/mesh-hybrid-cpp/src/proxy/emu.cpp` (`HrSymbolicName`,
 // `RemovedReasonName`, `RemovedReasonField`, `IsDeviceRemovedHr`,

@@ -41,15 +41,22 @@ pub mod scratch {
     pub const MAX_COMMAND_SIGNATURE_ARGS: u32 = 64;
 }
 
-pub use cache::{init_paths as init, queue_rs_sidecar, queue_shader_sidecar};
+pub use cache::{
+    init_paths as init, queue_rs_sidecar, queue_shader_sidecar, trace_cl_rs_event,
+    trace_host_root_param, trace_root_param, trace_roots_enabled, trace_roots_event,
+    trace_roots_line,
+};
 pub use engine::{
     flush_emu_state_if_active, flush_pending_dispatches, get_device_native16,
     handle_create_mesh_pipeline_state, handle_dispatch_mesh, handle_execute_command_lists,
     handle_execute_indirect_mesh, is_emu_pso, is_mesh_command_signature, on_cl_destroyed,
-    on_cl_reset, on_device_created, register_command_signature, set_device_native16,
-    try_handle_execute_indirect_mesh, EmuClOps, EmuDeviceOps, ExecuteIndirectOutcome,
-    PfnQueueExecuteCommandLists,
+    on_cl_reset, on_device_created, prepare_new_compute_root_signature,
+    prepare_new_graphics_root_signature, register_command_signature,
+    restore_host_compute_state_if_dirty, restore_host_graphics_state_if_dirty,
+    set_device_native16, try_handle_execute_indirect_mesh, EmuClOps, EmuDeviceOps,
+    ExecuteIndirectOutcome, PfnQueueExecuteCommandLists,
 };
+pub use track::{mark_emu_compute_dirty, mark_emu_graphics_dirty};
 pub use root_sig::{
     build_host_root_signature_blob, build_root_signature_variants,
     canonicalize_root_signature, register_root_signature, register_root_signature_ext,

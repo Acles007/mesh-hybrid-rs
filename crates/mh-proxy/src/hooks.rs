@@ -3405,6 +3405,46 @@ unsafe fn maybe_flush_pending(cl: *mut ID3D12GraphicsCommandList) {
     }
 }
 
+/// Restores tracked host pipeline state when emulation left either stage dirty.
+/// `graphics`/`compute` select which stage(s) must be restored before the host
+/// mutates or reuses the corresponding driver state.
+///
+/// # Safety
+/// `cl` must be a live hooked `ID3D12GraphicsCommandList*`.
+#[inline]
+unsafe fn restore_host_state_if_emu_active(
+    cl: *mut ID3D12GraphicsCommandList,
+    graphics: bool,
+    compute: bool,
+) {
+    if !track::any_emu_active() {
+        return;
+    }
+    // SAFETY: `cl` is a live hooked command list; `make_emu_cl_ops` resolves unhooked originals.
+    let ops = unsafe { make_emu_cl_ops(cl as *mut c_void) };
+    if compute {
+        // SAFETY: `cl` is live and `ops` holds unhooked originals.
+        unsafe { mh_emu::restore_host_compute_state_if_dirty(cl, &ops) };
+    }
+    if graphics {
+        // SAFETY: `cl` is live and `ops` holds unhooked originals.
+        unsafe { mh_emu::restore_host_graphics_state_if_dirty(cl, &ops) };
+    }
+}
+
+/// Opt-in `MESH_HYBRID_TRACE_ROOTS=1` trace for host `Set*Root*` setters.
+#[inline]
+fn trace_host_root(
+    graphics: bool,
+    idx: u32,
+    kind: &str,
+    cl: *mut ID3D12GraphicsCommandList,
+) {
+    if mh_emu::trace_roots_enabled() {
+        mh_emu::trace_host_root_param(graphics, idx, kind, cl as usize);
+    }
+}
+
 unsafe extern "system" fn hk_cl_query_interface(
     this: *mut IUnknown,
     riid: *const GUID,
@@ -3466,6 +3506,9 @@ unsafe extern "system" fn hk_cl_release(self_: *mut IUnknown) -> u32 {
 unsafe extern "system" fn hk_cl_close(self_: *mut ID3D12GraphicsCommandList) -> HRESULT {
     // SAFETY: Flush any queued Barrier Fusion dispatches before closing the CL.
     unsafe { maybe_flush_pending(self_) };
+    // SAFETY: Restore host state before Close so the driver does not retain
+    // emulated root bindings/PSO/IB/topology across the close transition.
+    unsafe { restore_host_state_if_emu_active(self_, true, true) };
     let trace = trace_cl_enabled();
     // SAFETY: `self_` is a live command list.
     let before_vt = if trace {
@@ -3619,6 +3662,8 @@ unsafe extern "system" fn hk_cl_draw_indexed_instanced(
     base_v: i32,
     start_inst: u32,
 ) {
+    // SAFETY: Flush deferred Barrier Fusion dispatches before the game's DrawIndexedInstanced.
+    unsafe { maybe_flush_pending(self_) };
     if track::any_emu_active() {
         // SAFETY: `self_` is a live hooked command list.
         let ops = unsafe { make_emu_cl_ops(self_ as *mut c_void) };
@@ -3640,6 +3685,8 @@ unsafe extern "system" fn hk_cl_dispatch(
     y: u32,
     z: u32,
 ) {
+    // SAFETY: Flush deferred Barrier Fusion dispatches before the game's Dispatch.
+    unsafe { maybe_flush_pending(self_) };
     if track::any_emu_active() {
         // SAFETY: `self_` is a live hooked command list.
         let ops = unsafe { make_emu_cl_ops(self_ as *mut c_void) };
@@ -3879,6 +3926,8 @@ unsafe extern "system" fn hk_cl_set_descriptor_heaps(
 ) {
     // SAFETY: Flush pending dispatches before descriptor heap switch.
     unsafe { maybe_flush_pending(self_) };
+    // SAFETY: Host heaps replace emulated bindings; restore host RS/PSO/IB/topology first.
+    unsafe { restore_host_state_if_emu_active(self_, true, true) };
     // SAFETY: `self_` is a live command list.
     if let Some(o) =
         unsafe { orig_fn::<FnClSetDescriptorHeaps>(&T_CL_SET_DESCRIPTOR_HEAPS, self_ as *mut _) }
@@ -4057,6 +4106,10 @@ unsafe extern "system" fn hk_cl_ia_set_primitive_topology(
     self_: *mut ID3D12GraphicsCommandList,
     topo: D3D12PrimitiveTopology,
 ) {
+    // SAFETY: Flush pending dispatches before topology change.
+    unsafe { maybe_flush_pending(self_) };
+    // SAFETY: Restore host graphics state before tracking and forwarding the new topology.
+    unsafe { restore_host_state_if_emu_active(self_, true, false) };
     track::on_cmd_topology(self_ as usize, topo);
     // SAFETY: `self_` is a live command list.
     if let Some(o) = unsafe {
@@ -4075,6 +4128,9 @@ unsafe extern "system" fn hk_cl_set_pipeline_state(
     if !is_emu {
         // SAFETY: Flush pending dispatches before switching to a non-emulated PSO.
         unsafe { maybe_flush_pending(self_) };
+        // SAFETY: Restore tracked host RS/bindings/IB/topology before the new PSO
+        // is bound so the driver never sees emulated state paired with a host PSO.
+        unsafe { restore_host_state_if_emu_active(self_, true, true) };
     }
     track::on_cmd_set_pso(self_ as usize, pso as usize);
     if is_emu {
@@ -4167,6 +4223,15 @@ unsafe extern "system" fn hk_cl_set_compute_rs(
 ) {
     // SAFETY: Flush pending dispatches before compute root signature change.
     unsafe { maybe_flush_pending(self_) };
+    if mh_emu::trace_roots_enabled() {
+        mh_emu::trace_cl_rs_event(self_ as usize, "host_cs_rs", false, rs as usize);
+    }
+    if track::any_emu_active() {
+        // SAFETY: `self_` is a live hooked command list.
+        let ops = unsafe { make_emu_cl_ops(self_ as *mut c_void) };
+        // SAFETY: Restores host PSO and drops emulated compute bindings before tracking.
+        unsafe { mh_emu::prepare_new_compute_root_signature(self_, &ops) };
+    }
     track::on_cmd_set_root_signature(self_ as usize, false, rs as usize);
     // SAFETY: `self_` is a live command list.
     if let Some(o) = unsafe { orig_fn::<FnClSetRootSig>(&T_CL_SET_COMPUTE_RS, self_ as *mut _) } {
@@ -4179,6 +4244,17 @@ unsafe extern "system" fn hk_cl_set_graphics_rs(
     self_: *mut ID3D12GraphicsCommandList,
     rs: *mut c_void,
 ) {
+    // SAFETY: Flush pending dispatches before graphics root signature change.
+    unsafe { maybe_flush_pending(self_) };
+    if mh_emu::trace_roots_enabled() {
+        mh_emu::trace_cl_rs_event(self_ as usize, "host_gfx_rs", true, rs as usize);
+    }
+    if track::any_emu_active() {
+        // SAFETY: `self_` is a live hooked command list.
+        let ops = unsafe { make_emu_cl_ops(self_ as *mut c_void) };
+        // SAFETY: Restores host PSO/IB/topology and drops emulated graphics bindings before tracking.
+        unsafe { mh_emu::prepare_new_graphics_root_signature(self_, &ops) };
+    }
     track::on_cmd_set_root_signature(self_ as usize, true, rs as usize);
     // SAFETY: `self_` is a live command list.
     if let Some(o) = unsafe { orig_fn::<FnClSetRootSig>(&T_CL_SET_GRAPHICS_RS, self_ as *mut _) } {
@@ -4192,6 +4268,11 @@ unsafe extern "system" fn hk_c_set_table(
     idx: u32,
     desc: D3D12GpuDescriptorHandle,
 ) {
+    // SAFETY: Flush deferred Barrier Fusion dispatches before host root bind.
+    unsafe { maybe_flush_pending(self_) };
+    trace_host_root(false, idx, "SetComputeRootDescriptorTable", self_);
+    // SAFETY: Restore dirty host compute state before tracking/forwarding the new table.
+    unsafe { restore_host_state_if_emu_active(self_, false, true) };
     track::on_cmd_root_table(self_ as usize, false, idx, desc.ptr);
     // SAFETY: `self_` is a live command list.
     if let Some(o) = unsafe { orig_fn::<FnClSetRootTable>(&T_CL_SET_ROOT[0], self_ as *mut _) } {
@@ -4204,6 +4285,11 @@ unsafe extern "system" fn hk_g_set_table(
     idx: u32,
     desc: D3D12GpuDescriptorHandle,
 ) {
+    // SAFETY: Flush deferred Barrier Fusion dispatches before host root bind.
+    unsafe { maybe_flush_pending(self_) };
+    trace_host_root(true, idx, "SetGraphicsRootDescriptorTable", self_);
+    // SAFETY: Restore dirty host graphics state before tracking/forwarding the new table.
+    unsafe { restore_host_state_if_emu_active(self_, true, false) };
     track::on_cmd_root_table(self_ as usize, true, idx, desc.ptr);
     // SAFETY: `self_` is a live command list.
     if let Some(o) = unsafe { orig_fn::<FnClSetRootTable>(&T_CL_SET_ROOT[1], self_ as *mut _) } {
@@ -4217,6 +4303,11 @@ unsafe extern "system" fn hk_c_set_c1(
     src: u32,
     off: u32,
 ) {
+    // SAFETY: Flush deferred Barrier Fusion dispatches before host root bind.
+    unsafe { maybe_flush_pending(self_) };
+    trace_host_root(false, idx, "SetComputeRoot32BitConstant", self_);
+    // SAFETY: Restore dirty host compute state before tracking/forwarding the new constant.
+    unsafe { restore_host_state_if_emu_active(self_, false, true) };
     track::on_cmd_root_const1(self_ as usize, false, idx, src, off);
     // SAFETY: `self_` is a live command list.
     if let Some(o) = unsafe { orig_fn::<FnClSetRootConst1>(&T_CL_SET_ROOT[2], self_ as *mut _) } {
@@ -4230,6 +4321,11 @@ unsafe extern "system" fn hk_g_set_c1(
     src: u32,
     off: u32,
 ) {
+    // SAFETY: Flush deferred Barrier Fusion dispatches before host root bind.
+    unsafe { maybe_flush_pending(self_) };
+    trace_host_root(true, idx, "SetGraphicsRoot32BitConstant", self_);
+    // SAFETY: Restore dirty host graphics state before tracking/forwarding the new constant.
+    unsafe { restore_host_state_if_emu_active(self_, true, false) };
     track::on_cmd_root_const1(self_ as usize, true, idx, src, off);
     // SAFETY: `self_` is a live command list.
     if let Some(o) = unsafe { orig_fn::<FnClSetRootConst1>(&T_CL_SET_ROOT[3], self_ as *mut _) } {
@@ -4244,6 +4340,11 @@ unsafe extern "system" fn hk_c_set_cn(
     src: *const c_void,
     off: u32,
 ) {
+    // SAFETY: Flush deferred Barrier Fusion dispatches before host root bind.
+    unsafe { maybe_flush_pending(self_) };
+    trace_host_root(false, idx, "SetComputeRoot32BitConstants", self_);
+    // SAFETY: Restore dirty host compute state before tracking/forwarding the new constants.
+    unsafe { restore_host_state_if_emu_active(self_, false, true) };
     if !src.is_null() && num > 0 {
         // SAFETY: Caller guarantees `num` readable `u32` constants at `src`.
         let vals = unsafe { core::slice::from_raw_parts(src as *const u32, num as usize) };
@@ -4262,6 +4363,11 @@ unsafe extern "system" fn hk_g_set_cn(
     src: *const c_void,
     off: u32,
 ) {
+    // SAFETY: Flush deferred Barrier Fusion dispatches before host root bind.
+    unsafe { maybe_flush_pending(self_) };
+    trace_host_root(true, idx, "SetGraphicsRoot32BitConstants", self_);
+    // SAFETY: Restore dirty host graphics state before tracking/forwarding the new constants.
+    unsafe { restore_host_state_if_emu_active(self_, true, false) };
     if !src.is_null() && num > 0 {
         // SAFETY: Caller guarantees `num` readable `u32` constants at `src`.
         let vals = unsafe { core::slice::from_raw_parts(src as *const u32, num as usize) };
@@ -4278,6 +4384,11 @@ unsafe extern "system" fn hk_c_set_cbv(
     idx: u32,
     va: D3D12GpuVirtualAddress,
 ) {
+    // SAFETY: Flush deferred Barrier Fusion dispatches before host root bind.
+    unsafe { maybe_flush_pending(self_) };
+    trace_host_root(false, idx, "SetComputeRootConstantBufferView", self_);
+    // SAFETY: Restore dirty host compute state before tracking/forwarding the new CBV.
+    unsafe { restore_host_state_if_emu_active(self_, false, true) };
     track::on_cmd_root_va(self_ as usize, false, 0, idx, va);
     // SAFETY: `self_` is a live command list.
     if let Some(o) = unsafe { orig_fn::<FnClSetRootVa>(&T_CL_SET_ROOT[6], self_ as *mut _) } {
@@ -4290,6 +4401,11 @@ unsafe extern "system" fn hk_g_set_cbv(
     idx: u32,
     va: D3D12GpuVirtualAddress,
 ) {
+    // SAFETY: Flush deferred Barrier Fusion dispatches before host root bind.
+    unsafe { maybe_flush_pending(self_) };
+    trace_host_root(true, idx, "SetGraphicsRootConstantBufferView", self_);
+    // SAFETY: Restore dirty host graphics state before tracking/forwarding the new CBV.
+    unsafe { restore_host_state_if_emu_active(self_, true, false) };
     track::on_cmd_root_va(self_ as usize, true, 0, idx, va);
     // SAFETY: `self_` is a live command list.
     if let Some(o) = unsafe { orig_fn::<FnClSetRootVa>(&T_CL_SET_ROOT[7], self_ as *mut _) } {
@@ -4302,6 +4418,11 @@ unsafe extern "system" fn hk_c_set_srv(
     idx: u32,
     va: D3D12GpuVirtualAddress,
 ) {
+    // SAFETY: Flush deferred Barrier Fusion dispatches before host root bind.
+    unsafe { maybe_flush_pending(self_) };
+    trace_host_root(false, idx, "SetComputeRootShaderResourceView", self_);
+    // SAFETY: Restore dirty host compute state before tracking/forwarding the new SRV.
+    unsafe { restore_host_state_if_emu_active(self_, false, true) };
     track::on_cmd_root_va(self_ as usize, false, 1, idx, va);
     // SAFETY: `self_` is a live command list.
     if let Some(o) = unsafe { orig_fn::<FnClSetRootVa>(&T_CL_SET_ROOT[8], self_ as *mut _) } {
@@ -4314,6 +4435,11 @@ unsafe extern "system" fn hk_g_set_srv(
     idx: u32,
     va: D3D12GpuVirtualAddress,
 ) {
+    // SAFETY: Flush deferred Barrier Fusion dispatches before host root bind.
+    unsafe { maybe_flush_pending(self_) };
+    trace_host_root(true, idx, "SetGraphicsRootShaderResourceView", self_);
+    // SAFETY: Restore dirty host graphics state before tracking/forwarding the new SRV.
+    unsafe { restore_host_state_if_emu_active(self_, true, false) };
     track::on_cmd_root_va(self_ as usize, true, 1, idx, va);
     // SAFETY: `self_` is a live command list.
     if let Some(o) = unsafe { orig_fn::<FnClSetRootVa>(&T_CL_SET_ROOT[9], self_ as *mut _) } {
@@ -4326,6 +4452,11 @@ unsafe extern "system" fn hk_c_set_uav(
     idx: u32,
     va: D3D12GpuVirtualAddress,
 ) {
+    // SAFETY: Flush deferred Barrier Fusion dispatches before host root bind.
+    unsafe { maybe_flush_pending(self_) };
+    trace_host_root(false, idx, "SetComputeRootUnorderedAccessView", self_);
+    // SAFETY: Restore dirty host compute state before tracking/forwarding the new UAV.
+    unsafe { restore_host_state_if_emu_active(self_, false, true) };
     track::on_cmd_root_va(self_ as usize, false, 2, idx, va);
     // SAFETY: `self_` is a live command list.
     if let Some(o) = unsafe { orig_fn::<FnClSetRootVa>(&T_CL_SET_ROOT[10], self_ as *mut _) } {
@@ -4338,6 +4469,11 @@ unsafe extern "system" fn hk_g_set_uav(
     idx: u32,
     va: D3D12GpuVirtualAddress,
 ) {
+    // SAFETY: Flush deferred Barrier Fusion dispatches before host root bind.
+    unsafe { maybe_flush_pending(self_) };
+    trace_host_root(true, idx, "SetGraphicsRootUnorderedAccessView", self_);
+    // SAFETY: Restore dirty host graphics state before tracking/forwarding the new UAV.
+    unsafe { restore_host_state_if_emu_active(self_, true, false) };
     track::on_cmd_root_va(self_ as usize, true, 2, idx, va);
     // SAFETY: `self_` is a live command list.
     if let Some(o) = unsafe { orig_fn::<FnClSetRootVa>(&T_CL_SET_ROOT[11], self_ as *mut _) } {
@@ -4350,6 +4486,10 @@ unsafe extern "system" fn hk_cl_ia_set_index_buffer(
     self_: *mut ID3D12GraphicsCommandList,
     view: *const D3D12IndexBufferView,
 ) {
+    // SAFETY: Flush pending dispatches before index buffer change.
+    unsafe { maybe_flush_pending(self_) };
+    // SAFETY: Restore host graphics state (IB/topology/RS/PSO) before tracking/forwarding.
+    unsafe { restore_host_state_if_emu_active(self_, true, false) };
     let ib = if view.is_null() {
         None
     } else {
@@ -4372,6 +4512,10 @@ unsafe extern "system" fn hk_cl_ia_set_vertex_buffers(
     num: u32,
     views: *const D3D12VertexBufferView,
 ) {
+    // SAFETY: Flush pending dispatches before vertex buffer change.
+    unsafe { maybe_flush_pending(self_) };
+    // SAFETY: Restore host graphics state (IB/topology/RS/PSO) before tracking/forwarding.
+    unsafe { restore_host_state_if_emu_active(self_, true, false) };
     if !views.is_null() && num > 0 {
         // SAFETY: Caller guarantees `num` readable `D3D12VertexBufferView` entries.
         let slice = unsafe { core::slice::from_raw_parts(views, num as usize) };
@@ -4431,6 +4575,8 @@ unsafe extern "system" fn hk_cl_execute_indirect(
     cnt_buf: *mut c_void,
     cnt_off: u64,
 ) {
+    // SAFETY: Flush pending Barrier Fusion dispatches before ExecuteIndirect.
+    unsafe { maybe_flush_pending(self_) };
     if sig.is_null() {
         // Fail-safe: never forward a null command signature to native
         // `ExecuteIndirect` (NV driver dereferences it and crashes on `rcx=-1`).
@@ -6335,5 +6481,616 @@ mod tests {
             AuxVariantPlan::default(),
             "empty gfx_blob must disable auxiliary creation"
         );
+    }
+
+    // -----------------------------------------------------------------------
+    // Hotfix v0.10.7 (Issue #1): host root/state isolation hook tests
+    // -----------------------------------------------------------------------
+    static HOST_TEST_PSO_CALLS: AtomicUsize = AtomicUsize::new(0);
+    static HOST_TEST_PSO_LAST: AtomicUsize = AtomicUsize::new(0);
+    static HOST_TEST_CMP_RS_CALLS: AtomicUsize = AtomicUsize::new(0);
+    static HOST_TEST_CMP_RS_LAST: AtomicUsize = AtomicUsize::new(0);
+    static HOST_TEST_GFX_RS_CALLS: AtomicUsize = AtomicUsize::new(0);
+    static HOST_TEST_GFX_RS_LAST: AtomicUsize = AtomicUsize::new(0);
+    static HOST_TEST_IB_CALLS: AtomicUsize = AtomicUsize::new(0);
+    static HOST_TEST_IB_LAST: AtomicUsize = AtomicUsize::new(0);
+    static HOST_TEST_TOPO_CALLS: AtomicUsize = AtomicUsize::new(0);
+    static HOST_TEST_TOPO_LAST: AtomicUsize = AtomicUsize::new(0);
+    static HOST_TEST_ROOT_FWD_CALLS: AtomicUsize = AtomicUsize::new(0);
+    static HOST_TEST_ROOT_FWD_LAST_SLOT: AtomicUsize = AtomicUsize::new(0);
+    static HOST_TEST_ROOT_FWD_LAST_IDX: AtomicUsize = AtomicUsize::new(0);
+    static HOST_TEST_DESC_HEAPS_CALLS: AtomicUsize = AtomicUsize::new(0);
+    static HOST_TEST_DISPATCH_CALLS: AtomicUsize = AtomicUsize::new(0);
+    static HOST_TEST_DRAW_IDX_CALLS: AtomicUsize = AtomicUsize::new(0);
+
+    unsafe extern "system" fn fake_host_set_pso(
+        _this: *mut ID3D12GraphicsCommandList,
+        pso: *mut c_void,
+    ) {
+        HOST_TEST_PSO_CALLS.fetch_add(1, Ordering::Relaxed);
+        HOST_TEST_PSO_LAST.store(pso as usize, Ordering::Relaxed);
+    }
+
+    unsafe extern "system" fn fake_host_set_cmp_rs(
+        _this: *mut ID3D12GraphicsCommandList,
+        rs: *mut c_void,
+    ) {
+        HOST_TEST_CMP_RS_CALLS.fetch_add(1, Ordering::Relaxed);
+        HOST_TEST_CMP_RS_LAST.store(rs as usize, Ordering::Relaxed);
+    }
+
+    unsafe extern "system" fn fake_host_set_gfx_rs(
+        _this: *mut ID3D12GraphicsCommandList,
+        rs: *mut c_void,
+    ) {
+        HOST_TEST_GFX_RS_CALLS.fetch_add(1, Ordering::Relaxed);
+        HOST_TEST_GFX_RS_LAST.store(rs as usize, Ordering::Relaxed);
+    }
+
+    unsafe extern "system" fn fake_host_set_ib(
+        _this: *mut ID3D12GraphicsCommandList,
+        view: *const D3D12IndexBufferView,
+    ) {
+        HOST_TEST_IB_CALLS.fetch_add(1, Ordering::Relaxed);
+        let va = if view.is_null() {
+            0
+        } else {
+            // SAFETY: Caller passes null or a valid `D3D12IndexBufferView*`.
+            unsafe { (*view).buffer_location as usize }
+        };
+        HOST_TEST_IB_LAST.store(va, Ordering::Relaxed);
+    }
+
+    unsafe extern "system" fn fake_host_set_topo(
+        _this: *mut ID3D12GraphicsCommandList,
+        topo: D3D12PrimitiveTopology,
+    ) {
+        HOST_TEST_TOPO_CALLS.fetch_add(1, Ordering::Relaxed);
+        HOST_TEST_TOPO_LAST.store(topo as usize, Ordering::Relaxed);
+    }
+
+    macro_rules! fake_root_fwd {
+        ($name:ident, $slot:expr, ($($arg:ident : $ty:ty),*)) => {
+            unsafe extern "system" fn $name(
+                _this: *mut ID3D12GraphicsCommandList,
+                idx: u32,
+                $($arg: $ty),*
+            ) {
+                HOST_TEST_ROOT_FWD_CALLS.fetch_add(1, Ordering::Relaxed);
+                HOST_TEST_ROOT_FWD_LAST_SLOT.store($slot, Ordering::Relaxed);
+                HOST_TEST_ROOT_FWD_LAST_IDX.store(idx as usize, Ordering::Relaxed);
+                $(let _ = $arg;)*
+            }
+        };
+    }
+
+    fake_root_fwd!(fake_root_fwd_0, 0, (h: D3D12GpuDescriptorHandle));
+    fake_root_fwd!(fake_root_fwd_1, 1, (h: D3D12GpuDescriptorHandle));
+    fake_root_fwd!(fake_root_fwd_2, 2, (src: u32, off: u32));
+    fake_root_fwd!(fake_root_fwd_3, 3, (src: u32, off: u32));
+    fake_root_fwd!(fake_root_fwd_4, 4, (num: u32, src: *const c_void, off: u32));
+    fake_root_fwd!(fake_root_fwd_5, 5, (num: u32, src: *const c_void, off: u32));
+    fake_root_fwd!(fake_root_fwd_6, 6, (va: D3D12GpuVirtualAddress));
+    fake_root_fwd!(fake_root_fwd_7, 7, (va: D3D12GpuVirtualAddress));
+    fake_root_fwd!(fake_root_fwd_8, 8, (va: D3D12GpuVirtualAddress));
+    fake_root_fwd!(fake_root_fwd_9, 9, (va: D3D12GpuVirtualAddress));
+    fake_root_fwd!(fake_root_fwd_10, 10, (va: D3D12GpuVirtualAddress));
+    fake_root_fwd!(fake_root_fwd_11, 11, (va: D3D12GpuVirtualAddress));
+
+    unsafe extern "system" fn fake_host_desc_heaps(
+        _this: *mut ID3D12GraphicsCommandList,
+        _num: u32,
+        _heaps: *const *mut c_void,
+    ) {
+        HOST_TEST_DESC_HEAPS_CALLS.fetch_add(1, Ordering::Relaxed);
+    }
+
+    unsafe extern "system" fn fake_host_dispatch(
+        _this: *mut ID3D12GraphicsCommandList,
+        _x: u32,
+        _y: u32,
+        _z: u32,
+    ) {
+        HOST_TEST_DISPATCH_CALLS.fetch_add(1, Ordering::Relaxed);
+    }
+
+    unsafe extern "system" fn fake_host_draw_indexed(
+        _this: *mut ID3D12GraphicsCommandList,
+        _indices: u32,
+        _insts: u32,
+        _start_idx: u32,
+        _base_v: i32,
+        _start_inst: u32,
+    ) {
+        HOST_TEST_DRAW_IDX_CALLS.fetch_add(1, Ordering::Relaxed);
+    }
+
+    const HOST_TEST_PSO: usize = 0x1000;
+    const HOST_TEST_CMP_RS: usize = 0x2000;
+    const HOST_TEST_GFX_RS: usize = 0x3000;
+    const HOST_TEST_IB_VA: usize = 0x5000;
+    const HOST_TEST_TOPO: D3D12PrimitiveTopology = 4;
+
+    /// Cleans per-test emulation state on drop so `ANY_EMU_ACTIVE` never leaks.
+    struct EmuStateGuard {
+        cl: usize,
+    }
+
+    impl Drop for EmuStateGuard {
+        fn drop(&mut self) {
+            if let Some(arc) = mh_emu::track::find_cl_state(self.cl) {
+                if let Ok(mut s) = arc.lock() {
+                    s.emu_dirty_reset();
+                }
+            }
+            mh_emu::track::on_cmd_destroyed(self.cl);
+            invalidate_cl_ops(self.cl);
+        }
+    }
+
+    /// Builds a fake hooked command list whose originals record host state calls.
+    fn make_host_isolation_cl() -> (
+        Box<FakeComObject>,
+        &'static mut [*mut c_void; 81],
+        EmuStateGuard,
+    ) {
+        let vt = make_vtable();
+        vt[slots::CL_SET_PIPELINE_STATE] = fake_host_set_pso as *const () as *mut c_void;
+        vt[slots::CL_SET_COMPUTE_ROOT_SIGNATURE] = fake_host_set_cmp_rs as *const () as *mut c_void;
+        vt[slots::CL_SET_GRAPHICS_ROOT_SIGNATURE] =
+            fake_host_set_gfx_rs as *const () as *mut c_void;
+        vt[slots::CL_IA_SET_INDEX_BUFFER] = fake_host_set_ib as *const () as *mut c_void;
+        vt[slots::CL_IA_SET_PRIMITIVE_TOPOLOGY] = fake_host_set_topo as *const () as *mut c_void;
+        vt[slots::CL_SET_DESCRIPTOR_HEAPS] = fake_host_desc_heaps as *const () as *mut c_void;
+        vt[slots::CL_DISPATCH] = fake_host_dispatch as *const () as *mut c_void;
+        vt[slots::CL_DRAW_INDEXED_INSTANCED] = fake_host_draw_indexed as *const () as *mut c_void;
+        vt[slots::CL_CLOSE] = fake_orig_close as *const () as *mut c_void;
+        let root_originals: [*const (); 12] = [
+            fake_root_fwd_0 as *const (),
+            fake_root_fwd_1 as *const (),
+            fake_root_fwd_2 as *const (),
+            fake_root_fwd_3 as *const (),
+            fake_root_fwd_4 as *const (),
+            fake_root_fwd_5 as *const (),
+            fake_root_fwd_6 as *const (),
+            fake_root_fwd_7 as *const (),
+            fake_root_fwd_8 as *const (),
+            fake_root_fwd_9 as *const (),
+            fake_root_fwd_10 as *const (),
+            fake_root_fwd_11 as *const (),
+        ];
+        for (i, f) in root_originals.iter().enumerate() {
+            vt[slots::CL_SET_COMPUTE_ROOT_DESCRIPTOR_TABLE + i] = *f as *mut c_void;
+        }
+        let mut obj = Box::new(fake_cl(
+            vt.as_ptr() as *const c_void,
+            CAP_GRAPHICS | CAP_LIST4 | CAP_LIST6 | CAP_LIST7,
+        ));
+        let cl = &mut *obj as *mut FakeComObject as usize;
+        // SAFETY: Fake list with a live 81-slot heap vtable and fake QueryInterface/Release.
+        unsafe { hook_command_list(&mut *obj as *mut FakeComObject as *mut c_void) };
+        HOST_TEST_PSO_CALLS.store(0, Ordering::Relaxed);
+        HOST_TEST_PSO_LAST.store(0, Ordering::Relaxed);
+        HOST_TEST_CMP_RS_CALLS.store(0, Ordering::Relaxed);
+        HOST_TEST_CMP_RS_LAST.store(0, Ordering::Relaxed);
+        HOST_TEST_GFX_RS_CALLS.store(0, Ordering::Relaxed);
+        HOST_TEST_GFX_RS_LAST.store(0, Ordering::Relaxed);
+        HOST_TEST_IB_CALLS.store(0, Ordering::Relaxed);
+        HOST_TEST_IB_LAST.store(0, Ordering::Relaxed);
+        HOST_TEST_TOPO_CALLS.store(0, Ordering::Relaxed);
+        HOST_TEST_TOPO_LAST.store(0, Ordering::Relaxed);
+        HOST_TEST_ROOT_FWD_CALLS.store(0, Ordering::Relaxed);
+        HOST_TEST_ROOT_FWD_LAST_SLOT.store(0, Ordering::Relaxed);
+        HOST_TEST_ROOT_FWD_LAST_IDX.store(0, Ordering::Relaxed);
+        HOST_TEST_DESC_HEAPS_CALLS.store(0, Ordering::Relaxed);
+        HOST_TEST_DISPATCH_CALLS.store(0, Ordering::Relaxed);
+        HOST_TEST_DRAW_IDX_CALLS.store(0, Ordering::Relaxed);
+        FAKE_CLOSE_CALLS.store(0, Ordering::Relaxed);
+        (obj, vt, EmuStateGuard { cl })
+    }
+
+    /// Creates tracked CL state with host bindings and optionally marks both
+    /// emulation stages dirty/active (mirrors a compactor/emulated dispatch).
+    fn seed_host_state(cl: usize, dirty_active: bool) {
+        mh_emu::track::on_cmd_reset(cl, 0);
+        let arc = mh_emu::track::get_cl_state(cl).expect("cl state");
+        let mut s = arc.lock().unwrap();
+        s.pso = HOST_TEST_PSO;
+        s.gfx.rs = HOST_TEST_GFX_RS;
+        s.cmp.rs = HOST_TEST_CMP_RS;
+        s.topo = HOST_TEST_TOPO;
+        s.has_ib = true;
+        s.ib = D3D12IndexBufferView {
+            buffer_location: HOST_TEST_IB_VA as u64,
+            size_in_bytes: 60,
+            format: 0,
+        };
+        if dirty_active {
+            mh_emu::track::set_emu_active(&mut s, true);
+        }
+    }
+
+    fn re_dirty_both(cl: usize) {
+        let arc = mh_emu::track::get_cl_state(cl).expect("cl state");
+        let mut s = arc.lock().unwrap();
+        // SAFETY-free: `set_emu_active(true)` re-marks both dirty flags.
+        s.compute_state_dirty = true;
+        s.graphics_state_dirty = true;
+        if !s.emu_active {
+            mh_emu::track::set_emu_active(&mut s, true);
+        }
+    }
+
+    #[test]
+    fn root_setter_hooks_restore_host_state_before_tracking_and_forwarding() {
+        let _serial = lock_tests();
+        reset_all_hook_tables_for_tests();
+        let (mut obj, _vt, _guard) = make_host_isolation_cl();
+        let cl = &mut *obj as *mut FakeComObject as usize;
+        seed_host_state(cl, true);
+
+        // Compute root table: restores dirty compute state (PSO + compute RS)
+        // before tracking the new arg and forwarding to the original.
+        // SAFETY: Fake hooked command list; descriptor handle is a plain value.
+        unsafe {
+            hk_c_set_table(
+                &mut *obj as *mut FakeComObject as *mut ID3D12GraphicsCommandList,
+                3,
+                D3D12GpuDescriptorHandle { ptr: 0xAAAA },
+            )
+        };
+        assert_eq!(HOST_TEST_PSO_CALLS.load(Ordering::Relaxed), 1);
+        assert_eq!(HOST_TEST_PSO_LAST.load(Ordering::Relaxed), HOST_TEST_PSO);
+        assert_eq!(HOST_TEST_CMP_RS_CALLS.load(Ordering::Relaxed), 1);
+        assert_eq!(HOST_TEST_CMP_RS_LAST.load(Ordering::Relaxed), HOST_TEST_CMP_RS);
+        assert_eq!(HOST_TEST_GFX_RS_CALLS.load(Ordering::Relaxed), 0);
+        assert_eq!(HOST_TEST_IB_CALLS.load(Ordering::Relaxed), 0);
+        assert_eq!(HOST_TEST_TOPO_CALLS.load(Ordering::Relaxed), 0);
+        assert_eq!(HOST_TEST_ROOT_FWD_LAST_SLOT.load(Ordering::Relaxed), 0);
+        assert_eq!(HOST_TEST_ROOT_FWD_LAST_IDX.load(Ordering::Relaxed), 3);
+        {
+            let arc = mh_emu::track::get_cl_state(cl).expect("cl state");
+            let s = arc.lock().unwrap();
+            assert_eq!(s.cmp.rs, HOST_TEST_CMP_RS);
+            assert_eq!(s.cmp.args[3], mh_emu::track::RootArg::Table(0xAAAA));
+            assert!(!s.compute_state_dirty);
+            assert!(s.graphics_state_dirty);
+            assert!(s.emu_active);
+        }
+
+        // Graphics root table: restores dirty graphics state (PSO + gfx RS + IB
+        // + topology) before tracking the new arg and forwarding.
+        // SAFETY: Fake hooked command list; descriptor handle is a plain value.
+        unsafe {
+            hk_g_set_table(
+                &mut *obj as *mut FakeComObject as *mut ID3D12GraphicsCommandList,
+                2,
+                D3D12GpuDescriptorHandle { ptr: 0xBBBB },
+            )
+        };
+        assert_eq!(HOST_TEST_PSO_CALLS.load(Ordering::Relaxed), 2);
+        assert_eq!(HOST_TEST_GFX_RS_CALLS.load(Ordering::Relaxed), 1);
+        assert_eq!(HOST_TEST_GFX_RS_LAST.load(Ordering::Relaxed), HOST_TEST_GFX_RS);
+        assert_eq!(HOST_TEST_IB_CALLS.load(Ordering::Relaxed), 1);
+        assert_eq!(HOST_TEST_IB_LAST.load(Ordering::Relaxed), HOST_TEST_IB_VA);
+        assert_eq!(HOST_TEST_TOPO_CALLS.load(Ordering::Relaxed), 1);
+        assert_eq!(HOST_TEST_TOPO_LAST.load(Ordering::Relaxed), HOST_TEST_TOPO as usize);
+        assert_eq!(HOST_TEST_ROOT_FWD_LAST_SLOT.load(Ordering::Relaxed), 1);
+        assert_eq!(HOST_TEST_ROOT_FWD_LAST_IDX.load(Ordering::Relaxed), 2);
+        {
+            let arc = mh_emu::track::get_cl_state(cl).expect("cl state");
+            let s = arc.lock().unwrap();
+            assert_eq!(s.gfx.rs, HOST_TEST_GFX_RS);
+            assert_eq!(s.gfx.args[2], mh_emu::track::RootArg::Table(0xBBBB));
+            assert_eq!(s.cmp.rs, HOST_TEST_CMP_RS, "graphics restore keeps compute RS");
+            assert!(!s.compute_state_dirty);
+            assert!(!s.graphics_state_dirty);
+            assert!(!s.emu_active);
+        }
+    }
+
+    #[test]
+    fn all_root_setters_restore_matching_stage_and_track_value() {
+        let _serial = lock_tests();
+        reset_all_hook_tables_for_tests();
+        let (mut obj, _vt, _guard) = make_host_isolation_cl();
+        let cl = &mut *obj as *mut FakeComObject as usize;
+        seed_host_state(cl, true);
+        let cl_ptr = &mut *obj as *mut FakeComObject as *mut ID3D12GraphicsCommandList;
+
+        let consts = [0x1111u32, 0x2222u32];
+        for (step, graphics) in [false, true].into_iter().enumerate() {
+            let ps_index = 10 + step;
+            re_dirty_both(cl);
+            let pso_before = HOST_TEST_PSO_CALLS.load(Ordering::Relaxed);
+            let cmp_before = HOST_TEST_CMP_RS_CALLS.load(Ordering::Relaxed);
+            let gfx_before = HOST_TEST_GFX_RS_CALLS.load(Ordering::Relaxed);
+            let ib_before = HOST_TEST_IB_CALLS.load(Ordering::Relaxed);
+            let topo_before = HOST_TEST_TOPO_CALLS.load(Ordering::Relaxed);
+            let fwd_before = HOST_TEST_ROOT_FWD_CALLS.load(Ordering::Relaxed);
+
+            // SAFETY: Fake hooked command list; args are plain values/stack pointers.
+            unsafe {
+                if graphics {
+                    hk_g_set_table(
+                        cl_ptr,
+                        ps_index as u32,
+                        D3D12GpuDescriptorHandle { ptr: 0x11 },
+                    );
+                } else {
+                    hk_c_set_table(
+                        cl_ptr,
+                        ps_index as u32,
+                        D3D12GpuDescriptorHandle { ptr: 0x11 },
+                    );
+                }
+            }
+            assert_eq!(HOST_TEST_PSO_CALLS.load(Ordering::Relaxed), pso_before + 1);
+            if graphics {
+                assert_eq!(HOST_TEST_GFX_RS_CALLS.load(Ordering::Relaxed), gfx_before + 1);
+                assert_eq!(HOST_TEST_CMP_RS_CALLS.load(Ordering::Relaxed), cmp_before);
+                assert_eq!(HOST_TEST_IB_CALLS.load(Ordering::Relaxed), ib_before + 1);
+                assert_eq!(HOST_TEST_TOPO_CALLS.load(Ordering::Relaxed), topo_before + 1);
+                assert_eq!(HOST_TEST_ROOT_FWD_LAST_SLOT.load(Ordering::Relaxed), 1);
+            } else {
+                assert_eq!(HOST_TEST_CMP_RS_CALLS.load(Ordering::Relaxed), cmp_before + 1);
+                assert_eq!(HOST_TEST_GFX_RS_CALLS.load(Ordering::Relaxed), gfx_before);
+                assert_eq!(HOST_TEST_IB_CALLS.load(Ordering::Relaxed), ib_before);
+                assert_eq!(HOST_TEST_TOPO_CALLS.load(Ordering::Relaxed), topo_before);
+                assert_eq!(HOST_TEST_ROOT_FWD_LAST_SLOT.load(Ordering::Relaxed), 0);
+            }
+            assert_eq!(HOST_TEST_ROOT_FWD_LAST_IDX.load(Ordering::Relaxed), ps_index);
+            assert!(HOST_TEST_ROOT_FWD_CALLS.load(Ordering::Relaxed) > fwd_before);
+            let arc = mh_emu::track::get_cl_state(cl).expect("cl state");
+            let s = arc.lock().unwrap();
+            let bs = if graphics { &s.gfx } else { &s.cmp };
+            assert_eq!(bs.args[ps_index], mh_emu::track::RootArg::Table(0x11));
+        }
+
+        // Exercise every remaining setter kind (c1/cn/cbv/srv/uav) for both stages.
+        let run = |graphics: bool,
+                   call: &dyn Fn(*mut ID3D12GraphicsCommandList),
+                   expect_slot: usize,
+                   idx: u32,
+                   cl: usize| {
+            re_dirty_both(cl);
+            let cmp_before = HOST_TEST_CMP_RS_CALLS.load(Ordering::Relaxed);
+            let gfx_before = HOST_TEST_GFX_RS_CALLS.load(Ordering::Relaxed);
+            call(cl_ptr);
+            let (cmp_after, gfx_after) = (
+                HOST_TEST_CMP_RS_CALLS.load(Ordering::Relaxed),
+                HOST_TEST_GFX_RS_CALLS.load(Ordering::Relaxed),
+            );
+            if graphics {
+                assert_eq!(gfx_after, gfx_before + 1);
+                assert_eq!(cmp_after, cmp_before);
+            } else {
+                assert_eq!(cmp_after, cmp_before + 1);
+                assert_eq!(gfx_after, gfx_before);
+            }
+            assert_eq!(
+                HOST_TEST_ROOT_FWD_LAST_SLOT.load(Ordering::Relaxed),
+                expect_slot
+            );
+            assert_eq!(HOST_TEST_ROOT_FWD_LAST_IDX.load(Ordering::Relaxed), idx as usize);
+            let arc = mh_emu::track::get_cl_state(cl).expect("cl state");
+            let s = arc.lock().unwrap();
+            let bs = if graphics { &s.gfx } else { &s.cmp };
+            let arg = bs.args[idx as usize].clone();
+            match expect_slot {
+                2 | 3 => assert_eq!(arg, mh_emu::track::RootArg::Consts(vec![0x55])),
+                4 | 5 => assert_eq!(
+                    arg,
+                    mh_emu::track::RootArg::Consts(vec![consts[0], consts[1]])
+                ),
+                6 | 7 => assert_eq!(arg, mh_emu::track::RootArg::Cbv(0x77)),
+                8 | 9 => assert_eq!(arg, mh_emu::track::RootArg::Srv(0x88)),
+                10 | 11 => assert_eq!(arg, mh_emu::track::RootArg::Uav(0x99)),
+                _ => unreachable!(),
+            }
+        };
+
+        // SAFETY: Fake hooked command list; `consts` is a valid stack slice.
+        unsafe {
+            run(
+                false,
+                &|p| hk_c_set_c1(p, 20, 0x55, 0),
+                2,
+                20,
+                cl,
+            );
+            run(
+                true,
+                &|p| hk_g_set_c1(p, 21, 0x55, 0),
+                3,
+                21,
+                cl,
+            );
+            run(
+                false,
+                &|p| hk_c_set_cn(p, 22, 2, consts.as_ptr() as *const c_void, 0),
+                4,
+                22,
+                cl,
+            );
+            run(
+                true,
+                &|p| hk_g_set_cn(p, 23, 2, consts.as_ptr() as *const c_void, 0),
+                5,
+                23,
+                cl,
+            );
+            run(false, &|p| hk_c_set_cbv(p, 24, 0x77), 6, 24, cl);
+            run(true, &|p| hk_g_set_cbv(p, 25, 0x77), 7, 25, cl);
+            run(false, &|p| hk_c_set_srv(p, 26, 0x88), 8, 26, cl);
+            run(true, &|p| hk_g_set_srv(p, 27, 0x88), 9, 27, cl);
+            run(false, &|p| hk_c_set_uav(p, 28, 0x99), 10, 28, cl);
+            run(true, &|p| hk_g_set_uav(p, 29, 0x99), 11, 29, cl);
+        }
+    }
+
+    #[test]
+    fn root_signature_hooks_prepare_before_tracking_and_forwarding() {
+        let _serial = lock_tests();
+        reset_all_hook_tables_for_tests();
+        let (mut obj, _vt, _guard) = make_host_isolation_cl();
+        let cl = &mut *obj as *mut FakeComObject as usize;
+        seed_host_state(cl, true);
+        let cl_ptr = &mut *obj as *mut FakeComObject as *mut ID3D12GraphicsCommandList;
+
+        const NEW_CMP_RS: usize = 0x2100;
+        const NEW_GFX_RS: usize = 0x3100;
+
+        // SAFETY: Fake hooked command list; RS values are opaque non-null tokens.
+        unsafe { hk_cl_set_compute_rs(cl_ptr, NEW_CMP_RS as *mut c_void) };
+        assert_eq!(HOST_TEST_PSO_CALLS.load(Ordering::Relaxed), 1);
+        assert_eq!(HOST_TEST_PSO_LAST.load(Ordering::Relaxed), HOST_TEST_PSO);
+        assert_eq!(HOST_TEST_CMP_RS_CALLS.load(Ordering::Relaxed), 1);
+        assert_eq!(HOST_TEST_CMP_RS_LAST.load(Ordering::Relaxed), NEW_CMP_RS);
+        {
+            let arc = mh_emu::track::get_cl_state(cl).expect("cl state");
+            let s = arc.lock().unwrap();
+            assert_eq!(s.cmp.rs, NEW_CMP_RS);
+            assert!(s.cmp.args.is_empty());
+            assert!(!s.compute_state_dirty);
+            assert!(s.graphics_state_dirty);
+            assert!(s.emu_active);
+        }
+
+        // SAFETY: Fake hooked command list; RS values are opaque non-null tokens.
+        unsafe { hk_cl_set_graphics_rs(cl_ptr, NEW_GFX_RS as *mut c_void) };
+        assert_eq!(HOST_TEST_PSO_CALLS.load(Ordering::Relaxed), 2);
+        assert_eq!(HOST_TEST_GFX_RS_CALLS.load(Ordering::Relaxed), 1);
+        assert_eq!(HOST_TEST_GFX_RS_LAST.load(Ordering::Relaxed), NEW_GFX_RS);
+        assert_eq!(HOST_TEST_IB_CALLS.load(Ordering::Relaxed), 1);
+        assert_eq!(HOST_TEST_IB_LAST.load(Ordering::Relaxed), HOST_TEST_IB_VA);
+        assert_eq!(HOST_TEST_TOPO_CALLS.load(Ordering::Relaxed), 1);
+        assert_eq!(HOST_TEST_TOPO_LAST.load(Ordering::Relaxed), HOST_TEST_TOPO as usize);
+        {
+            let arc = mh_emu::track::get_cl_state(cl).expect("cl state");
+            let s = arc.lock().unwrap();
+            assert_eq!(s.gfx.rs, NEW_GFX_RS);
+            assert!(s.gfx.args.is_empty());
+            assert_eq!(s.cmp.rs, NEW_CMP_RS);
+            assert!(!s.compute_state_dirty);
+            assert!(!s.graphics_state_dirty);
+            assert!(!s.emu_active);
+        }
+    }
+
+    #[test]
+    fn descriptor_heaps_and_close_restore_both_stages() {
+        let _serial = lock_tests();
+        reset_all_hook_tables_for_tests();
+        let (mut obj, _vt, _guard) = make_host_isolation_cl();
+        let cl = &mut *obj as *mut FakeComObject as usize;
+        seed_host_state(cl, true);
+        let cl_ptr = &mut *obj as *mut FakeComObject as *mut ID3D12GraphicsCommandList;
+
+        // SAFETY: Fake hooked command list; empty heap array is valid for the fake original.
+        unsafe { hk_cl_set_descriptor_heaps(cl_ptr, 0, ptr::null()) };
+        assert_eq!(HOST_TEST_CMP_RS_CALLS.load(Ordering::Relaxed), 1);
+        assert_eq!(HOST_TEST_PSO_CALLS.load(Ordering::Relaxed), 2);
+        assert_eq!(HOST_TEST_GFX_RS_CALLS.load(Ordering::Relaxed), 1);
+        assert_eq!(HOST_TEST_IB_CALLS.load(Ordering::Relaxed), 1);
+        assert_eq!(HOST_TEST_TOPO_CALLS.load(Ordering::Relaxed), 1);
+        assert_eq!(HOST_TEST_DESC_HEAPS_CALLS.load(Ordering::Relaxed), 1);
+        {
+            let arc = mh_emu::track::get_cl_state(cl).expect("cl state");
+            let s = arc.lock().unwrap();
+            assert!(!s.compute_state_dirty);
+            assert!(!s.graphics_state_dirty);
+            assert!(!s.emu_active);
+        }
+
+        re_dirty_both(cl);
+        // SAFETY: Fake hooked command list; Close forwards to fake_orig_close.
+        let hr = unsafe { hk_cl_close(cl_ptr) };
+        assert_eq!(hr, 0);
+        assert_eq!(FAKE_CLOSE_CALLS.load(Ordering::Relaxed), 1);
+        assert_eq!(HOST_TEST_CMP_RS_CALLS.load(Ordering::Relaxed), 2);
+        assert_eq!(HOST_TEST_GFX_RS_CALLS.load(Ordering::Relaxed), 2);
+        assert_eq!(HOST_TEST_IB_CALLS.load(Ordering::Relaxed), 2);
+        assert_eq!(HOST_TEST_TOPO_CALLS.load(Ordering::Relaxed), 2);
+        {
+            let arc = mh_emu::track::get_cl_state(cl).expect("cl state");
+            let s = arc.lock().unwrap();
+            // `on_cmd_close` resets tracked state after the restore + Close.
+            assert_eq!(s.pso, 0);
+            assert_eq!(s.gfx.rs, 0);
+            assert_eq!(s.cmp.rs, 0);
+            assert!(!s.emu_active);
+        }
+    }
+
+    #[test]
+    fn topology_index_buffer_dispatch_and_draw_indexed_restore_host_state() {
+        let _serial = lock_tests();
+        reset_all_hook_tables_for_tests();
+        let (mut obj, _vt, _guard) = make_host_isolation_cl();
+        let cl = &mut *obj as *mut FakeComObject as usize;
+        seed_host_state(cl, true);
+        let cl_ptr = &mut *obj as *mut FakeComObject as *mut ID3D12GraphicsCommandList;
+
+        const NEW_TOPO: D3D12PrimitiveTopology = 5;
+        // SAFETY: Fake hooked command list; topology is a plain integer.
+        unsafe { hk_cl_ia_set_primitive_topology(cl_ptr, NEW_TOPO) };
+        assert_eq!(HOST_TEST_TOPO_CALLS.load(Ordering::Relaxed), 2);
+        assert_eq!(HOST_TEST_TOPO_LAST.load(Ordering::Relaxed), NEW_TOPO as usize);
+        {
+            let arc = mh_emu::track::get_cl_state(cl).expect("cl state");
+            let s = arc.lock().unwrap();
+            assert_eq!(s.topo, NEW_TOPO);
+            assert!(!s.graphics_state_dirty);
+            // Graphics-only restore leaves the compute stage untouched/active.
+            assert!(s.compute_state_dirty);
+            assert!(s.emu_active);
+        }
+
+        let new_ib = D3D12IndexBufferView {
+            buffer_location: 0x6000,
+            size_in_bytes: 36,
+            format: 0,
+        };
+        re_dirty_both(cl);
+        // SAFETY: Fake hooked command list; `new_ib` is a valid stack struct.
+        unsafe { hk_cl_ia_set_index_buffer(cl_ptr, &new_ib) };
+        assert_eq!(HOST_TEST_IB_LAST.load(Ordering::Relaxed), 0x6000);
+        {
+            let arc = mh_emu::track::get_cl_state(cl).expect("cl state");
+            let s = arc.lock().unwrap();
+            assert!(s.has_ib);
+            assert_eq!(s.ib.buffer_location, 0x6000);
+            assert_eq!(s.ib.size_in_bytes, 36);
+            assert!(!s.graphics_state_dirty);
+            assert!(s.compute_state_dirty);
+            assert!(s.emu_active);
+        }
+
+        re_dirty_both(cl);
+        // SAFETY: Fake hooked command list; dispatch args are plain integers.
+        unsafe { hk_cl_dispatch(cl_ptr, 1, 2, 3) };
+        assert_eq!(HOST_TEST_DISPATCH_CALLS.load(Ordering::Relaxed), 1);
+        // topology restore + index-buffer restore + dispatch flush each bind the host PSO.
+        assert_eq!(HOST_TEST_PSO_CALLS.load(Ordering::Relaxed), 3);
+        {
+            let arc = mh_emu::track::get_cl_state(cl).expect("cl state");
+            let s = arc.lock().unwrap();
+            assert!(!s.compute_state_dirty);
+            assert!(!s.graphics_state_dirty);
+            assert!(!s.emu_active);
+        }
+
+        re_dirty_both(cl);
+        // SAFETY: Fake hooked command list; draw args are plain integers.
+        unsafe { hk_cl_draw_indexed_instanced(cl_ptr, 3, 1, 0, 0, 0) };
+        assert_eq!(HOST_TEST_DRAW_IDX_CALLS.load(Ordering::Relaxed), 1);
+        {
+            let arc = mh_emu::track::get_cl_state(cl).expect("cl state");
+            let s = arc.lock().unwrap();
+            assert!(!s.compute_state_dirty);
+            assert!(!s.graphics_state_dirty);
+            assert!(!s.emu_active);
+        }
     }
 }
