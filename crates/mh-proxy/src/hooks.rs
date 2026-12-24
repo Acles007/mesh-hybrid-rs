@@ -10,8 +10,9 @@ use core::cell::Cell;
 use core::ffi::c_void;
 use core::mem::size_of;
 use core::ptr;
-use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU8, Ordering};
-use std::sync::Mutex;
+use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, AtomicU8, Ordering};
+use std::collections::HashMap;
+use std::sync::{Mutex, RwLock};
 
 use mh_d3d12_raw::guids::{
     IID_ID3D12_COMMAND_LIST, IID_ID3D12_DEVICE_CHILD, IID_ID3D12_OBJECT,
@@ -1012,51 +1013,98 @@ fn make_emu_device_ops() -> EmuDeviceOps {
 const CL_OPS_CACHE_CAP: usize = 256;
 
 #[derive(Clone, Copy)]
-struct ClOpsCacheEntry {
+struct ClOpsTlsEntry {
     cl: usize,
     vtbl: usize,
+    epoch: u64,
     ops: EmuClOps,
 }
 
-static CL_OPS_CACHE: Mutex<Vec<ClOpsCacheEntry>> = Mutex::new(Vec::new());
+/// Global invalidation generation. Every `invalidate_cl_ops` bumps it so
+/// thread-local fast-hit entries on *all* threads miss on their next call
+/// without any global lock or cross-thread clearing on the hot path.
+static CL_OPS_EPOCH: AtomicU64 = AtomicU64::new(1);
+/// Slow-path shared cache; only consulted after the lock-free TLS entry misses.
+static CL_OPS_CACHE: std::sync::LazyLock<RwLock<HashMap<(usize, usize), EmuClOps>>> =
+    std::sync::LazyLock::new(|| RwLock::new(HashMap::new()));
 
-/// Drops every cached `EmuClOps` entry for `cl`. Must be called on
+thread_local! {
+    /// Single-entry per-thread cache: `(cl, vtbl, epoch, ops)`. Lock-free and
+    /// allocation-free on hit (the common single-CL-per-thread hot path).
+    static CL_OPS_TLS: Cell<Option<ClOpsTlsEntry>> = const { Cell::new(None) };
+}
+
+#[inline]
+fn read_ignore_poison_rw<T>(m: &RwLock<T>) -> std::sync::RwLockReadGuard<'_, T> {
+    match m.read() {
+        Ok(g) => g,
+        Err(p) => p.into_inner(),
+    }
+}
+
+#[inline]
+fn write_ignore_poison_rw<T>(m: &RwLock<T>) -> std::sync::RwLockWriteGuard<'_, T> {
+    match m.write() {
+        Ok(g) => g,
+        Err(p) => p.into_inner(),
+    }
+}
+
+#[inline]
+fn cl_ops_tls_get(cl: usize, vtbl: usize, epoch: u64) -> Option<EmuClOps> {
+    CL_OPS_TLS.with(|cell| {
+        let e = cell.get()?;
+        if e.cl == cl && e.vtbl == vtbl && e.epoch == epoch {
+            Some(e.ops)
+        } else {
+            None
+        }
+    })
+}
+
+#[inline]
+fn cl_ops_tls_put(cl: usize, vtbl: usize, epoch: u64, ops: EmuClOps) {
+    CL_OPS_TLS.with(|cell| {
+        cell.set(Some(ClOpsTlsEntry {
+            cl,
+            vtbl,
+            epoch,
+            ops,
+        }));
+    });
+}
+
+/// Drops every cached `EmuClOps` entry for `cl` and bumps the global epoch so
+/// thread-local hot-hit entries on every thread also miss. Must be called on
 /// Release/Reset/Close because an object can be reused or swap its vtable
 /// (D3D12Core per-instance heap vtables) while keeping the same address.
 fn invalidate_cl_ops(cl: usize) {
     if cl == 0 {
         return;
     }
-    let mut g = lock_ignore_poison(&CL_OPS_CACHE);
-    g.retain(|e| e.cl != cl);
+    // Remove entries while holding the write lock, then bump the epoch before
+    // releasing it: global readers either observe the stale epoch while holding
+    // the read lock (linearized before invalidation) or re-read after removal.
+    let mut g = write_ignore_poison_rw(&CL_OPS_CACHE);
+    g.retain(|&(c, _), _| c != cl);
+    CL_OPS_EPOCH.fetch_add(1, Ordering::AcqRel);
+    drop(g);
+    CL_OPS_TLS.with(|cell| {
+        if let Some(e) = cell.get() {
+            if e.cl == cl {
+                cell.set(None);
+            }
+        }
+    });
 }
 
-/// Returns a cached `EmuClOps` table keyed by `(cl_addr, current_vtable)`.
-///
-/// The cache is invalidated on Release/Reset/Close and by vtable pointer; it
-/// never returns originals from a previous command list/type that reused the
-/// same vtable heap address.
+/// Resolves the unhooked originals for `cl` from the current `SlotTab`s.
 ///
 /// # Safety
 /// `cl` must be a live hooked `ID3D12GraphicsCommandList*`.
-unsafe fn make_emu_cl_ops(cl: *mut c_void) -> EmuClOps {
-    if cl.is_null() {
-        return EmuClOps::default();
-    }
-    let cl_addr = cl as usize;
-    // SAFETY: `cl` is a live COM object whose first pointer field is its vtable.
-    let vtbl = unsafe { *(cl as *const usize) };
-    if vtbl != 0 {
-        let g = lock_ignore_poison(&CL_OPS_CACHE);
-        if let Some(e) = g
-            .iter()
-            .find(|e| e.cl == cl_addr && e.vtbl == vtbl)
-        {
-            return e.ops;
-        }
-    }
+unsafe fn compute_emu_cl_ops(cl: *mut c_void) -> EmuClOps {
     // SAFETY: `cl` is a live command list whose vtable slots were recorded in `SlotTab`.
-    let ops = unsafe {
+    unsafe {
         EmuClOps {
             resource_barrier: orig_fn(&T_CL_RESOURCE_BARRIER, cl),
             set_pipeline_state: orig_fn(&T_CL_SET_PIPELINE_STATE, cl),
@@ -1087,26 +1135,72 @@ unsafe fn make_emu_cl_ops(cl: *mut c_void) -> EmuClOps {
             create_gfx_pso: Some(orig_emu_create_gfx_pso),
             create_root_signature: Some(orig_emu_create_root_signature),
         }
-    };
-    if vtbl != 0 {
-        let mut g = lock_ignore_poison(&CL_OPS_CACHE);
-        if let Some(e) = g
-            .iter_mut()
-            .find(|e| e.cl == cl_addr && e.vtbl == vtbl)
+    }
+}
+
+/// Returns a cached `EmuClOps` table keyed by `(cl_addr, current_vtable)`.
+///
+/// Fast path: checks the thread-local `(cl, vtbl, epoch, ops)` entry plus the
+/// current vtable word with no lock and no allocation. Slow path falls back to
+/// the shared `RwLock<HashMap>` and finally recomputes exact originals from the
+/// `SlotTab`s. Any Reset/Close/Release or vtable swap bumps the epoch (and drops
+/// the cl's shared entries), so it never returns originals from a previous
+/// command list/type that reused the same address.
+///
+/// # Safety
+/// `cl` must be a live hooked `ID3D12GraphicsCommandList*`.
+unsafe fn make_emu_cl_ops(cl: *mut c_void) -> EmuClOps {
+    if cl.is_null() {
+        return EmuClOps::default();
+    }
+    let cl_addr = cl as usize;
+    // SAFETY: `cl` is a live COM object whose first pointer field is its vtable.
+    let vtbl = unsafe { *(cl as *const usize) };
+    if vtbl == 0 {
+        // No vtable word to key on: resolve exact originals without caching.
+        // SAFETY: `cl` is a live command list.
+        return unsafe { compute_emu_cl_ops(cl) };
+    }
+    for _ in 0..4 {
+        let epoch = CL_OPS_EPOCH.load(Ordering::Acquire);
+        if let Some(ops) = cl_ops_tls_get(cl_addr, vtbl, epoch) {
+            return ops;
+        }
         {
-            e.ops = ops;
-        } else {
-            if g.len() >= CL_OPS_CACHE_CAP {
-                g.remove(0);
+            let g = read_ignore_poison_rw(&CL_OPS_CACHE);
+            // Re-check epoch while holding the read lock: invalidation removes
+            // entries before bumping the epoch under the write lock.
+            if CL_OPS_EPOCH.load(Ordering::Acquire) == epoch {
+                if let Some(&ops) = g.get(&(cl_addr, vtbl)) {
+                    drop(g);
+                    cl_ops_tls_put(cl_addr, vtbl, epoch, ops);
+                    return ops;
+                }
             }
-            g.push(ClOpsCacheEntry {
-                cl: cl_addr,
-                vtbl,
-                ops,
-            });
+        }
+        // Miss (or epoch changed): resolve fresh from SlotTab originals.
+        // SAFETY: `cl` is a live command list.
+        let ops = unsafe { compute_emu_cl_ops(cl) };
+        {
+            let mut g = write_ignore_poison_rw(&CL_OPS_CACHE);
+            // Only publish if no invalidation happened while we were resolving;
+            // otherwise retry so an invalidated cl can never receive stale ops.
+            if CL_OPS_EPOCH.load(Ordering::Acquire) == epoch {
+                if g.len() >= CL_OPS_CACHE_CAP && !g.contains_key(&(cl_addr, vtbl)) {
+                    if let Some(k) = g.keys().next().copied() {
+                        g.remove(&k);
+                    }
+                }
+                g.insert((cl_addr, vtbl), ops);
+                drop(g);
+                cl_ops_tls_put(cl_addr, vtbl, epoch, ops);
+                return ops;
+            }
         }
     }
-    ops
+    // Extremely churny invalidation window: return a fresh, uncached resolve.
+    // SAFETY: `cl` is a live command list.
+    unsafe { compute_emu_cl_ops(cl) }
 }
 
 fn desc_has_dispatch_mesh(desc: *const D3D12CommandSignatureDesc) -> bool {
@@ -4234,7 +4328,8 @@ unsafe extern "system" fn hk_cl_set_compute_rs(
     if mh_emu::trace_roots_enabled() {
         mh_emu::trace_cl_rs_event(self_ as usize, "host_cs_rs", false, rs as usize);
     }
-    if track::any_emu_active() {
+    let (_, c_active) = mh_emu::cl_stage_emu_flags(self_ as *mut c_void);
+    if c_active {
         // SAFETY: `self_` is a live hooked command list.
         let ops = unsafe { make_emu_cl_ops(self_ as *mut c_void) };
         // SAFETY: Restores host PSO and drops emulated compute bindings before tracking.
@@ -4257,7 +4352,8 @@ unsafe extern "system" fn hk_cl_set_graphics_rs(
     if mh_emu::trace_roots_enabled() {
         mh_emu::trace_cl_rs_event(self_ as usize, "host_gfx_rs", true, rs as usize);
     }
-    if track::any_emu_active() {
+    let (g_active, _) = mh_emu::cl_stage_emu_flags(self_ as *mut c_void);
+    if g_active {
         // SAFETY: `self_` is a live hooked command list.
         let ops = unsafe { make_emu_cl_ops(self_ as *mut c_void) };
         // SAFETY: Restores host PSO/IB/topology and drops emulated graphics bindings before tracking.
@@ -4276,7 +4372,8 @@ unsafe extern "system" fn hk_c_set_table(
     idx: u32,
     desc: D3D12GpuDescriptorHandle,
 ) {
-    if mh_emu::cl_emu_active(self_ as *mut c_void) {
+    let (_, c_active) = mh_emu::cl_stage_emu_flags(self_ as *mut c_void);
+    if c_active {
         // Emulation owns the driver state: track only; the host is restored by
         // replaying tracked state on the next non-dispatch command.
         trace_host_root(false, idx, "SetComputeRootDescriptorTable", self_);
@@ -4300,7 +4397,8 @@ unsafe extern "system" fn hk_g_set_table(
     idx: u32,
     desc: D3D12GpuDescriptorHandle,
 ) {
-    if mh_emu::cl_emu_active(self_ as *mut c_void) {
+    let (g_active, _) = mh_emu::cl_stage_emu_flags(self_ as *mut c_void);
+    if g_active {
         // Emulation owns the driver state: track only; the host is restored by
         // replaying tracked state on the next non-dispatch command.
         trace_host_root(true, idx, "SetGraphicsRootDescriptorTable", self_);
@@ -4325,7 +4423,8 @@ unsafe extern "system" fn hk_c_set_c1(
     src: u32,
     off: u32,
 ) {
-    if mh_emu::cl_emu_active(self_ as *mut c_void) {
+    let (_, c_active) = mh_emu::cl_stage_emu_flags(self_ as *mut c_void);
+    if c_active {
         // Emulation owns the driver state: track only; the host is restored by
         // replaying tracked state on the next non-dispatch command.
         trace_host_root(false, idx, "SetComputeRoot32BitConstant", self_);
@@ -4350,7 +4449,8 @@ unsafe extern "system" fn hk_g_set_c1(
     src: u32,
     off: u32,
 ) {
-    if mh_emu::cl_emu_active(self_ as *mut c_void) {
+    let (g_active, _) = mh_emu::cl_stage_emu_flags(self_ as *mut c_void);
+    if g_active {
         // Emulation owns the driver state: track only; the host is restored by
         // replaying tracked state on the next non-dispatch command.
         trace_host_root(true, idx, "SetGraphicsRoot32BitConstant", self_);
@@ -4376,7 +4476,8 @@ unsafe extern "system" fn hk_c_set_cn(
     src: *const c_void,
     off: u32,
 ) {
-    if mh_emu::cl_emu_active(self_ as *mut c_void) {
+    let (_, c_active) = mh_emu::cl_stage_emu_flags(self_ as *mut c_void);
+    if c_active {
         // Emulation owns the driver state: track only; the host is restored by
         // replaying tracked state on the next non-dispatch command.
         trace_host_root(false, idx, "SetComputeRoot32BitConstants", self_);
@@ -4410,7 +4511,8 @@ unsafe extern "system" fn hk_g_set_cn(
     src: *const c_void,
     off: u32,
 ) {
-    if mh_emu::cl_emu_active(self_ as *mut c_void) {
+    let (g_active, _) = mh_emu::cl_stage_emu_flags(self_ as *mut c_void);
+    if g_active {
         // Emulation owns the driver state: track only; the host is restored by
         // replaying tracked state on the next non-dispatch command.
         trace_host_root(true, idx, "SetGraphicsRoot32BitConstants", self_);
@@ -4442,7 +4544,8 @@ unsafe extern "system" fn hk_c_set_cbv(
     idx: u32,
     va: D3D12GpuVirtualAddress,
 ) {
-    if mh_emu::cl_emu_active(self_ as *mut c_void) {
+    let (_, c_active) = mh_emu::cl_stage_emu_flags(self_ as *mut c_void);
+    if c_active {
         // Emulation owns the driver state: track only; the host is restored by
         // replaying tracked state on the next non-dispatch command.
         trace_host_root(false, idx, "SetComputeRootConstantBufferView", self_);
@@ -4466,7 +4569,8 @@ unsafe extern "system" fn hk_g_set_cbv(
     idx: u32,
     va: D3D12GpuVirtualAddress,
 ) {
-    if mh_emu::cl_emu_active(self_ as *mut c_void) {
+    let (g_active, _) = mh_emu::cl_stage_emu_flags(self_ as *mut c_void);
+    if g_active {
         // Emulation owns the driver state: track only; the host is restored by
         // replaying tracked state on the next non-dispatch command.
         trace_host_root(true, idx, "SetGraphicsRootConstantBufferView", self_);
@@ -4490,7 +4594,8 @@ unsafe extern "system" fn hk_c_set_srv(
     idx: u32,
     va: D3D12GpuVirtualAddress,
 ) {
-    if mh_emu::cl_emu_active(self_ as *mut c_void) {
+    let (_, c_active) = mh_emu::cl_stage_emu_flags(self_ as *mut c_void);
+    if c_active {
         // Emulation owns the driver state: track only; the host is restored by
         // replaying tracked state on the next non-dispatch command.
         trace_host_root(false, idx, "SetComputeRootShaderResourceView", self_);
@@ -4514,7 +4619,8 @@ unsafe extern "system" fn hk_g_set_srv(
     idx: u32,
     va: D3D12GpuVirtualAddress,
 ) {
-    if mh_emu::cl_emu_active(self_ as *mut c_void) {
+    let (g_active, _) = mh_emu::cl_stage_emu_flags(self_ as *mut c_void);
+    if g_active {
         // Emulation owns the driver state: track only; the host is restored by
         // replaying tracked state on the next non-dispatch command.
         trace_host_root(true, idx, "SetGraphicsRootShaderResourceView", self_);
@@ -4538,7 +4644,8 @@ unsafe extern "system" fn hk_c_set_uav(
     idx: u32,
     va: D3D12GpuVirtualAddress,
 ) {
-    if mh_emu::cl_emu_active(self_ as *mut c_void) {
+    let (_, c_active) = mh_emu::cl_stage_emu_flags(self_ as *mut c_void);
+    if c_active {
         // Emulation owns the driver state: track only; the host is restored by
         // replaying tracked state on the next non-dispatch command.
         trace_host_root(false, idx, "SetComputeRootUnorderedAccessView", self_);
@@ -4562,7 +4669,8 @@ unsafe extern "system" fn hk_g_set_uav(
     idx: u32,
     va: D3D12GpuVirtualAddress,
 ) {
-    if mh_emu::cl_emu_active(self_ as *mut c_void) {
+    let (g_active, _) = mh_emu::cl_stage_emu_flags(self_ as *mut c_void);
+    if g_active {
         // Emulation owns the driver state: track only; the host is restored by
         // replaying tracked state on the next non-dispatch command.
         trace_host_root(true, idx, "SetGraphicsRootUnorderedAccessView", self_);
@@ -6807,6 +6915,10 @@ mod tests {
             format: 0,
         };
         if dirty_active {
+            // `mh-emu` owns explicit per-stage dirty flags; activating
+            // emulation alone no longer marks stages dirty.
+            s.compute_state_dirty = true;
+            s.graphics_state_dirty = true;
             mh_emu::track::set_emu_active(&mut s, true);
         }
     }
@@ -6814,7 +6926,6 @@ mod tests {
     fn re_dirty_both(cl: usize) {
         let arc = mh_emu::track::get_cl_state(cl).expect("cl state");
         let mut s = arc.lock().unwrap();
-        // SAFETY-free: `set_emu_active(true)` re-marks both dirty flags.
         s.compute_state_dirty = true;
         s.graphics_state_dirty = true;
         if !s.emu_active {
@@ -7043,19 +7154,13 @@ mod tests {
         seed_host_state(cl, false);
         let cl_ptr = &mut *obj as *mut FakeComObject as *mut ID3D12GraphicsCommandList;
 
-        // Pre-existing tracked bindings that the restore path must replay.
+        // Pre-existing tracked host bindings (clean flags: this CL is not
+        // emu-active under the `mh-emu` per-stage flags).
         mh_emu::track::on_cmd_root_va(cl, false, 0, 1, 0xCAFE);
         mh_emu::track::on_cmd_root_table(cl, true, 0, 0xBEEF);
-        {
-            let arc = mh_emu::track::get_cl_state(cl).expect("cl state");
-            let mut s = arc.lock().unwrap();
-            // Dirty flags stay set while this CL itself is not emu-active.
-            s.compute_state_dirty = true;
-            s.graphics_state_dirty = true;
-            assert!(!s.emu_active);
-        }
         // Keep the global `any_emu_active()` gate satisfied from a peer CL so
-        // the non-deferred path actually performs `restore_host_state_if_emu_active`.
+        // the non-deferred path actually enters `restore_host_state_if_emu_active`
+        // (where both per-stage restores early-out as clean/no-op).
         let peer = cl.wrapping_add(0x10000);
         let peer_arc = mh_emu::track::get_cl_state(peer).expect("peer cl state");
         {
@@ -7063,18 +7168,20 @@ mod tests {
             mh_emu::track::set_emu_active(&mut ps, true);
         }
         assert!(!mh_emu::cl_emu_active(cl_ptr as *mut c_void));
+        assert_eq!(
+            mh_emu::cl_stage_emu_flags(cl_ptr as *mut c_void),
+            (false, false)
+        );
 
         // SAFETY: Fake hooked command list; CBV virtual address is a plain value.
         unsafe { hk_c_set_cbv(cl_ptr, 2, 0x1234) };
-        assert_eq!(HOST_TEST_PSO_CALLS.load(Ordering::Relaxed), 1);
-        assert_eq!(HOST_TEST_PSO_LAST.load(Ordering::Relaxed), HOST_TEST_PSO);
-        assert_eq!(HOST_TEST_CMP_RS_CALLS.load(Ordering::Relaxed), 1);
-        assert_eq!(HOST_TEST_CMP_RS_LAST.load(Ordering::Relaxed), HOST_TEST_CMP_RS);
+        assert_eq!(HOST_TEST_PSO_CALLS.load(Ordering::Relaxed), 0);
+        assert_eq!(HOST_TEST_CMP_RS_CALLS.load(Ordering::Relaxed), 0);
         assert_eq!(HOST_TEST_GFX_RS_CALLS.load(Ordering::Relaxed), 0);
         assert_eq!(HOST_TEST_IB_CALLS.load(Ordering::Relaxed), 0);
         assert_eq!(HOST_TEST_TOPO_CALLS.load(Ordering::Relaxed), 0);
-        // One replay of the old CBV (root 1) plus the forward of the new CBV (root 2).
-        assert_eq!(HOST_TEST_ROOT_FWD_CALLS.load(Ordering::Relaxed), 2);
+        // Forward of the new CBV (root 2) only; restore was a clean no-op.
+        assert_eq!(HOST_TEST_ROOT_FWD_CALLS.load(Ordering::Relaxed), 1);
         assert_eq!(HOST_TEST_ROOT_FWD_LAST_SLOT.load(Ordering::Relaxed), 6);
         assert_eq!(HOST_TEST_ROOT_FWD_LAST_IDX.load(Ordering::Relaxed), 2);
         {
@@ -7084,21 +7191,18 @@ mod tests {
             assert_eq!(s.cmp.args[1], mh_emu::track::RootArg::Cbv(0xCAFE));
             assert_eq!(s.cmp.args[2], mh_emu::track::RootArg::Cbv(0x1234));
             assert!(!s.compute_state_dirty);
-            assert!(s.graphics_state_dirty);
+            assert!(!s.graphics_state_dirty);
             assert!(!s.emu_active);
         }
 
         // SAFETY: Fake hooked command list; CBV virtual address is a plain value.
         unsafe { hk_g_set_cbv(cl_ptr, 3, 0x5678) };
-        assert_eq!(HOST_TEST_PSO_CALLS.load(Ordering::Relaxed), 2);
-        assert_eq!(HOST_TEST_GFX_RS_CALLS.load(Ordering::Relaxed), 1);
-        assert_eq!(HOST_TEST_GFX_RS_LAST.load(Ordering::Relaxed), HOST_TEST_GFX_RS);
-        assert_eq!(HOST_TEST_IB_CALLS.load(Ordering::Relaxed), 1);
-        assert_eq!(HOST_TEST_IB_LAST.load(Ordering::Relaxed), HOST_TEST_IB_VA);
-        assert_eq!(HOST_TEST_TOPO_CALLS.load(Ordering::Relaxed), 1);
-        assert_eq!(HOST_TEST_TOPO_LAST.load(Ordering::Relaxed), HOST_TEST_TOPO as usize);
-        // Replay of old graphics table (root 0) + forward of the new CBV (root 3).
-        assert_eq!(HOST_TEST_ROOT_FWD_CALLS.load(Ordering::Relaxed), 4);
+        assert_eq!(HOST_TEST_PSO_CALLS.load(Ordering::Relaxed), 0);
+        assert_eq!(HOST_TEST_GFX_RS_CALLS.load(Ordering::Relaxed), 0);
+        assert_eq!(HOST_TEST_IB_CALLS.load(Ordering::Relaxed), 0);
+        assert_eq!(HOST_TEST_TOPO_CALLS.load(Ordering::Relaxed), 0);
+        // Forward of the new CBV (root 3) only; restore was a clean no-op.
+        assert_eq!(HOST_TEST_ROOT_FWD_CALLS.load(Ordering::Relaxed), 2);
         assert_eq!(HOST_TEST_ROOT_FWD_LAST_SLOT.load(Ordering::Relaxed), 7);
         assert_eq!(HOST_TEST_ROOT_FWD_LAST_IDX.load(Ordering::Relaxed), 3);
         {
@@ -7331,5 +7435,440 @@ mod tests {
             assert!(!s.graphics_state_dirty);
             assert!(!s.emu_active);
         }
+    }
+
+    // -----------------------------------------------------------------------
+    // Hotfix v0.10.9: per-stage deferral + lock-free ops cache + bench
+    // -----------------------------------------------------------------------
+
+    /// Marks only the requested emulation stage(s) dirty while keeping
+    /// `emu_active == true` (and the global active counter balanced).
+    fn seed_only_stage_dirty(cl: usize, graphics: bool, compute: bool) {
+        let arc = mh_emu::track::get_cl_state(cl).expect("cl state");
+        let mut s = arc.lock().unwrap();
+        if !s.emu_active {
+            mh_emu::track::set_emu_active(&mut s, true);
+        }
+        s.graphics_state_dirty = graphics;
+        s.compute_state_dirty = compute;
+    }
+
+    fn reset_host_test_counters() {
+        HOST_TEST_PSO_CALLS.store(0, Ordering::Relaxed);
+        HOST_TEST_CMP_RS_CALLS.store(0, Ordering::Relaxed);
+        HOST_TEST_GFX_RS_CALLS.store(0, Ordering::Relaxed);
+        HOST_TEST_IB_CALLS.store(0, Ordering::Relaxed);
+        HOST_TEST_TOPO_CALLS.store(0, Ordering::Relaxed);
+        HOST_TEST_ROOT_FWD_CALLS.store(0, Ordering::Relaxed);
+        HOST_TEST_ROOT_FWD_LAST_SLOT.store(0, Ordering::Relaxed);
+        HOST_TEST_ROOT_FWD_LAST_IDX.store(0, Ordering::Relaxed);
+        HOST_TEST_DESC_HEAPS_CALLS.store(0, Ordering::Relaxed);
+        HOST_TEST_DISPATCH_CALLS.store(0, Ordering::Relaxed);
+        HOST_TEST_DRAW_IDX_CALLS.store(0, Ordering::Relaxed);
+    }
+
+    fn assert_zero_host_driver_calls() {
+        assert_eq!(HOST_TEST_PSO_CALLS.load(Ordering::Relaxed), 0, "PSO");
+        assert_eq!(HOST_TEST_CMP_RS_CALLS.load(Ordering::Relaxed), 0, "CMP_RS");
+        assert_eq!(HOST_TEST_GFX_RS_CALLS.load(Ordering::Relaxed), 0, "GFX_RS");
+        assert_eq!(HOST_TEST_IB_CALLS.load(Ordering::Relaxed), 0, "IB");
+        assert_eq!(HOST_TEST_TOPO_CALLS.load(Ordering::Relaxed), 0, "TOPO");
+        assert_eq!(
+            HOST_TEST_ROOT_FWD_CALLS.load(Ordering::Relaxed),
+            0,
+            "ROOT_FWD"
+        );
+    }
+
+    fn ops_snapshot(o: &EmuClOps) -> Vec<Option<usize>> {
+        vec![
+            o.resource_barrier.map(|f| f as usize),
+            o.set_pipeline_state.map(|f| f as usize),
+            o.set_compute_rs.map(|f| f as usize),
+            o.set_graphics_rs.map(|f| f as usize),
+            o.set_compute_table.map(|f| f as usize),
+            o.set_graphics_table.map(|f| f as usize),
+            o.set_compute_consts.map(|f| f as usize),
+            o.set_graphics_consts.map(|f| f as usize),
+            o.set_compute_cbv.map(|f| f as usize),
+            o.set_graphics_cbv.map(|f| f as usize),
+            o.set_compute_srv.map(|f| f as usize),
+            o.set_graphics_srv.map(|f| f as usize),
+            o.set_compute_uav.map(|f| f as usize),
+            o.set_graphics_uav.map(|f| f as usize),
+            o.ia_set_index_buffer.map(|f| f as usize),
+            o.ia_set_primitive_topology.map(|f| f as usize),
+            o.dispatch.map(|f| f as usize),
+            o.draw_indexed_instanced.map(|f| f as usize),
+            o.draw_instanced.map(|f| f as usize),
+            o.execute_indirect.map(|f| f as usize),
+            o.copy_buffer_region.map(|f| f as usize),
+            o.end_query.map(|f| f as usize),
+            o.resolve_query_data.map(|f| f as usize),
+            o.create_buffer.map(|f| f as usize),
+            o.create_command_signature.map(|f| f as usize),
+            o.create_compute_pso.map(|f| f as usize),
+            o.create_gfx_pso.map(|f| f as usize),
+            o.create_root_signature.map(|f| f as usize),
+        ]
+    }
+
+    #[test]
+    fn graphics_root_setters_deferred_when_only_graphics_active() {
+        let _serial = lock_tests();
+        reset_all_hook_tables_for_tests();
+        let (mut obj, _vt, _guard) = make_host_isolation_cl();
+        let cl = &mut *obj as *mut FakeComObject as usize;
+        seed_host_state(cl, false);
+        seed_only_stage_dirty(cl, true, false);
+        reset_host_test_counters();
+        let cl_void = &mut *obj as *mut FakeComObject as *mut c_void;
+        assert_eq!(mh_emu::cl_stage_emu_flags(cl_void), (true, false));
+        assert!(mh_emu::cl_emu_graphics_active(cl_void));
+        assert!(!mh_emu::cl_emu_compute_active(cl_void));
+        let cl_ptr = &mut *obj as *mut FakeComObject as *mut ID3D12GraphicsCommandList;
+
+        let consts = [0x1111u32, 0x2222u32];
+        // SAFETY: Fake hooked command list; args are plain values/stack pointers.
+        unsafe {
+            hk_g_set_table(cl_ptr, 3, D3D12GpuDescriptorHandle { ptr: 0xAAAA });
+            hk_g_set_c1(cl_ptr, 4, 0x11, 0);
+            hk_g_set_cn(cl_ptr, 5, 2, consts.as_ptr() as *const c_void, 0);
+            hk_g_set_cbv(cl_ptr, 6, 0x2000);
+            hk_g_set_srv(cl_ptr, 7, 0x3000);
+            hk_g_set_uav(cl_ptr, 8, 0x4000);
+        }
+        assert_zero_host_driver_calls();
+        {
+            let arc = mh_emu::track::get_cl_state(cl).expect("cl state");
+            let s = arc.lock().unwrap();
+            assert_eq!(s.gfx.args[3], mh_emu::track::RootArg::Table(0xAAAA));
+            assert_eq!(s.gfx.args[4], mh_emu::track::RootArg::Consts(vec![0x11]));
+            assert_eq!(
+                s.gfx.args[5],
+                mh_emu::track::RootArg::Consts(vec![0x1111, 0x2222])
+            );
+            assert_eq!(s.gfx.args[6], mh_emu::track::RootArg::Cbv(0x2000));
+            assert_eq!(s.gfx.args[7], mh_emu::track::RootArg::Srv(0x3000));
+            assert_eq!(s.gfx.args[8], mh_emu::track::RootArg::Uav(0x4000));
+            assert!(s.graphics_state_dirty);
+            assert!(!s.compute_state_dirty);
+            assert!(s.emu_active);
+        }
+
+        // Symmetric: only compute active -> graphics setter must forward to the
+        // driver and must not restore (graphics was already clean).
+        seed_host_state(cl, false);
+        seed_only_stage_dirty(cl, false, true);
+        reset_host_test_counters();
+        // SAFETY: Fake hooked command list; `cl_void` is a live fake COM pointer.
+        assert_eq!(
+            mh_emu::cl_stage_emu_flags(&mut *obj as *mut FakeComObject as *mut c_void),
+            (false, true)
+        );
+        // SAFETY: Fake hooked command list; descriptor handle is a plain value.
+        unsafe { hk_g_set_table(cl_ptr, 2, D3D12GpuDescriptorHandle { ptr: 0x7777 }) };
+        assert_eq!(HOST_TEST_ROOT_FWD_CALLS.load(Ordering::Relaxed), 1);
+        assert_eq!(HOST_TEST_ROOT_FWD_LAST_SLOT.load(Ordering::Relaxed), 1);
+        assert_eq!(HOST_TEST_ROOT_FWD_LAST_IDX.load(Ordering::Relaxed), 2);
+        assert_eq!(HOST_TEST_PSO_CALLS.load(Ordering::Relaxed), 0);
+        assert_eq!(HOST_TEST_GFX_RS_CALLS.load(Ordering::Relaxed), 0);
+        assert_eq!(HOST_TEST_CMP_RS_CALLS.load(Ordering::Relaxed), 0);
+        assert_eq!(HOST_TEST_IB_CALLS.load(Ordering::Relaxed), 0);
+        assert_eq!(HOST_TEST_TOPO_CALLS.load(Ordering::Relaxed), 0);
+        {
+            let arc = mh_emu::track::get_cl_state(cl).expect("cl state");
+            let s = arc.lock().unwrap();
+            assert_eq!(s.gfx.args[2], mh_emu::track::RootArg::Table(0x7777));
+            assert!(!s.graphics_state_dirty);
+            assert!(s.compute_state_dirty);
+            assert!(s.emu_active);
+        }
+    }
+
+    #[test]
+    fn compute_root_setter_forwards_without_defer_or_compute_restore_when_only_graphics_active() {
+        let _serial = lock_tests();
+        reset_all_hook_tables_for_tests();
+        let (mut obj, _vt, _guard) = make_host_isolation_cl();
+        let cl = &mut *obj as *mut FakeComObject as usize;
+        seed_host_state(cl, false);
+        seed_only_stage_dirty(cl, true, false);
+        reset_host_test_counters();
+        let cl_ptr = &mut *obj as *mut FakeComObject as *mut ID3D12GraphicsCommandList;
+
+        // SAFETY: Fake hooked command list; descriptor handle is a plain value.
+        unsafe { hk_c_set_table(cl_ptr, 7, D3D12GpuDescriptorHandle { ptr: 0x5151 }) };
+        assert_eq!(
+            HOST_TEST_ROOT_FWD_CALLS.load(Ordering::Relaxed),
+            1,
+            "compute setter must forward when only graphics is active"
+        );
+        assert_eq!(HOST_TEST_ROOT_FWD_LAST_SLOT.load(Ordering::Relaxed), 0);
+        assert_eq!(HOST_TEST_ROOT_FWD_LAST_IDX.load(Ordering::Relaxed), 7);
+        // No compute restore (compute was clean) and no graphics restore.
+        assert_eq!(HOST_TEST_PSO_CALLS.load(Ordering::Relaxed), 0);
+        assert_eq!(HOST_TEST_CMP_RS_CALLS.load(Ordering::Relaxed), 0);
+        assert_eq!(HOST_TEST_GFX_RS_CALLS.load(Ordering::Relaxed), 0);
+        assert_eq!(HOST_TEST_IB_CALLS.load(Ordering::Relaxed), 0);
+        assert_eq!(HOST_TEST_TOPO_CALLS.load(Ordering::Relaxed), 0);
+        {
+            let arc = mh_emu::track::get_cl_state(cl).expect("cl state");
+            let s = arc.lock().unwrap();
+            assert_eq!(s.cmp.args[7], mh_emu::track::RootArg::Table(0x5151));
+            assert!(s.graphics_state_dirty);
+            assert!(!s.compute_state_dirty);
+            assert!(s.emu_active);
+        }
+    }
+
+    #[test]
+    fn root_signature_hooks_only_prepare_dirty_matching_stage() {
+        let _serial = lock_tests();
+        reset_all_hook_tables_for_tests();
+        let (mut obj, _vt, _guard) = make_host_isolation_cl();
+        let cl = &mut *obj as *mut FakeComObject as usize;
+        let cl_ptr = &mut *obj as *mut FakeComObject as *mut ID3D12GraphicsCommandList;
+
+        const NEW_GFX_RS: usize = 0x3100;
+        const NEW_CMP_RS: usize = 0x2100;
+
+        // Only compute dirty: graphics RS hook must not prepare/restore graphics.
+        seed_host_state(cl, false);
+        seed_only_stage_dirty(cl, false, true);
+        reset_host_test_counters();
+        // SAFETY: Fake hooked command list; RS token is an opaque non-null value.
+        unsafe { hk_cl_set_graphics_rs(cl_ptr, NEW_GFX_RS as *mut c_void) };
+        assert_eq!(HOST_TEST_GFX_RS_CALLS.load(Ordering::Relaxed), 1);
+        assert_eq!(HOST_TEST_GFX_RS_LAST.load(Ordering::Relaxed), NEW_GFX_RS);
+        assert_eq!(HOST_TEST_PSO_CALLS.load(Ordering::Relaxed), 0);
+        assert_eq!(HOST_TEST_CMP_RS_CALLS.load(Ordering::Relaxed), 0);
+        assert_eq!(HOST_TEST_IB_CALLS.load(Ordering::Relaxed), 0);
+        assert_eq!(HOST_TEST_TOPO_CALLS.load(Ordering::Relaxed), 0);
+        {
+            let arc = mh_emu::track::get_cl_state(cl).expect("cl state");
+            let s = arc.lock().unwrap();
+            assert_eq!(s.gfx.rs, NEW_GFX_RS);
+            assert!(!s.graphics_state_dirty);
+            assert!(s.compute_state_dirty);
+            assert!(s.emu_active);
+        }
+
+        // Only graphics dirty: compute RS hook must not prepare/restore compute.
+        seed_host_state(cl, false);
+        seed_only_stage_dirty(cl, true, false);
+        reset_host_test_counters();
+        // SAFETY: Fake hooked command list; RS token is an opaque non-null value.
+        unsafe { hk_cl_set_compute_rs(cl_ptr, NEW_CMP_RS as *mut c_void) };
+        assert_eq!(HOST_TEST_CMP_RS_CALLS.load(Ordering::Relaxed), 1);
+        assert_eq!(HOST_TEST_CMP_RS_LAST.load(Ordering::Relaxed), NEW_CMP_RS);
+        assert_eq!(HOST_TEST_PSO_CALLS.load(Ordering::Relaxed), 0);
+        assert_eq!(HOST_TEST_GFX_RS_CALLS.load(Ordering::Relaxed), 0);
+        assert_eq!(HOST_TEST_IB_CALLS.load(Ordering::Relaxed), 0);
+        assert_eq!(HOST_TEST_TOPO_CALLS.load(Ordering::Relaxed), 0);
+        {
+            let arc = mh_emu::track::get_cl_state(cl).expect("cl state");
+            let s = arc.lock().unwrap();
+            assert_eq!(s.cmp.rs, NEW_CMP_RS);
+            assert!(!s.compute_state_dirty);
+            assert!(s.graphics_state_dirty);
+            assert!(s.emu_active);
+        }
+    }
+
+    #[test]
+    fn ops_cache_epoch_invalidation_and_multithread_hits() {
+        let _serial = lock_tests();
+        reset_all_hook_tables_for_tests();
+        type FnExecInd = unsafe extern "system" fn(
+            *mut ID3D12GraphicsCommandList,
+            *mut c_void,
+            u32,
+            *mut c_void,
+            u64,
+            *mut c_void,
+            u64,
+        );
+        let orig_a: FnExecInd = fake_orig_exec_indirect_a;
+        let orig_b: FnExecInd = fake_orig_exec_indirect_b;
+        let vt = make_vtable();
+        vt[slots::CL_EXECUTE_INDIRECT] = fake_orig_exec_indirect_a as *const () as *mut c_void;
+        let mut obj = fake_cl(
+            vt.as_ptr() as *const c_void,
+            CAP_GRAPHICS | CAP_LIST4 | CAP_LIST6 | CAP_LIST7,
+        );
+        let cl_addr = &mut obj as *mut FakeComObject as usize;
+        let cl_ptr = &mut obj as *mut FakeComObject as *mut c_void;
+        // SAFETY: Fake CL with a valid 81-slot heap vtable; slot 59 has an original.
+        unsafe {
+            T_CL_EXECUTE_INDIRECT.hook_slot(
+                cl_ptr,
+                slots::CL_EXECUTE_INDIRECT,
+                hk_cl_execute_indirect as *const () as *mut c_void,
+            );
+        }
+        // SAFETY: `cl_ptr` is a live fake hooked command list.
+        let ops_a = unsafe { make_emu_cl_ops(cl_ptr) };
+        let expected_a = ops_snapshot(&ops_a);
+        assert_eq!(ops_a.execute_indirect.map(|f| f as usize), Some(orig_a as usize));
+
+        // Warm TLS + shared cache, then hammer it from 4 threads: every thread
+        // must observe the exact same pointers without recomputing originals.
+        let expected_a_threads = expected_a.clone();
+        let handles: Vec<_> = (0..4)
+            .map(|_| {
+                let expected = expected_a_threads.clone();
+                std::thread::spawn(move || {
+                    let cl_ptr = cl_addr as *mut c_void;
+                    for _ in 0..256 {
+                        // SAFETY: `obj` stays alive until all threads join.
+                        let ops = unsafe { make_emu_cl_ops(cl_ptr) };
+                        assert_eq!(ops_snapshot(&ops), expected);
+                    }
+                })
+            })
+            .collect();
+        for h in handles {
+            h.join().expect("ops cache worker panicked");
+        }
+
+        // Simulate D3D12Core rewriting the same-vtable slot / Reset: bump epoch
+        // via invalidate_cl_ops and verify no stale original is ever returned.
+        // SAFETY: Same fake object; new original is a valid matching function.
+        unsafe {
+            vt[slots::CL_EXECUTE_INDIRECT] =
+                fake_orig_exec_indirect_b as *const () as *mut c_void;
+            T_CL_EXECUTE_INDIRECT.hook_slot(
+                cl_ptr,
+                slots::CL_EXECUTE_INDIRECT,
+                hk_cl_execute_indirect as *const () as *mut c_void,
+            );
+        }
+        let epoch_before = CL_OPS_EPOCH.load(Ordering::Acquire);
+        invalidate_cl_ops(cl_addr);
+        assert_eq!(CL_OPS_EPOCH.load(Ordering::Acquire), epoch_before + 1);
+
+        // SAFETY: `cl_ptr` is a live fake hooked command list.
+        let ops_b = unsafe { make_emu_cl_ops(cl_ptr) };
+        let expected_b = ops_snapshot(&ops_b);
+        assert_eq!(ops_b.execute_indirect.map(|f| f as usize), Some(orig_b as usize));
+        assert_ne!(expected_a, expected_b);
+        let expected_b_threads = expected_b.clone();
+        let handles: Vec<_> = (0..4)
+            .map(|_| {
+                let expected = expected_b_threads.clone();
+                std::thread::spawn(move || {
+                    let cl_ptr = cl_addr as *mut c_void;
+                    for _ in 0..128 {
+                        // SAFETY: `obj` stays alive until all threads join.
+                        let ops = unsafe { make_emu_cl_ops(cl_ptr) };
+                        assert_eq!(ops_snapshot(&ops), expected);
+                    }
+                })
+            })
+            .collect();
+        for h in handles {
+            h.join().expect("ops cache worker panicked");
+        }
+
+        // Vtable pointer swap without explicit invalidation also misses the TLS
+        // entry (key includes current vtable word) and resolves the new original.
+        let vt2 = make_vtable();
+        vt2[slots::CL_EXECUTE_INDIRECT] = fake_orig_exec_indirect_a as *const () as *mut c_void;
+        obj.vtbl = vt2.as_ptr() as *const c_void;
+        assert_eq!(obj.vtbl, vt2.as_ptr() as *const c_void);
+        // SAFETY: Fake object now points at `vt2`, which has the original in slot 59.
+        unsafe {
+            T_CL_EXECUTE_INDIRECT.hook_slot(
+                cl_ptr,
+                slots::CL_EXECUTE_INDIRECT,
+                hk_cl_execute_indirect as *const () as *mut c_void,
+            );
+            let ops = make_emu_cl_ops(cl_ptr);
+            assert_eq!(ops.execute_indirect.map(|f| f as usize), Some(orig_a as usize));
+        }
+        invalidate_cl_ops(cl_addr);
+    }
+
+    #[test]
+    fn virtual_query_not_in_command_list_hot_paths() {
+        let src = include_str!("hooks.rs");
+        let prod = src.split_once("mod tests").expect("tests module").0;
+        let (install, hooks_part) = prod
+            .split_once("// CommandList hooks")
+            .expect("command-list hook marker");
+        assert!(
+            install.contains("VirtualQuery"),
+            "VirtualQuery must exist in install-time vtable probing"
+        );
+        assert!(
+            !hooks_part.contains("VirtualQuery"),
+            "VirtualQuery must not be reachable from command-list hooks/hot paths"
+        );
+        assert!(
+            !hooks_part.contains("readable_prefix_slots"),
+            "readable_prefix_slots is install-only and must not be called from hooks"
+        );
+    }
+
+    #[test]
+    fn bench_dispatch_mesh_graphics_roots_4_threads() {
+        let _serial = lock_tests();
+        reset_all_hook_tables_for_tests();
+        let mut items = Vec::new();
+        for _ in 0..4 {
+            let (obj, vt, guard) = make_host_isolation_cl();
+            let cl = &*obj as *const FakeComObject as usize;
+            seed_host_state(cl, false);
+            seed_only_stage_dirty(cl, true, false);
+            items.push((obj, vt, guard, cl));
+        }
+        reset_host_test_counters();
+
+        const ITERS: u32 = 5_000;
+        let start = std::time::Instant::now();
+        let handles: Vec<_> = items
+            .iter()
+            .map(|(_, _, _, cl_addr)| {
+                let cl_addr = *cl_addr;
+                std::thread::spawn(move || {
+                    let cl_gfx = cl_addr as *mut c_void as *mut ID3D12GraphicsCommandList;
+                    let cl_mesh = cl_addr as *mut c_void as *mut ID3D12GraphicsCommandList6;
+                    for i in 0..ITERS {
+                        // SAFETY: Fake hooked CL stays alive until all workers join;
+                        // HandleDispatchMesh returns false (non-emu PSO), no GPU needed.
+                        unsafe {
+                            hk_cl_dispatch_mesh(cl_mesh, 1, 1, 1);
+                            hk_g_set_table(
+                                cl_gfx,
+                                0,
+                                D3D12GpuDescriptorHandle {
+                                    ptr: u64::from(i) + 1,
+                                },
+                            );
+                            hk_g_set_cbv(cl_gfx, 1, u64::from(i) + 1);
+                        }
+                    }
+                })
+            })
+            .collect();
+        for h in handles {
+            h.join().expect("bench worker panicked");
+        }
+        let elapsed = start.elapsed();
+        let draws = u64::from(ITERS) * 4;
+        let us_per_draw = elapsed.as_secs_f64() * 1e6 / draws as f64;
+        println!(
+            "bench_v0_10_9: {draws} interleaved DispatchMesh+SetGraphicsRoot* in {:?} = {:.2} us/draw",
+            elapsed, us_per_draw
+        );
+        assert!(
+            elapsed.as_secs_f64() < 5.0,
+            "benchmark must stay deterministic/fast (<5s), took {:?}",
+            elapsed
+        );
+        assert_zero_host_driver_calls();
+        // Drop guards after joining threads.
+        drop(items);
     }
 }

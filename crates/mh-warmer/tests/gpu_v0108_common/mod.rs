@@ -972,6 +972,16 @@ pub unsafe fn record_rt_copy_to_readback(
     rt: &ComPtr<ID3D12Resource>,
     rb: &ComPtr<ID3D12Resource>,
 ) {
+    // SAFETY: caller guarantees CL/RT/readback are live and in valid states.
+    unsafe { record_rt_copy_to_readback_at(cl, rt, rb, 0) };
+}
+
+pub unsafe fn record_rt_copy_to_readback_at(
+    cl: *mut ID3D12GraphicsCommandList,
+    rt: &ComPtr<ID3D12Resource>,
+    rb: &ComPtr<ID3D12Resource>,
+    dst_offset: u64,
+) {
     let rt_to_copy = D3D12ResourceBarrier {
         typ: D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
         flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
@@ -990,7 +1000,7 @@ pub unsafe fn record_rt_copy_to_readback(
         _pad: 0,
         data: D3D12TextureCopyLocationUnion {
             placed_footprint: D3D12PlacedSubresourceFootprint {
-                offset: 0,
+                offset: dst_offset,
                 format: DXGI_FORMAT_R8G8B8A8_UNORM,
                 width: RT_SIZE,
                 height: RT_SIZE,
@@ -1012,6 +1022,27 @@ pub unsafe fn record_rt_copy_to_readback(
         wrap_resource_barrier(cl, 1, &rt_to_copy);
         cl_copy_texture_region(cl, &dst_loc, &src_loc);
     }
+}
+
+/// Reads one RGBA8 pixel at `offset` (byte offset into the readback buffer).
+pub fn readback_pixel_at(rb: &ComPtr<ID3D12Resource>, offset: u64) -> u32 {
+    let range = D3D12Range {
+        begin: 0,
+        end: (offset + 4) as usize,
+    };
+    let mut p: *mut c_void = ptr::null_mut();
+    // SAFETY: `rb` is a live READBACK resource covering `offset + 4`.
+    let hr = unsafe { ((*(*rb.as_ptr()).vtbl).map)(rb.as_ptr(), 0, &range, &mut p) };
+    assert!(
+        hr >= 0 && !p.is_null(),
+        "Map readback hr=0x{:08x}",
+        hr as u32
+    );
+    // SAFETY: mapped readback covers `offset + 4`.
+    let pixel = unsafe { *((p as *const u8).add(offset as usize) as *const u32) };
+    // SAFETY: unmap readback.
+    unsafe { ((*(*rb.as_ptr()).vtbl).unmap)(rb.as_ptr(), 0, ptr::null()) };
+    pixel
 }
 
 pub fn readback_pixel(rb: &ComPtr<ID3D12Resource>) -> u32 {
