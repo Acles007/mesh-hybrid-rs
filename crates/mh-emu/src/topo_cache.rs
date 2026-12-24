@@ -18,6 +18,12 @@ use crate::root_sig::RsParamLayout;
 use crate::track::{BindState, RootArg};
 
 /// Default VRAM budget for persistent compacted index buffers (64 MiB).
+///
+/// v0.10.8 budget policy: `active_bytes + pending_bytes` share this cap.
+/// Retired values remain accounted until their per-entry last-use fence
+/// completes (`drain_released`); an `insert` that cannot fit without releasing
+/// in-flight values is a conservative no-op (never over-commits or drops
+/// resources the GPU may still reference).
 pub const DEFAULT_TOPO_CACHE_BYTES: u64 = 64 << 20;
 
 /// Minimum bytes accounted per cache entry (avoids infinite zero-size entries).
@@ -543,6 +549,11 @@ pub fn sanitize_resolved_index_count(resolved: Option<u32>, max_indices: u32) ->
 // ---------------------------------------------------------------------------
 
 struct StoreEntry<V> {
+    /// Monotonic per-instance entry identity (`0` is never assigned). Usage and
+    /// retirement are accounted by id, never by `TopologyCacheKey`, so a
+    /// retired entry and a newly inserted entry with the same key cannot alias
+    /// each other's `pending_uses`/fence across command lists.
+    id: u64,
     value: V,
     tracked_vas: Vec<u64>,
     has_table_dep: bool,
@@ -550,18 +561,41 @@ struct StoreEntry<V> {
     created_table_buf_gen: u64,
     byte_size: u64,
     last_used_tick: u64,
+    /// Highest device submission fence observed using this entry (`0` = never
+    /// used by a submitted command list yet).
+    last_used_fence: u64,
+    /// Number of recorded (possibly still unsubmitted) command list uses of
+    /// this exact entry instance. While `> 0` the entry must never be released
+    /// even if retired from the active map.
+    pending_uses: u32,
+}
+
+struct PendingRelease<V> {
+    /// Entry identity preserved across active -> retired transition.
+    id: u64,
+    value: V,
+    last_used_fence: u64,
+    /// `u64::MAX` while `pending_uses > 0` (release is blocked on submission).
+    fence: u64,
+    pending_uses: u32,
+    byte_size: u64,
 }
 
 pub struct TopoCacheStore<V> {
     entries: HashMap<TopologyCacheKey, StoreEntry<V>>,
     /// Retired values awaiting GPU completion before their COM resources may be
-    /// released. Each entry stores the fence value that must complete first.
-    pending_release: Vec<(V, u64)>,
-    /// Fence value stamped on values retired from now on. `u64::MAX` means
-    /// "hold until reset/final teardown" (no usable device fence).
-    retire_fence: u64,
+    /// released. Each entry records its instance `id`, `pending_uses`, and the
+    /// fence value that must complete first.
+    pending_release: Vec<PendingRelease<V>>,
+    /// Monotonic entry id allocator (never 0, never reused).
+    next_id: u64,
     max_bytes: u64,
-    total_bytes: u64,
+    active_bytes: u64,
+    pending_bytes: u64,
+    /// Highest `completed_fence` observed through `drain_released`. Before the
+    /// first drain call this is `None` so evictions never drop a value eagerly
+    /// without an explicit completion observation.
+    last_completed_fence: Option<u64>,
     tick: u64,
     seen_all_gen: u64,
     seen_pending_seq: u64,
@@ -576,9 +610,11 @@ impl<V> TopoCacheStore<V> {
         Self {
             entries: HashMap::new(),
             pending_release: Vec::new(),
-            retire_fence: u64::MAX,
+            next_id: 0,
             max_bytes: max_bytes.max(MIN_ENTRY_BYTES),
-            total_bytes: 0,
+            active_bytes: 0,
+            pending_bytes: 0,
+            last_completed_fence: None,
             tick: 0,
             seen_all_gen: GLOBAL_ALL_GEN.load(Ordering::Acquire),
             seen_pending_seq: GLOBAL_PENDING_SEQ.load(Ordering::Acquire),
@@ -589,12 +625,13 @@ impl<V> TopoCacheStore<V> {
         }
     }
 
-    /// Sets the fence value stamped on subsequently retired entries. The engine
-    /// stamps this with the next device submission fence value so an entry is
-    /// never destroyed while a command list that referenced it may still be in
-    /// flight.
-    pub fn set_retire_fence(&mut self, fence: u64) {
-        self.retire_fence = fence.max(1);
+    fn alloc_id(&mut self) -> u64 {
+        loop {
+            self.next_id = self.next_id.wrapping_add(1);
+            if self.next_id != 0 {
+                return self.next_id;
+            }
+        }
     }
 
     /// Number of retired values retained awaiting GPU completion.
@@ -604,19 +641,152 @@ impl<V> TopoCacheStore<V> {
 
     /// Minimum fence value among pending retired entries (for diagnostics/tests).
     pub fn pending_release_min_fence(&self) -> Option<u64> {
-        self.pending_release.iter().map(|(_, f)| *f).min()
+        self.pending_release.iter().map(|p| p.fence).min()
+    }
+
+    /// Bytes held by active cache entries.
+    pub fn active_bytes(&self) -> u64 {
+        self.active_bytes
+    }
+
+    /// Bytes held by retired entries awaiting GPU completion (`Drop` deferred).
+    pub fn pending_bytes(&self) -> u64 {
+        self.pending_bytes
+    }
+
+    /// Increments `pending_uses` on the exact entry instance `id` (active or
+    /// already retired into `pending_release`). No-op if `id` is unknown.
+    pub fn mark_used(&mut self, id: u64) {
+        if id == 0 {
+            return;
+        }
+        if let Some(e) = self.entries.values_mut().find(|e| e.id == id) {
+            e.pending_uses = e.pending_uses.saturating_add(1);
+        }
+        if let Some(p) = self.pending_release.iter_mut().find(|p| p.id == id) {
+            p.pending_uses = p.pending_uses.saturating_add(1);
+            p.fence = u64::MAX;
+        }
+    }
+
+    /// Seals a submitted command list: for every `(entry_id, use_count)` pair,
+    /// decrements that exact entry's `pending_uses` and updates its
+    /// `last_used_fence = max(last_used_fence, fence)`. A retired entry
+    /// previously blocked at `u64::MAX` becomes releasable once it reaches zero
+    /// pending uses. Never affects other entries sharing the same cache key.
+    pub fn seal_submission(&mut self, uses: &[(u64, u32)], fence: u64) {
+        let f = fence.max(1);
+        for &(id, count) in uses {
+            if id == 0 || count == 0 {
+                continue;
+            }
+            if let Some(e) = self.entries.values_mut().find(|e| e.id == id) {
+                e.last_used_fence = e.last_used_fence.max(f);
+                e.pending_uses = e.pending_uses.saturating_sub(count);
+            }
+            if let Some(p) = self.pending_release.iter_mut().find(|p| p.id == id) {
+                p.last_used_fence = p.last_used_fence.max(f);
+                p.pending_uses = p.pending_uses.saturating_sub(count);
+                if p.fence == u64::MAX && p.pending_uses == 0 {
+                    p.fence = p.last_used_fence;
+                }
+            }
+        }
+    }
+
+    /// Cancels `count` pending uses on the exact entry instance `id` for a
+    /// command list that was reset/destroyed without being submitted. If a
+    /// retired entry drops to zero pending uses its fence becomes
+    /// `last_used_fence` (`0` if never sealed, so the next `drain_released`
+    /// releases it). Never affects other entries sharing the same key.
+    pub fn cancel_pending_use(&mut self, id: u64, count: u32) {
+        if id == 0 || count == 0 {
+            return;
+        }
+        if let Some(e) = self.entries.values_mut().find(|e| e.id == id) {
+            e.pending_uses = e.pending_uses.saturating_sub(count);
+        }
+        if let Some(p) = self.pending_release.iter_mut().find(|p| p.id == id) {
+            p.pending_uses = p.pending_uses.saturating_sub(count);
+            if p.fence == u64::MAX && p.pending_uses == 0 {
+                p.fence = p.last_used_fence;
+            }
+        }
+    }
+
+    /// Forces retirement of the exact active entry instance `id` (used when a
+    /// command list that created an entry is reset/destroyed without submitting,
+    /// so a later command list cannot hit a resource whose contents were never
+    /// generated). Returns `true` if the entry was active and got retired.
+    /// Values sharing the same key under a different id are untouched.
+    pub fn force_retire_id(&mut self, id: u64, _reason: &str) -> bool {
+        if id == 0 {
+            return false;
+        }
+        let Some(key) = self
+            .entries
+            .iter()
+            .find(|(_, e)| e.id == id)
+            .map(|(k, _)| *k)
+        else {
+            return false;
+        };
+        let Some(ev) = self.entries.remove(&key) else {
+            return false;
+        };
+        self.active_bytes = self.active_bytes.saturating_sub(ev.byte_size);
+        self.invalidations += 1;
+        self.retire_value(
+            ev.id,
+            ev.value,
+            ev.byte_size,
+            ev.last_used_fence,
+            ev.pending_uses,
+        );
+        true
+    }
+
+    /// Retains a value that could not be inserted into the active cache
+    /// (budget pressure) but whose GPU resources are referenced by the command
+    /// list currently being recorded. Returns the brand-new entry `id`; the
+    /// entry is kept pending with one unsealed use so
+    /// `seal_submission`/`cancel_pending_use` for that id release it only after
+    /// the GPU fence completes (or immediately on the next drain after cancel).
+    pub fn hold_retired(&mut self, _key: TopologyCacheKey, value: V, byte_size: u64) -> u64 {
+        let cost = byte_size.max(MIN_ENTRY_BYTES);
+        let id = self.alloc_id();
+        self.pending_release.push(PendingRelease {
+            id,
+            value,
+            last_used_fence: 0,
+            fence: u64::MAX,
+            pending_uses: 1,
+            byte_size: cost,
+        });
+        self.pending_bytes = self.pending_bytes.saturating_add(cost);
+        id
     }
 
     /// Drops retired values whose stamped fence value has completed
-    /// (`fence <= completed_fence`). Entries stamped `u64::MAX` are retained.
+    /// (`fence == 0 || fence <= completed_fence`) and that have no pending
+    /// uses. Entries blocked at `u64::MAX` (unsubmitted command list) are
+    /// retained until `seal_submission` / `cancel_pending_use` unblocks them.
     pub fn drain_released(&mut self, completed_fence: u64) -> usize {
+        self.last_completed_fence = Some(
+            self.last_completed_fence
+                .map_or(completed_fence, |prev| prev.max(completed_fence)),
+        );
         let before = self.pending_release.len();
         let mut kept = Vec::with_capacity(before);
-        for (v, fence) in self.pending_release.drain(..) {
-            if fence != u64::MAX && fence <= completed_fence {
-                drop(v);
+        for p in self.pending_release.drain(..) {
+            let releasable = p.pending_uses == 0
+                && p.fence != u64::MAX
+                && (p.fence == 0 || p.fence <= completed_fence);
+            if releasable {
+                self.pending_bytes = self.pending_bytes.saturating_sub(p.byte_size);
+                drop(p.value);
             } else {
-                kept.push((v, fence));
+                kept.push(p);
             }
         }
         self.pending_release = kept;
@@ -626,10 +796,54 @@ impl<V> TopoCacheStore<V> {
     /// Releases every pending retained value (device reset / final teardown).
     pub fn clear_pending_release(&mut self) {
         self.pending_release.clear();
+        self.pending_bytes = 0;
     }
 
-    fn retire_value(&mut self, value: V) {
-        self.pending_release.push((value, self.retire_fence));
+    fn retire_value(
+        &mut self,
+        id: u64,
+        value: V,
+        byte_size: u64,
+        last_used_fence: u64,
+        pending_uses: u32,
+    ) {
+        let fence = if pending_uses > 0 {
+            u64::MAX
+        } else {
+            last_used_fence
+        };
+        self.pending_release.push(PendingRelease {
+            id,
+            value,
+            last_used_fence,
+            fence,
+            pending_uses,
+            byte_size,
+        });
+        self.pending_bytes = self.pending_bytes.saturating_add(byte_size);
+    }
+
+    fn remove_active_to_pending(&mut self, key: &TopologyCacheKey) -> bool {
+        if let Some(ev) = self.entries.remove(key) {
+            self.active_bytes = self.active_bytes.saturating_sub(ev.byte_size);
+            self.retire_value(
+                ev.id,
+                ev.value,
+                ev.byte_size,
+                ev.last_used_fence,
+                ev.pending_uses,
+            );
+            true
+        } else {
+            false
+        }
+    }
+
+    #[inline]
+    fn entry_safe_to_drop(last_completed: Option<u64>, e: &StoreEntry<V>) -> bool {
+        e.pending_uses == 0
+            && e.last_used_fence != u64::MAX
+            && last_completed.is_some_and(|c| e.last_used_fence <= c)
     }
 
     pub fn len(&self) -> usize {
@@ -640,8 +854,61 @@ impl<V> TopoCacheStore<V> {
         self.entries.is_empty()
     }
 
+    /// Total accounted bytes (active + retired-but-pending release).
     pub fn total_bytes(&self) -> u64 {
-        self.total_bytes
+        self.active_bytes.saturating_add(self.pending_bytes)
+    }
+
+    /// Returns true if `key` is currently present in the active map.
+    pub fn contains_active(&self, key: &TopologyCacheKey) -> bool {
+        self.entries.contains_key(key)
+    }
+
+    /// Returns true if `key` is an active entry that cannot be coordinated by
+    /// descriptor/table generations (a stable cache hit for admission planning).
+    pub fn active_is_table_independent(&self, key: &TopologyCacheKey) -> bool {
+        self.entries.get(key).is_some_and(|e| !e.has_table_dep)
+    }
+
+    /// Non-mutating admission gate for a batch of chunks about to be recorded.
+    /// `touched_keys` are active keys that may be hit by the batch (and therefore
+    /// must not be counted as evictable), and `new_bytes` is the conservative sum
+    /// of every chunk's entry cost (hits included).
+    ///
+    /// Returns `true` only if active entries can be admitted via `insert_checked`
+    /// without `active_bytes + pending_bytes` ever exceeding `max_bytes`: pending
+    /// retired values are never reclaimable, and only already-completed active
+    /// entries outside `touched_keys` may be evicted LRU. When this gate rejects,
+    /// callers must fall back to the non-cached dynamic path instead of retaining
+    /// an over-budget value via `hold_retired`.
+    pub fn can_admit_batch(&self, touched_keys: &[TopologyCacheKey], new_bytes: u64) -> bool {
+        if new_bytes == 0 {
+            return true;
+        }
+        if new_bytes > self.max_bytes {
+            return false;
+        }
+        if self.pending_bytes.saturating_add(new_bytes) > self.max_bytes {
+            return false;
+        }
+        let total = self
+            .active_bytes
+            .saturating_add(self.pending_bytes)
+            .saturating_add(new_bytes);
+        if total <= self.max_bytes {
+            return true;
+        }
+        let need = total - self.max_bytes;
+        let evictable: u64 = self
+            .entries
+            .iter()
+            .filter(|(k, e)| {
+                !touched_keys.contains(k)
+                    && Self::entry_safe_to_drop(self.last_completed_fence, e)
+            })
+            .map(|(_, e)| e.byte_size)
+            .sum();
+        evictable >= need
     }
 
     pub fn sync_global_invalidations(&mut self) {
@@ -678,7 +945,9 @@ impl<V> TopoCacheStore<V> {
         }
     }
 
-    pub fn get_mut(&mut self, key: &TopologyCacheKey) -> Option<&mut V> {
+    /// Looks up the active entry for `key` and returns its instance `id`
+    /// alongside the mutable value so callers can account per-entry uses.
+    pub fn get_mut_with_id(&mut self, key: &TopologyCacheKey) -> Option<(u64, &mut V)> {
         let desc_gen = GLOBAL_DESC_GEN.load(Ordering::Acquire);
         let tb_gen = GLOBAL_TABLE_BUF_GEN.load(Ordering::Acquire);
         if let Some(e) = self.entries.get(key) {
@@ -686,10 +955,16 @@ impl<V> TopoCacheStore<V> {
                 && (e.created_desc_gen != desc_gen || e.created_table_buf_gen != tb_gen)
             {
                 let removed = self.entries.remove(key).unwrap();
-                self.total_bytes = self.total_bytes.saturating_sub(removed.byte_size);
+                self.active_bytes = self.active_bytes.saturating_sub(removed.byte_size);
                 self.invalidations += 1;
                 self.misses += 1;
-                self.retire_value(removed.value);
+                self.retire_value(
+                    removed.id,
+                    removed.value,
+                    removed.byte_size,
+                    removed.last_used_fence,
+                    removed.pending_uses,
+                );
                 return None;
             }
         }
@@ -697,13 +972,163 @@ impl<V> TopoCacheStore<V> {
             self.tick = self.tick.wrapping_add(1);
             e.last_used_tick = self.tick;
             self.hits += 1;
-            Some(&mut e.value)
+            let id = e.id;
+            Some((id, &mut e.value))
         } else {
             self.misses += 1;
             None
         }
     }
 
+    pub fn get_mut(&mut self, key: &TopologyCacheKey) -> Option<&mut V> {
+        self.get_mut_with_id(key).map(|(_, v)| v)
+    }
+
+    /// Attempts to insert an entry into the active cache. Returns `Ok(())` when
+    /// inserted and `Err(value)` (leaving active entries untouched) when the
+    /// budget cannot accommodate it. Retiring an active LRU entry cannot free
+    /// budget by itself (retired values stay accounted in `pending_bytes` until
+    /// their GPU fence completes), so eviction is only performed for entries
+    /// that are already safe to drop (`pending_uses == 0` and
+    /// `last_used_fence <= last_completed_fence`). Everything else is a
+    /// conservative no-op.
+    pub fn insert_checked(
+        &mut self,
+        key: TopologyCacheKey,
+        value: V,
+        tracked_vas: Vec<u64>,
+        has_table_dep: bool,
+        byte_size: u64,
+        inv: InvSnapshot,
+    ) -> Result<u64, V> {
+        let cost = byte_size.max(MIN_ENTRY_BYTES);
+        if cost > self.max_bytes {
+            return Err(value);
+        }
+        let mut active = self.active_bytes;
+        let mut pending = self.pending_bytes;
+
+        // Replacing an active key retires the old instance first; it remains in
+        // the pending budget until its own GPU fence completes.
+        if let Some(old) = self.entries.remove(&key) {
+            active = active.saturating_sub(old.byte_size);
+            pending = pending.saturating_add(old.byte_size);
+            let fence = if old.pending_uses > 0 {
+                u64::MAX
+            } else {
+                old.last_used_fence
+            };
+            self.pending_release.push(PendingRelease {
+                id: old.id,
+                value: old.value,
+                last_used_fence: old.last_used_fence,
+                fence,
+                pending_uses: old.pending_uses,
+                byte_size: old.byte_size,
+            });
+        }
+
+        // If pending retired bytes alone leave no room, do not disturb active
+        // entries: conservative no-op.
+        if pending.saturating_add(cost) > self.max_bytes {
+            self.active_bytes = active;
+            self.pending_bytes = pending;
+            return Err(value);
+        }
+
+        if active.saturating_add(pending).saturating_add(cost) > self.max_bytes {
+            let need = active
+                .saturating_add(pending)
+                .saturating_add(cost)
+                .saturating_sub(self.max_bytes);
+            let last_completed = self.last_completed_fence;
+            let mut candidates: Vec<(u64, TopologyCacheKey, u64)> = self
+                .entries
+                .iter()
+                .filter(|(_, e)| Self::entry_safe_to_drop(last_completed, e))
+                .map(|(k, e)| (e.last_used_tick, *k, e.byte_size))
+                .collect();
+            candidates.sort_unstable_by_key(|(tick, _, _)| *tick);
+            let mut freed = 0u64;
+            let mut chosen: Vec<TopologyCacheKey> = Vec::new();
+            for &(_, k, sz) in &candidates {
+                if freed >= need {
+                    break;
+                }
+                freed = freed.saturating_add(sz);
+                chosen.push(k);
+            }
+            if freed < need {
+                self.active_bytes = active;
+                self.pending_bytes = pending;
+                return Err(value);
+            }
+            for k in chosen {
+                if let Some(ev) = self.entries.remove(&k) {
+                    active = active.saturating_sub(ev.byte_size);
+                    self.evictions += 1;
+                    // Safe: no pending uses and its last GPU fence was already
+                    // observed completed by `drain_released`.
+                    drop(ev.value);
+                }
+            }
+        }
+        if active.saturating_add(pending).saturating_add(cost) > self.max_bytes {
+            self.active_bytes = active;
+            self.pending_bytes = pending;
+            return Err(value);
+        }
+        self.tick = self.tick.wrapping_add(1);
+        let id = self.alloc_id();
+        self.active_bytes = active.saturating_add(cost);
+        self.pending_bytes = pending;
+        self.entries.insert(
+            key,
+            StoreEntry {
+                id,
+                value,
+                tracked_vas,
+                has_table_dep,
+                created_desc_gen: inv.desc_gen,
+                created_table_buf_gen: inv.table_buf_gen,
+                byte_size: cost,
+                last_used_tick: self.tick,
+                last_used_fence: 0,
+                pending_uses: 0,
+            },
+        );
+        Ok(id)
+    }
+
+    /// Inserts or, when the budget rejects the active slot, retains the value
+    /// pending release under its own fresh `id`. Returns `(entry_id,
+    /// inserted_active)`:
+    /// - `inserted_active == true`: entry is active with `pending_uses == 0`;
+    ///   the caller must `mark_used(entry_id)` for this recording use.
+    /// - `inserted_active == false`: entry was retained via `hold_retired` with
+    ///   one unsealed pending use already accounted; the caller must NOT
+    ///   `mark_used` again (but still seals/cancels `(entry_id, 1)`).
+    pub fn insert_or_defer(
+        &mut self,
+        key: TopologyCacheKey,
+        value: V,
+        tracked_vas: Vec<u64>,
+        has_table_dep: bool,
+        byte_size: u64,
+        inv: InvSnapshot,
+    ) -> (u64, bool) {
+        match self.insert_checked(key, value, tracked_vas, has_table_dep, byte_size, inv) {
+            Ok(id) => (id, true),
+            Err(value) => {
+                let id = self.hold_retired(key, value, byte_size);
+                (id, false)
+            }
+        }
+    }
+
+    /// Convenience wrapper matching the historical `insert` signature: drops
+    /// `value` when the conservative budget check rejects the entry. Returns
+    /// the assigned entry id, or `0` when rejected/dropped.
     pub fn insert(
         &mut self,
         key: TopologyCacheKey,
@@ -712,47 +1137,9 @@ impl<V> TopoCacheStore<V> {
         has_table_dep: bool,
         byte_size: u64,
         inv: InvSnapshot,
-    ) {
-        let cost = byte_size.max(MIN_ENTRY_BYTES);
-        // An entry that does not fit the budget must not destroy/evict any
-        // existing entry: the operation is a conservative no-op.
-        if cost > self.max_bytes {
-            return;
-        }
-        if let Some(old) = self.entries.remove(&key) {
-            self.total_bytes = self.total_bytes.saturating_sub(old.byte_size);
-            self.retire_value(old.value);
-        }
-        while self.total_bytes.saturating_add(cost) > self.max_bytes && !self.entries.is_empty() {
-            let lru_key = self
-                .entries
-                .iter()
-                .min_by_key(|(_, e)| e.last_used_tick)
-                .map(|(k, _)| *k);
-            if let Some(k) = lru_key {
-                if let Some(ev) = self.entries.remove(&k) {
-                    self.total_bytes = self.total_bytes.saturating_sub(ev.byte_size);
-                    self.evictions += 1;
-                    self.retire_value(ev.value);
-                }
-            } else {
-                break;
-            }
-        }
-        self.tick = self.tick.wrapping_add(1);
-        self.total_bytes = self.total_bytes.saturating_add(cost);
-        self.entries.insert(
-            key,
-            StoreEntry {
-                value,
-                tracked_vas,
-                has_table_dep,
-                created_desc_gen: inv.desc_gen,
-                created_table_buf_gen: inv.table_buf_gen,
-                byte_size: cost,
-                last_used_tick: self.tick,
-            },
-        );
+    ) -> u64 {
+        self.insert_checked(key, value, tracked_vas, has_table_dep, byte_size, inv)
+            .unwrap_or_default()
     }
 
     pub fn invalidate_va_range(&mut self, va: u64, size: u64) {
@@ -763,16 +1150,14 @@ impl<V> TopoCacheStore<V> {
             .filter(|(_, e)| e.tracked_vas.iter().any(|&t| t >= va && t < end))
             .map(|(k, _)| *k)
             .collect();
-        let mut freed = 0u64;
+        let mut count = 0u64;
         for k in &hit_keys {
-            if let Some(ev) = self.entries.remove(k) {
-                freed = freed.saturating_add(ev.byte_size);
-                self.retire_value(ev.value);
+            if self.remove_active_to_pending(k) {
+                count += 1;
             }
         }
-        if !hit_keys.is_empty() {
-            self.total_bytes = self.total_bytes.saturating_sub(freed);
-            self.invalidations += hit_keys.len() as u64;
+        if count != 0 {
+            self.invalidations += count;
         }
     }
 
@@ -783,16 +1168,14 @@ impl<V> TopoCacheStore<V> {
             .filter(|(k, _)| k.pso_key == pso_key)
             .map(|(k, _)| *k)
             .collect();
-        let mut freed = 0u64;
+        let mut count = 0u64;
         for k in &hit_keys {
-            if let Some(ev) = self.entries.remove(k) {
-                freed = freed.saturating_add(ev.byte_size);
-                self.retire_value(ev.value);
+            if self.remove_active_to_pending(k) {
+                count += 1;
             }
         }
-        if !hit_keys.is_empty() {
-            self.total_bytes = self.total_bytes.saturating_sub(freed);
-            self.invalidations += hit_keys.len() as u64;
+        if count != 0 {
+            self.invalidations += count;
         }
     }
 
@@ -801,12 +1184,9 @@ impl<V> TopoCacheStore<V> {
             let n = self.entries.len() as u64;
             let keys: Vec<TopologyCacheKey> = self.entries.keys().copied().collect();
             for k in keys {
-                if let Some(ev) = self.entries.remove(&k) {
-                    self.retire_value(ev.value);
-                }
+                let _ = self.remove_active_to_pending(&k);
             }
             self.invalidations += n;
-            self.total_bytes = 0;
         }
     }
 }
@@ -1296,6 +1676,9 @@ mod tests {
     #[test]
     fn lru_eviction_respects_vram_budget() {
         let mut store: TopoCacheStore<u32> = TopoCacheStore::new(2048);
+        // Observe a completed fence of 0 so never-used entries are safe to drop
+        // when evicted under budget pressure.
+        store.drain_released(0);
         let inv = current_inv_snapshot();
         let k1 = mk_key(1, 1, 1, 1);
         let k2 = mk_key(1, 2, 1, 1);
@@ -1683,50 +2066,446 @@ mod tests {
         assert_eq!(sanitize_resolved_index_count(None, 200), (200, false));
     }
 
+    struct DropCounted {
+        drops: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl Drop for DropCounted {
+        fn drop(&mut self) {
+            self.drops.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    impl core::fmt::Debug for DropCounted {
+        fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+            f.write_str("DropCounted")
+        }
+    }
+
+    fn drop_counter() -> (
+        std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        impl Fn() -> DropCounted,
+    ) {
+        let drops = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let d2 = std::sync::Arc::clone(&drops);
+        (drops, move || DropCounted {
+            drops: std::sync::Arc::clone(&d2),
+        })
+    }
+
     #[test]
     fn deferred_pending_release_holds_entries_until_fence_completes() {
-        let mut store: TopoCacheStore<u32> = TopoCacheStore::new(2048);
+        let (drops, mk) = drop_counter();
+        let mut store: TopoCacheStore<DropCounted> = TopoCacheStore::new(4096);
         let inv = current_inv_snapshot();
-        store.set_retire_fence(11);
         let k1 = mk_key(301, 1, 1, 1);
         let k2 = mk_key(301, 2, 1, 1);
         let k3 = mk_key(301, 3, 1, 1);
         let k4 = mk_key(301, 4, 1, 1);
-        store.insert(k1, 1, vec![0x1000], false, 1024, inv);
-        store.insert(k2, 2, vec![0x2000], false, 1024, inv);
+        // Mark entries used and seal at fence 11 -> last_used_fence = 11.
+        let id1 = store.insert(k1, mk(), vec![0x1000], false, 1024, inv);
+        store.mark_used(id1);
+        store.seal_submission(&[(id1, 1)], 11);
+        let id2 = store.insert(k2, mk(), vec![0x2000], false, 1024, inv);
+        store.mark_used(id2);
+        store.seal_submission(&[(id2, 1)], 11);
         assert_eq!(store.pending_release_len(), 0);
         assert_eq!(store.len(), 2);
 
-        // Inserting k3 evicts k1 -> moved to pending (not dropped yet), still 2 active entries.
-        store.insert(k3, 3, vec![], false, 1024, inv);
-        assert_eq!(store.evictions, 1);
-        assert_eq!(store.len(), 2);
-        assert_eq!(store.total_bytes(), 2048);
+        // Invalidations retire rather than drop: k1 retired into pending.
+        store.invalidate_va_range(0x1000, 0x100);
+        assert_eq!(store.len(), 1);
         assert_eq!(store.pending_release_len(), 1);
         assert_eq!(store.pending_release_min_fence(), Some(11));
+        assert_eq!(drops.load(Ordering::SeqCst), 0, "invalidate must not Drop");
+
+        // k2 retired via PSO invalidation; still no Drop.
+        store.invalidate_pso(301);
+        assert_eq!(store.len(), 0);
+        assert_eq!(store.pending_release_len(), 2);
+        assert_eq!(drops.load(Ordering::SeqCst), 0, "invalidate_pso must not Drop");
+
+        // k3 inserted + retired through global invalidation.
+        let id3 = store.insert(k3, mk(), vec![], false, 1024, inv);
+        store.mark_used(id3);
+        store.seal_submission(&[(id3, 1)], 11);
+        store.invalidate_all();
+        assert_eq!(store.pending_release_len(), 3);
+        assert_eq!(drops.load(Ordering::SeqCst), 0, "invalidate_all must not Drop");
 
         // Incomplete fence never releases.
         assert_eq!(store.drain_released(10), 0);
-        assert_eq!(store.pending_release_len(), 1);
+        assert_eq!(store.pending_release_len(), 3);
+        assert_eq!(drops.load(Ordering::SeqCst), 0);
 
-        // Invalidations also retire rather than drop.
-        store.invalidate_va_range(0x2000, 0x100);
-        assert_eq!(store.pending_release_len(), 2);
-        store.invalidate_pso(301);
-        assert_eq!(store.pending_release_len(), 3, "k2 + k3 invalidated (k1 already retired)");
-        assert_eq!(store.len(), 0);
-
-        // Completed fence releases all entries stamped <= 11.
+        // Completed fence releases all entries stamped <= 11, and pending bytes
+        // drop back to zero.
         assert_eq!(store.drain_released(11), 3);
         assert_eq!(store.pending_release_len(), 0);
+        assert_eq!(drops.load(Ordering::SeqCst), 3);
+        assert_eq!(store.pending_bytes(), 0);
+        assert_eq!(store.total_bytes(), 0);
 
-        // Default `retire_fence = u64::MAX` holds forever until clear.
-        let mut hold: TopoCacheStore<u32> = TopoCacheStore::new(1024);
-        hold.insert(k4, 4, vec![], false, 512, inv);
+        // Default (never sealed): retire fence is last_used_fence = 0, which is
+        // only released by an explicit drain_released(0) (or higher).
+        let mut hold: TopoCacheStore<DropCounted> = TopoCacheStore::new(1024);
+        hold.insert(k4, mk(), vec![], false, 512, inv);
         hold.invalidate_all();
         assert_eq!(hold.pending_release_len(), 1);
-        assert_eq!(hold.drain_released(u64::MAX - 1), 0);
+        assert_eq!(hold.pending_release_min_fence(), Some(0));
+        assert_eq!(drops.load(Ordering::SeqCst), 3, "invalidate_all defers Drop");
+        assert_eq!(hold.drain_released(0), 1);
+        assert_eq!(drops.load(Ordering::SeqCst), 4);
+        assert_eq!(hold.pending_release_len(), 0);
         hold.clear_pending_release();
         assert_eq!(hold.pending_release_len(), 0);
+    }
+
+    #[test]
+    fn lru_eviction_defers_drop_until_completed_fence() {
+        let (drops, mk) = drop_counter();
+        let mut store: TopoCacheStore<DropCounted> = TopoCacheStore::new(2048);
+        let inv = current_inv_snapshot();
+        let k1 = mk_key(401, 1, 1, 1);
+        let k2 = mk_key(401, 2, 1, 1);
+        let k3 = mk_key(401, 3, 1, 1);
+        let id1 = store.insert(k1, mk(), vec![], false, 1024, inv);
+        store.mark_used(id1);
+        store.seal_submission(&[(id1, 1)], 21);
+        let id2 = store.insert(k2, mk(), vec![], false, 1024, inv);
+        store.mark_used(id2);
+        store.seal_submission(&[(id2, 1)], 21);
+        // Touch k1 so k2 is LRU.
+        assert!(store.get_mut(&k1).is_some());
+
+        // Pending budget blocks a third entry while nothing is completed.
+        // The rejected value is returned (`Err(value)`) and dropped by the
+        // caller; no cached active/pending entry is dropped.
+        let rejected = store.insert_checked(k3, mk(), vec![], false, 1024, inv);
+        assert!(rejected.is_err());
+        assert_eq!(store.len(), 2);
+        assert_eq!(store.pending_bytes(), 0);
+        drop(rejected);
+        assert_eq!(drops.load(Ordering::SeqCst), 1);
+
+        // After drain(21) both entries are evictable; k2 (LRU) is dropped when
+        // inserting k3 and k1 is preserved.
+        assert_eq!(store.drain_released(21), 0, "active entries stay active");
+        assert!(store
+            .insert_checked(k3, mk(), vec![], false, 1024, inv)
+            .is_ok());
+        assert_eq!(store.evictions, 1);
+        assert_eq!(drops.load(Ordering::SeqCst), 2, "LRU safe entry dropped");
+        assert_eq!(store.len(), 2);
+        assert!(store.get_mut(&k1).is_some());
+        assert!(store.get_mut(&k3).is_some());
+        assert_eq!(store.evictions, 1);
+        assert_eq!(store.total_bytes(), 2048);
+    }
+
+    #[test]
+    fn retired_entry_with_pending_uses_is_held_until_seal_and_drain() {
+        let (drops, mk) = drop_counter();
+        let mut store: TopoCacheStore<DropCounted> = TopoCacheStore::new(4096);
+        let inv = current_inv_snapshot();
+        let k = mk_key(501, 9, 9, 7);
+        let id = store.insert(k, mk(), vec![0x3000], false, 1024, inv);
+        // Command list recorded a use but has not been submitted yet.
+        store.mark_used(id);
+        store.invalidate_pso(501);
+        assert_eq!(store.len(), 0);
+        assert_eq!(store.pending_release_len(), 1);
+        assert_eq!(store.pending_release_min_fence(), Some(u64::MAX));
+
+        // Never released while pending_uses > 0, regardless of completed fence.
+        assert_eq!(store.drain_released(u64::MAX - 1), 0);
+        assert_eq!(drops.load(Ordering::SeqCst), 0);
+
+        // Submission sealing converts u64::MAX to the submission fence.
+        store.seal_submission(&[(id, 1)], 33);
+        assert_eq!(store.pending_release_min_fence(), Some(33));
+        assert_eq!(store.drain_released(32), 0);
+        assert_eq!(drops.load(Ordering::SeqCst), 0);
+        assert_eq!(store.drain_released(33), 1);
+        assert_eq!(drops.load(Ordering::SeqCst), 1);
+        assert_eq!(store.pending_bytes(), 0);
+
+        // Cancel path (CL reset/destroy without submit) unlocks to fence 0.
+        let k2 = mk_key(502, 9, 9, 8);
+        let id2 = store.insert(k2, mk(), vec![], false, 1024, inv);
+        store.mark_used(id2);
+        assert!(store.force_retire_id(id2, "cl_unsubmitted"));
+        assert_eq!(store.pending_release_min_fence(), Some(u64::MAX));
+        store.cancel_pending_use(id2, 1);
+        assert_eq!(store.pending_release_min_fence(), Some(0));
+        assert_eq!(store.drain_released(0), 1);
+        assert_eq!(drops.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn budget_counts_pending_retired_bytes_and_hold_retired() {
+        let (drops, mk) = drop_counter();
+        let mut store: TopoCacheStore<DropCounted> = TopoCacheStore::new(2048);
+        let inv = current_inv_snapshot();
+        let k1 = mk_key(601, 1, 1, 1);
+        let k2 = mk_key(601, 2, 1, 1);
+        let k3 = mk_key(601, 3, 1, 1);
+        let id1 = store.insert(k1, mk(), vec![], false, 1024, inv);
+        store.mark_used(id1);
+        store.seal_submission(&[(id1, 1)], 7);
+        store.insert(k2, mk(), vec![], false, 1024, inv);
+        store.invalidate_all();
+        assert_eq!(store.active_bytes(), 0);
+        assert_eq!(store.pending_bytes(), 2048);
+        assert_eq!(store.total_bytes(), 2048);
+
+        // Pending bytes occupy the whole budget -> conservative no-op.
+        // (The rejected value itself is returned and dropped by the caller.)
+        let rejected = store.insert_checked(k3, mk(), vec![], false, 1024, inv);
+        assert!(rejected.is_err());
+        assert_eq!(store.len(), 0);
+        drop(rejected);
+        assert_eq!(drops.load(Ordering::SeqCst), 1);
+
+        // After drain, budget is freed and the entry can be cached.
+        assert_eq!(store.drain_released(7), 2);
+        assert_eq!(store.pending_bytes(), 0);
+        assert_eq!(store.total_bytes(), 0);
+        assert_eq!(drops.load(Ordering::SeqCst), 3);
+        assert!(store
+            .insert_checked(k3, mk(), vec![], false, 1024, inv)
+            .is_ok());
+        assert_eq!(store.total_bytes(), 1024);
+
+        // `hold_retired` keeps an uninserted in-flight value alive (pending uses
+        // = 1, fence u64::MAX) until sealed + drained.
+        let kh = mk_key(601, 4, 1, 1);
+        let hid = store.hold_retired(kh, mk(), 1024);
+        assert_ne!(hid, 0);
+        assert_eq!(store.pending_release_len(), 1);
+        assert_eq!(store.pending_release_min_fence(), Some(u64::MAX));
+        assert_eq!(store.drain_released(u64::MAX - 1), 0);
+        store.seal_submission(&[(hid, 1)], 9);
+        assert_eq!(store.pending_release_min_fence(), Some(9));
+        assert_eq!(store.drain_released(9), 1);
+        assert_eq!(drops.load(Ordering::SeqCst), 4);
+    }
+
+    /// Strict VRAM ceiling: the batch admission gate rejects uncached/chunked
+    /// inserts when pending + active cannot free enough evictable bytes, and
+    /// never counts pending retired values or touched active keys as reclaimable.
+    #[test]
+    fn vram_budget_admission_gate_is_strict() {
+        let (_drops, mk) = drop_counter();
+        let mut store: TopoCacheStore<DropCounted> = TopoCacheStore::new(2048);
+        let inv = current_inv_snapshot();
+        let k1 = mk_key(801, 1, 1, 1);
+        let k2 = mk_key(801, 2, 1, 1);
+        let id1 = store.insert(k1, mk(), vec![0x1000], false, 1024, inv);
+        store.mark_used(id1);
+        store.seal_submission(&[(id1, 1)], 21);
+        let id2 = store.insert(k2, mk(), vec![0x2000], false, 1024, inv);
+        store.mark_used(id2);
+        store.seal_submission(&[(id2, 1)], 21);
+        assert!(store.contains_active(&k1));
+        assert!(store.active_is_table_independent(&k1));
+        assert!(!store.can_admit_batch(&[], 1024), "no completed fence yet");
+        // drain_released(21) makes both active entries safe evictable LRU candidates.
+        assert_eq!(store.drain_released(21), 0);
+        assert!(store.can_admit_batch(&[k1], 1024), "k2 is evictable");
+        assert!(
+            !store.can_admit_batch(&[k1, k2], 1024),
+            "touched keys are never reclaimable"
+        );
+        assert!(!store.can_admit_batch(&[], 2049), "entry larger than cap");
+        // Retire k2 to pending (still accounted); only k1 remains evictable and
+        // pending bytes alone cannot be reclaimed.
+        store.invalidate_va_range(0x2000, 1);
+        assert_eq!(store.pending_bytes(), 1024);
+        assert!(store.can_admit_batch(&[], 1024));
+        assert!(!store.can_admit_batch(&[k1], 1024));
+        assert!(!store.can_admit_batch(&[], 1025), "pending + new > cap");
+        // An admitted insert succeeds while keeping total <= max_bytes.
+        let id3 = store
+            .insert_checked(mk_key(801, 3, 1, 1), mk(), vec![], false, 1024, inv)
+            .unwrap();
+        assert_ne!(id3, 0);
+        assert!(store.total_bytes() <= 2048);
+    }
+
+    /// B1 regression: two CLs, same key K; E1 retired (pending) while E2 is
+    /// active/held. Resetting CL1 (cancel by id) must not retire/release E2 and
+    /// E2 is only released after sealing its own id and completing its fence.
+    #[test]
+    fn same_key_two_instances_cancel_isolated_by_entry_id() {
+        let (drops, mk) = drop_counter();
+        let mut store: TopoCacheStore<DropCounted> = TopoCacheStore::new(4096);
+        let inv = current_inv_snapshot();
+        let k = mk_key(701, 9, 9, 123);
+
+        // CL1: misses K -> E1 active, one recorded use.
+        let e1 = store.insert_checked(k, mk(), vec![], false, 1024, inv).unwrap();
+        store.mark_used(e1);
+        assert_ne!(e1, 0);
+
+        // Resource/descriptor mutation retires E1 into pending (blocked on CL1).
+        store.invalidate_all();
+        assert_eq!(store.len(), 0);
+        assert_eq!(store.pending_release_len(), 1);
+        assert_eq!(store.pending_release_min_fence(), Some(u64::MAX));
+
+        // CL2: miss same key K -> E2 active, independent id + one use.
+        let e2 = store.insert_checked(k, mk(), vec![], false, 1024, inv).unwrap();
+        assert_ne!(e2, e1);
+        store.mark_used(e2);
+        assert_eq!(store.len(), 1);
+        assert_eq!(drops.load(Ordering::SeqCst), 0);
+
+        // Reset/destroy of CL1 without submit: force_retire + cancel are keyed
+        // by E1's id only; E2 (active, different id) must not be touched.
+        assert!(!store.force_retire_id(e1, "cl1_unsubmitted"));
+        store.cancel_pending_use(e1, 1);
+        assert_eq!(store.len(), 1, "E2 must remain active");
+        assert!(store.get_mut(&k).is_some(), "same-key E2 still cached");
+        assert_eq!(store.pending_release_min_fence(), Some(0));
+        // Drain releases only E1; E2 is still alive and referenced by CL2.
+        assert_eq!(store.drain_released(0), 1);
+        assert_eq!(drops.load(Ordering::SeqCst), 1);
+        assert_eq!(store.len(), 1);
+        assert_eq!(store.pending_release_len(), 0);
+
+        // E2 stays protected: retiring it while CL2 is unsubmitted keeps it at
+        // u64::MAX despite completed fences.
+        store.invalidate_all();
+        assert_eq!(store.pending_release_len(), 1);
+        assert_eq!(store.pending_release_min_fence(), Some(u64::MAX));
+        assert_eq!(store.drain_released(u64::MAX - 1), 0);
+        assert_eq!(drops.load(Ordering::SeqCst), 1);
+
+        // Seal E2 with its own id; release only once its fence completes.
+        store.seal_submission(&[(e2, 1)], 77);
+        assert_eq!(store.pending_release_min_fence(), Some(77));
+        assert_eq!(store.drain_released(76), 0);
+        assert_eq!(drops.load(Ordering::SeqCst), 1);
+        assert_eq!(store.drain_released(77), 1);
+        assert_eq!(drops.load(Ordering::SeqCst), 2);
+        assert_eq!(store.pending_release_len(), 0);
+    }
+
+    /// B1 regression (seal-before-CL2-submit variant): submitting CL1 seals
+    /// E1 only; E2 must keep pending_uses=1/last_used_fence=0 until CL2 seals
+    /// its own id, and no completed fence may drop E2 in between.
+    #[test]
+    fn same_key_two_instances_seal_isolated_by_entry_id() {
+        let (drops, mk) = drop_counter();
+        let mut store: TopoCacheStore<DropCounted> = TopoCacheStore::new(4096);
+        let inv = current_inv_snapshot();
+        let k = mk_key(702, 4, 1, 55);
+
+        let e1 = store.insert_checked(k, mk(), vec![], false, 1024, inv).unwrap();
+        store.mark_used(e1);
+        store.invalidate_all(); // E1 retired pending, uses=1
+        let e2 = store.insert_checked(k, mk(), vec![], false, 1024, inv).unwrap();
+        assert_ne!(e2, e1);
+        store.mark_used(e2); // E2 active, uses=1
+        assert_eq!(drops.load(Ordering::SeqCst), 0);
+
+        // CL1 submits with fence f1: only E1 gets last_used_fence=f1.
+        store.seal_submission(&[(e1, 1)], 11);
+        // E2 is still active with pending_uses=1; retire it (e.g. invalidation)
+        // and verify it stays blocked (u64::MAX), not f1.
+        store.invalidate_all();
+        assert_eq!(store.pending_release_len(), 2);
+        // Drain with completed=f1 releases E1 only; E2 must survive.
+        assert_eq!(store.drain_released(11), 1);
+        assert_eq!(drops.load(Ordering::SeqCst), 1);
+        assert_eq!(store.pending_release_len(), 1);
+        assert_eq!(store.pending_release_min_fence(), Some(u64::MAX));
+
+        // E2's own submission seal (f2) then drain releases the second value.
+        store.seal_submission(&[(e2, 1)], 12);
+        assert_eq!(store.pending_release_min_fence(), Some(12));
+        assert_eq!(store.drain_released(11), 0);
+        assert_eq!(drops.load(Ordering::SeqCst), 1);
+        assert_eq!(store.drain_released(12), 1);
+        assert_eq!(drops.load(Ordering::SeqCst), 2);
+        assert_eq!(store.pending_release_len(), 0);
+    }
+
+    /// B1 regression with `insert_or_defer`/`hold_retired`: deferred/active
+    /// same-key entries get distinct ids and seal/cancel of one never touches
+    /// the others.
+    #[test]
+    fn same_key_held_and_active_instances_isolated_by_id() {
+        let (drops, mk) = drop_counter();
+        let inv = current_inv_snapshot();
+        let k = mk_key(703, 2, 2, 99);
+
+        // Phase 1: two retired pending entries (E1 canceled, E2 sealed) plus a
+        // deferred `insert_or_defer` entry E3, all sharing key K.
+        let mut store: TopoCacheStore<DropCounted> = TopoCacheStore::new(2048);
+        let e1 = store.insert_checked(k, mk(), vec![], false, 1024, inv).unwrap();
+        store.mark_used(e1);
+        store.invalidate_all(); // E1 pending (1024, uses=1)
+
+        let e2 = store.insert_checked(k, mk(), vec![], false, 1024, inv).unwrap();
+        assert_ne!(e2, e1);
+        store.mark_used(e2);
+        store.invalidate_all(); // E2 pending (1024, uses=1); budget full
+        assert_eq!(store.pending_release_len(), 2);
+
+        // Third same-key value cannot fit active budget -> retained via
+        // `hold_retired` (own id, one pre-accounted use).
+        let (e3, active3) = store.insert_or_defer(k, mk(), vec![], false, 1024, inv);
+        assert!(!active3);
+        assert_ne!(e3, e1);
+        assert_ne!(e3, e2);
+        assert_eq!(store.pending_release_len(), 3);
+        assert_eq!(store.len(), 0);
+        assert_eq!(drops.load(Ordering::SeqCst), 0);
+
+        // Cancel E1 (CL1 reset) releases only E1 after drain(0); E2 and E3 stay.
+        store.cancel_pending_use(e1, 1);
+        assert_eq!(store.drain_released(0), 1);
+        assert_eq!(drops.load(Ordering::SeqCst), 1);
+        assert_eq!(store.pending_release_len(), 2);
+
+        // Seal E2 at f=5: only E2 becomes releasable; E3 stays blocked at MAX.
+        store.seal_submission(&[(e2, 1)], 5);
+        assert_eq!(store.pending_release_min_fence(), Some(5));
+        assert_eq!(store.drain_released(12), 1, "only E2 released, E3 held");
+        assert_eq!(drops.load(Ordering::SeqCst), 2);
+        assert_eq!(store.pending_release_len(), 1);
+        assert_eq!(store.pending_release_min_fence(), Some(u64::MAX));
+
+        // E3 only released after sealing its own id/count and its fence completing.
+        store.seal_submission(&[(e3, 1)], 6);
+        assert_eq!(store.pending_release_min_fence(), Some(6));
+        assert_eq!(store.drain_released(5), 0);
+        assert_eq!(store.drain_released(6), 1);
+        assert_eq!(drops.load(Ordering::SeqCst), 3);
+        assert_eq!(store.pending_release_len(), 0);
+
+        // Phase 2: a held entry and an active entry coexist under the same key
+        // with distinct ids; `get_mut_with_id` returns the active id and
+        // canceling/sealing the held id never affects the active entry.
+        let mut store2: TopoCacheStore<DropCounted> = TopoCacheStore::new(4096);
+        let held = store2.hold_retired(k, mk(), 1024);
+        let active = store2.insert_checked(k, mk(), vec![], false, 1024, inv).unwrap();
+        assert_ne!(held, active);
+        store2.mark_used(active);
+        assert_eq!(store2.get_mut_with_id(&k).map(|(id, _)| id), Some(active));
+        // Cancel/seal the held id at f=9: active entry unaffected.
+        store2.seal_submission(&[(held, 1)], 9);
+        assert_eq!(store2.drain_released(9), 1);
+        assert_eq!(drops.load(Ordering::SeqCst), 4);
+        assert!(store2.get_mut(&k).is_some(), "active same-key entry preserved");
+        assert_eq!(store2.len(), 1);
+        // Active entry still needs its own id sealed; retire + seal + drain.
+        assert!(store2.force_retire_id(active, "test_retire"));
+        assert_eq!(store2.pending_release_min_fence(), Some(u64::MAX));
+        store2.seal_submission(&[(active, 1)], 10);
+        assert_eq!(store2.drain_released(10), 1);
+        assert_eq!(drops.load(Ordering::SeqCst), 5);
     }
 }

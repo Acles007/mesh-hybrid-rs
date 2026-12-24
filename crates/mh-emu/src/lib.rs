@@ -44,13 +44,13 @@ pub mod scratch {
 pub use cache::{
     init_paths as init, queue_rs_sidecar, queue_shader_sidecar, trace_cl_rs_event,
     trace_host_root_param, trace_root_param, trace_roots_enabled, trace_roots_event,
-    trace_roots_line,
+    trace_roots_line, write_capture_line,
 };
 pub use engine::{
-    flush_emu_state_if_active, flush_pending_dispatches, get_device_native16,
+    cl_emu_active, flush_emu_state_if_active, flush_pending_dispatches, get_device_native16,
     handle_create_mesh_pipeline_state, handle_dispatch_mesh, handle_execute_command_lists,
     handle_execute_indirect_mesh, is_emu_pso, is_mesh_command_signature, on_cl_destroyed,
-    on_cl_reset, on_device_created, prepare_new_compute_root_signature,
+    on_cl_reset, on_device_created, on_device_destroyed, prepare_new_compute_root_signature,
     prepare_new_graphics_root_signature, register_command_signature,
     restore_host_compute_state_if_dirty, restore_host_graphics_state_if_dirty,
     set_device_native16, try_handle_execute_indirect_mesh, EmuClOps, EmuDeviceOps,

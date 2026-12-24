@@ -6,8 +6,10 @@
 
 use core::ffi::c_void;
 use core::ptr;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
+use std::fs::File;
+use std::io::{BufWriter, Write};
 use std::os::windows::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -177,9 +179,10 @@ fn capture_lock() -> &'static Mutex<()> {
 }
 
 /// Serializes external log writers (for example `mh-proxy`'s `cl_trace`) with
-/// [`emit_capture_line`] / [`capture_log`] so lines never interleave. The guard
-/// is **not reentrant**: never hold it while calling [`emit_capture_line`] or
-/// [`capture_log`] from the same thread.
+/// [`emit_capture_line`] / [`write_capture_line`] / [`capture_log`] so lines
+/// never interleave. This same Mutex is acquired internally by
+/// [`write_capture_line`]; the guard is **not reentrant**: never hold it while
+/// calling any of those functions from the same thread.
 pub fn capture_file_lock() -> std::sync::MutexGuard<'static, ()> {
     match capture_lock().lock() {
         Ok(g) => g,
@@ -203,21 +206,67 @@ fn json_escape_simple(s: &str) -> String {
     out
 }
 
+struct CaptureWriterState {
+    dir: PathBuf,
+    file: Option<BufWriter<File>>,
+}
+
+fn capture_writer_state() -> &'static Mutex<CaptureWriterState> {
+    static W: OnceLock<Mutex<CaptureWriterState>> = OnceLock::new();
+    W.get_or_init(|| {
+        Mutex::new(CaptureWriterState {
+            dir: PathBuf::new(),
+            file: None,
+        })
+    })
+}
+
+/// Appends `line` + `\n` to `<log_dir>/capture.jsonl` through a persistent
+/// `BufWriter<File>` opened once per log directory (flush per line preserves
+/// durability across crashes while removing the open/close/create_dir cost per
+/// line). Caller must hold [`capture_file_lock`] (or use [`write_capture_line`]).
+fn write_capture_line_locked(line: &str) {
+    let log_dir = get_paths().log_dir;
+    if log_dir.as_os_str().is_empty() {
+        return;
+    }
+    let mut st = match capture_writer_state().lock() {
+        Ok(g) => g,
+        Err(p) => p.into_inner(),
+    };
+    if st.dir != log_dir || st.file.is_none() {
+        let _ = fs::create_dir_all(&log_dir);
+        let path = log_dir.join("capture.jsonl");
+        st.file = fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(path)
+            .ok()
+            .map(BufWriter::new);
+        st.dir = log_dir;
+    }
+    if let Some(f) = st.file.as_mut() {
+        let _ = f.write_all(line.as_bytes());
+        let _ = f.write_all(b"\n");
+        let _ = f.flush();
+    }
+}
+
+/// Writes one preformatted JSON line to `capture.jsonl` without checking
+/// `capture_enabled` (for opt-in traces such as `trace_cl` / `trace_roots`).
+/// Serializes with [`capture_file_lock`] (same Mutex internal writer uses), so
+/// it must not be called while already holding that guard.
+pub fn write_capture_line(line: &str) {
+    let _g = capture_file_lock();
+    write_capture_line_locked(line);
+}
+
 pub fn emit_capture_line(line: &str) {
     if !capture_enabled() {
         return;
     }
     let _g = capture_file_lock();
-    let log_dir = get_paths().log_dir;
-    if log_dir.as_os_str().is_empty() {
-        return;
-    }
-    let _ = fs::create_dir_all(&log_dir);
-    let path = log_dir.join("capture.jsonl");
-    use std::io::Write;
-    if let Ok(mut f) = fs::OpenOptions::new().create(true).append(true).open(path) {
-        let _ = writeln!(f, "{line}");
-    }
+    write_capture_line_locked(line);
 }
 
 pub fn capture_log(level: &str, msg: &str) {
@@ -258,17 +307,7 @@ pub fn trace_roots_line(line: &str) {
     if !trace_roots_enabled() {
         return;
     }
-    let _g = capture_file_lock();
-    let log_dir = get_paths().log_dir;
-    if log_dir.as_os_str().is_empty() {
-        return;
-    }
-    let _ = fs::create_dir_all(&log_dir);
-    let path = log_dir.join("capture.jsonl");
-    use std::io::Write;
-    if let Ok(mut f) = fs::OpenOptions::new().create(true).append(true).open(path) {
-        let _ = writeln!(f, "{line}");
-    }
+    write_capture_line(line);
 }
 
 /// Emits one structured `roots_trace` event to `capture.jsonl`.
@@ -462,6 +501,9 @@ pub unsafe fn log_driver_pso_failure(
     dev: *mut ID3D12Device,
     layout_opt: Option<u64>,
 ) {
+    if !capture_enabled() {
+        return;
+    }
     // SAFETY: `dev` is live per caller contract.
     let (rr_field, removed) = unsafe { removed_reason_field(dev) };
     let mut msg = format!(
@@ -622,6 +664,14 @@ pub struct PsoCacheDeviceState {
     pub global_standin_pso: Option<ComPtr<ID3D12PipelineState>>,
     pub stand_in_blobs: HashMap<u64, Vec<u8>>,
     pub rs_cache: HashMap<u64, (ComPtr<ID3D12RootSignature>, ComPtr<ID3D12RootSignature>)>,
+    /// Hotfix v0.10.8 (Bloque 3): negative cache of deterministic
+    /// `E_INVALIDARG` PSO variant creation failures per device, keyed by
+    /// `(layout_hash, stage, aux_hash)`. Prevents repeated driver
+    /// `CreatePipelineState`/`LoadPipeline` attempts and repeated failure logs.
+    pub failed_variants: HashSet<(u64, u8, u64)>,
+    /// Diagnostic dedupe: `driver_pso_failure_detail` emitted once per failed
+    /// `(layout_hash, stage, aux_hash)`.
+    pub failed_detail_logged: HashSet<(u64, u8, u64)>,
 }
 
 impl Drop for PsoCacheDeviceState {
@@ -659,6 +709,67 @@ pub fn get_pso_cache_state(dev: usize) -> Option<&'static Mutex<PsoCacheDeviceSt
         Box::leak(Box::new(Mutex::new(PsoCacheDeviceState::default())));
     g.insert(dev, leaked);
     Some(leaked)
+}
+
+/// Negative PSO variant failure cache lookups/mutations (per device).
+pub fn is_pso_variant_failed(
+    dev: usize,
+    layout_hash: u64,
+    stage: PsoStage,
+    aux_hash: u64,
+) -> bool {
+    let Some(cell) = get_pso_cache_state(dev) else {
+        return false;
+    };
+    let Ok(g) = cell.lock() else {
+        return false;
+    };
+    g.failed_variants
+        .contains(&crate::logic::pso_failure_key(layout_hash, stage as u32, aux_hash))
+}
+
+pub fn mark_pso_variant_failed(
+    dev: usize,
+    layout_hash: u64,
+    stage: PsoStage,
+    aux_hash: u64,
+) {
+    let Some(cell) = get_pso_cache_state(dev) else {
+        return;
+    };
+    if let Ok(mut g) = cell.lock() {
+        if g.failed_variants.len() < 16384 {
+            g.failed_variants.insert(crate::logic::pso_failure_key(
+                layout_hash,
+                stage as u32,
+                aux_hash,
+            ));
+        }
+    }
+}
+
+/// Returns `true` the first time a `driver_pso_failure_detail` diagnostic is
+/// requested for `(layout_hash, stage, aux_hash)` on this device.
+pub fn should_log_pso_failure_detail(
+    dev: usize,
+    layout_hash: u64,
+    stage: PsoStage,
+    aux_hash: u64,
+) -> bool {
+    let Some(cell) = get_pso_cache_state(dev) else {
+        return true;
+    };
+    let Ok(mut g) = cell.lock() else {
+        return true;
+    };
+    if g.failed_detail_logged.len() >= 16384 {
+        return true;
+    }
+    g.failed_detail_logged.insert(crate::logic::pso_failure_key(
+        layout_hash,
+        stage as u32,
+        aux_hash,
+    ))
 }
 
 fn core_module_fingerprint() -> Option<u64> {
@@ -1626,6 +1737,26 @@ mod tests {
         unsafe {
             drop(Box::from_raw(fake_ptr));
         }
+    }
+
+    #[test]
+    fn pso_negative_failure_cache_is_per_key_and_stage() {
+        let dev = 0x7E57_0001usize;
+        let layout = 0x1234_5678_9ABC_DEF0u64;
+        assert!(!is_pso_variant_failed(dev, layout, PsoStage::CsFast, 0));
+        assert!(!is_pso_variant_failed(dev, layout, PsoStage::GfxFast, 0xAB));
+        mark_pso_variant_failed(dev, layout, PsoStage::CsFast, 0);
+        assert!(is_pso_variant_failed(dev, layout, PsoStage::CsFast, 0));
+        // Different stage / aux / layout / device are independent.
+        assert!(!is_pso_variant_failed(dev, layout, PsoStage::CsFallback, 0));
+        assert!(!is_pso_variant_failed(dev, layout, PsoStage::GfxFast, 0xAB));
+        assert!(!is_pso_variant_failed(dev, layout, PsoStage::CsFast, 1));
+        assert!(!is_pso_variant_failed(dev, layout + 1, PsoStage::CsFast, 0));
+        assert!(!is_pso_variant_failed(dev + 1, layout, PsoStage::CsFast, 0));
+        // Detail diagnostic dedupes once per key/stage/aux.
+        assert!(should_log_pso_failure_detail(dev, layout, PsoStage::CsFast, 0));
+        assert!(!should_log_pso_failure_detail(dev, layout, PsoStage::CsFast, 0));
+        assert!(should_log_pso_failure_detail(dev, layout, PsoStage::GfxFast, 0xAB));
     }
 
     #[test]

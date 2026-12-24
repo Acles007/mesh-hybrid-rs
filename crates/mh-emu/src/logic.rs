@@ -1087,6 +1087,107 @@ pub fn release_reserved_upload_slot(
     true
 }
 
+/// Splits a global upload slot index into `(block_idx, local_slot)` for
+/// fixed-size ring blocks of `slots_per_block` slots.
+#[inline]
+pub const fn upload_slot_block_local(slot: u32, slots_per_block: u32) -> (u32, u32) {
+    if slots_per_block == 0 {
+        return (0, 0);
+    }
+    (slot / slots_per_block, slot % slots_per_block)
+}
+
+/// Circular scan over the existing `slot_pending` slots of a (possibly
+/// multi-block) upload ring, reserving up to `want` free slots. `cursor` is
+/// updated to the slot after the last examined position. `completed` is the
+/// device fence completed value used to recycle submitted slots. Returns how
+/// many slots were reserved (appended to reservation state + caller's
+/// `accepted_refs`). Pure so ring wrap/growth/release logic is unit-testable.
+pub fn reserve_upload_ring_existing(
+    slot_pending: &mut [u64],
+    slot_reserva_id: &mut [u64],
+    cursor: &mut u32,
+    reserva_counter: &mut u64,
+    want: u64,
+    completed: u64,
+    accepted_refs: &mut Vec<UploadSlotRef>,
+) -> u64 {
+    let total = slot_pending.len() as u32;
+    if total == 0 || want == 0 {
+        return 0;
+    }
+    let start = (*cursor) % total;
+    let mut idx = start;
+    let mut accepted = 0u64;
+    for _ in 0..total {
+        if accepted >= want {
+            break;
+        }
+        let slot_idx = idx;
+        idx = (slot_idx + 1) % total;
+        let pending = slot_pending[slot_idx as usize];
+        if pending != 0 && !upload_slot_free_for_reserve(pending, completed) {
+            continue;
+        }
+        let rid = next_upload_reservation_id(reserva_counter);
+        reserve_upload_slot(slot_idx, rid, slot_pending, slot_reserva_id);
+        accepted_refs.push(UploadSlotRef {
+            slot: slot_idx,
+            reserva_id: rid,
+        });
+        *cursor = (slot_idx + 1) % total;
+        accepted += 1;
+    }
+    accepted
+}
+
+/// Plans how many new upload-ring blocks are needed to satisfy `want` total
+/// reservations when `already_accepted` slots are already available, capped by
+/// `max_blocks`. Returns `(new_blocks_to_create, final_accepted)`.
+/// Pure: does not touch GPU resources.
+pub fn plan_upload_growth(
+    current_blocks: usize,
+    slots_per_block: u32,
+    max_blocks: usize,
+    already_accepted: u64,
+    want: u64,
+) -> (usize, u64) {
+    if already_accepted >= want || slots_per_block == 0 {
+        return (0, already_accepted);
+    }
+    if current_blocks >= max_blocks {
+        return (0, already_accepted);
+    }
+    let remaining = want - already_accepted;
+    let cap_blocks = max_blocks - current_blocks;
+    let slots_u64 = u64::from(slots_per_block);
+    let needed = remaining.div_ceil(slots_u64);
+    let new_blocks = if needed > cap_blocks as u64 {
+        cap_blocks
+    } else {
+        needed as usize
+    };
+    let added_slots = (new_blocks as u64).saturating_mul(slots_u64);
+    let accepted = already_accepted.saturating_add(remaining.min(added_slots));
+    (new_blocks, accepted)
+}
+
+/// `true` when a failed PSO variant creation should be negative-cached for the
+/// device: only deterministic `E_INVALIDARG` failures. Transient/device-loss
+/// errors (`DXGI_ERROR_DEVICE_REMOVED`/`HUNG`, `E_OUTOFMEMORY`, ...) are never
+/// cached so recovery/retry remains possible.
+#[inline]
+pub const fn is_cacheable_pso_failure_hr(hr: i32) -> bool {
+    (hr as u32) == 0x8007_0057 // E_INVALIDARG
+}
+
+/// Composite key for the per-device negative PSO variant failure cache:
+/// `(layout_hash, stage, aux_hash)`.
+#[inline]
+pub const fn pso_failure_key(layout_hash: u64, stage: u32, aux_hash: u64) -> (u64, u8, u64) {
+    (layout_hash, stage as u8, aux_hash)
+}
+
 // ---------------------------------------------------------------------------
 // Command signature parsing & validation (up to 64 arguments)
 // ---------------------------------------------------------------------------
@@ -1702,6 +1803,140 @@ mod tests {
         reserve_upload_slot(1, r2, &mut pending, &mut owner);
         assert!(release_reserved_upload_slot(1, r2, &mut pending, &mut owner));
         assert_eq!(pending[1], 0);
+    }
+
+    #[test]
+    fn upload_ring_wrap_reserves_and_releases_by_fence() {
+        // 8-slot ring (two logical blocks of 4 slots in the flat arrays).
+        let mut pending = vec![0u64; 8];
+        let mut owner = vec![0u64; 8];
+        let mut cursor = 0u32;
+        let mut counter = 0u64;
+        let mut refs = Vec::new();
+        let n = reserve_upload_ring_existing(
+            &mut pending,
+            &mut owner,
+            &mut cursor,
+            &mut counter,
+            6,
+            0,
+            &mut refs,
+        );
+        assert_eq!(n, 6);
+        assert_eq!(refs.len(), 6);
+        assert_eq!(refs[0].slot, 0);
+        assert_eq!(refs[5].slot, 5);
+        assert_eq!(cursor, 6);
+
+        // Remaining 2 free slots (6,7) are found after wrap.
+        let mut refs2 = Vec::new();
+        let n2 = reserve_upload_ring_existing(
+            &mut pending,
+            &mut owner,
+            &mut cursor,
+            &mut counter,
+            4,
+            0,
+            &mut refs2,
+        );
+        assert_eq!(n2, 2);
+        assert_eq!(refs2[0].slot, 6);
+        assert_eq!(refs2[1].slot, 7);
+
+        // Assign fence 5 to the first six and check fence release semantics.
+        for r in &refs {
+            assert!(assign_upload_slot_execution(
+                r.slot,
+                r.reserva_id,
+                5,
+                &mut pending,
+                &owner
+            ));
+        }
+        let mut refs3 = Vec::new();
+        assert_eq!(
+            reserve_upload_ring_existing(
+                &mut pending,
+                &mut owner,
+                &mut cursor,
+                &mut counter,
+                2,
+                4,
+                &mut refs3,
+            ),
+            0,
+            "incomplete fence must not recycle slots"
+        );
+        // Slots 6/7 are still RESERVED (unsubmitted) so completed=5 only frees 0..5.
+        assert_eq!(
+            reserve_upload_ring_existing(
+                &mut pending,
+                &mut owner,
+                &mut cursor,
+                &mut counter,
+                2,
+                5,
+                &mut refs3,
+            ),
+            2
+        );
+        assert_eq!(refs3[0].slot, 0);
+        assert_eq!(refs3[1].slot, 1);
+        // Unsubmitted slots can be released via release_reserved_upload_slot.
+        assert!(release_reserved_upload_slot(
+            refs2[0].slot,
+            refs2[0].reserva_id,
+            &mut pending,
+            &mut owner
+        ));
+        assert_eq!(pending[6], 0);
+    }
+
+    #[test]
+    fn upload_ring_growth_plan_multi_block_and_caps() {
+        // One new block of 4096 slots covers 904 more reservations.
+        assert_eq!(plan_upload_growth(1, 4096, 32, 4096, 5000), (1, 5000));
+        // Need >1 block: 10000 slots needs 3 blocks when starting from 0.
+        assert_eq!(plan_upload_growth(0, 4096, 32, 0, 10000), (3, 10000));
+        // Already accepted >= want -> no growth.
+        assert_eq!(plan_upload_growth(1, 4096, 32, 5000, 5000), (0, 5000));
+        // Block cap reached -> no growth, partial accepted retained.
+        assert_eq!(plan_upload_growth(32, 4096, 32, 0, 100), (0, 0));
+        // Cap truncates growth to available block budget.
+        assert_eq!(plan_upload_growth(1, 4096, 2, 0, 9000), (1, 4096));
+        assert_eq!(plan_upload_growth(0, 0, 32, 0, 10), (0, 0));
+    }
+
+    #[test]
+    fn upload_slot_block_local_maps_global_slots() {
+        assert_eq!(upload_slot_block_local(0, 4096), (0, 0));
+        assert_eq!(upload_slot_block_local(4095, 4096), (0, 4095));
+        assert_eq!(upload_slot_block_local(4096, 4096), (1, 0));
+        assert_eq!(upload_slot_block_local(8191, 4096), (1, 4095));
+        assert_eq!(upload_slot_block_local(8192, 4096), (2, 0));
+        assert_eq!(upload_slot_block_local(123, 0), (0, 0));
+    }
+
+    #[test]
+    fn pso_negative_cache_hr_and_key() {
+        // E_INVALIDARG is deterministic/cacheable.
+        assert!(is_cacheable_pso_failure_hr(0x8007_0057u32 as i32));
+        // Device lost/hung/out-of-memory/unknown are transient: never cached.
+        for hr in [
+            0x887A_0005u32 as i32, // DXGI_ERROR_DEVICE_REMOVED
+            0x887A_0006u32 as i32, // DXGI_ERROR_DEVICE_HUNG
+            0x887A_0007u32 as i32, // DXGI_ERROR_DEVICE_RESET
+            0x8007_000Eu32 as i32, // E_OUTOFMEMORY
+            0x8000_4005u32 as i32, // E_FAIL
+            0,
+        ] {
+            assert!(!is_cacheable_pso_failure_hr(hr), "hr=0x{:08x}", hr as u32);
+        }
+        let k_cs = pso_failure_key(0x1234, 0, 0);
+        let k_gfx = pso_failure_key(0x1234, 2, 0xAB);
+        assert_eq!(k_cs, (0x1234, 0u8, 0));
+        assert_eq!(k_gfx, (0x1234, 2u8, 0xAB));
+        assert_ne!(k_cs, k_gfx);
     }
 
     #[test]

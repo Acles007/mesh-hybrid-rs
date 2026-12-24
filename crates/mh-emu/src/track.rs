@@ -4,7 +4,7 @@
 //! process-lifetime leaked singletons (zero COM `Release()` during process
 //! detach/CRT teardown).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
@@ -14,6 +14,7 @@ use mh_d3d12_raw::types::{
 };
 
 use crate::logic::{ScratchSlotAlloc, UploadSlotRef};
+use crate::topo_cache::TopologyCacheKey;
 
 pub const MAX_ROOT_PARAMS: usize = 64;
 pub const MAX_CONST_DWORDS: usize = 1024;
@@ -157,6 +158,20 @@ pub struct ClState {
     // (`slot`, generation `token`) reserved by this recording.
     pub topo_rb_slots: Vec<(u32, u64)>,
 
+    /// `TopologyCache` entries referenced by this recording as
+    /// `(key, entry_id)` unique pairs. A monotonic `entry_id` identifies the
+    /// exact entry instance (two entries sharing a key after invalidation have
+    /// different ids). Counts per id live in `topo_used_counts`.
+    pub topo_used: Vec<(TopologyCacheKey, u64)>,
+    pub topo_used_counts: HashMap<u64, u32>,
+    /// `TopologyCache` entries created (miss) by this recording as
+    /// `(key, entry_id)`. On Reset/Destroy without submit these exact ids are
+    /// force-retired so a later CL cannot hit a resource whose contents never
+    /// reached the GPU.
+    pub topo_created: Vec<(TopologyCacheKey, u64)>,
+    pub topo_used_set: HashSet<u64>,
+    pub topo_created_set: HashSet<u64>,
+
     /// `true` when the command list used Enhanced Barriers (`ID3D12GraphicsCommandList7::Barrier`).
     /// Legacy `ResourceBarrier` calls must not be mixed with Enhanced Barriers on the same
     /// command list, so `TopologyCache` is disabled fail-safe for such lists.
@@ -213,6 +228,11 @@ impl ClState {
             has_pending_dispatches: false,
             prof_samples: Vec::new(),
             topo_rb_slots: Vec::new(),
+            topo_used: Vec::new(),
+            topo_used_counts: HashMap::new(),
+            topo_created: Vec::new(),
+            topo_used_set: HashSet::new(),
+            topo_created_set: HashSet::new(),
             enhanced_barriers_seen: false,
         }
     }
@@ -264,6 +284,49 @@ impl ClState {
         set_has_pending_dispatches(self, false);
     }
 
+    /// Registers a `TopologyCache` entry-instance use by this CL. `id` is the
+    /// store-assigned entry identity (unique per active/retired instance even
+    /// when two entries share the same `key`). Returns `true` when this was
+    /// the first use of `id` in the recording.
+    pub fn note_topo_used(&mut self, key: TopologyCacheKey, id: u64) -> bool {
+        if id == 0 {
+            return false;
+        }
+        if self.topo_used_set.insert(id) {
+            self.topo_used.push((key, id));
+            self.topo_used_counts.insert(id, 1);
+            true
+        } else {
+            let c = self.topo_used_counts.entry(id).or_insert(1);
+            *c = c.saturating_add(1);
+            false
+        }
+    }
+
+    /// Number of recorded uses of entry instance `id` in this CL (`0` when unseen).
+    pub fn topo_used_count(&self, id: u64) -> u32 {
+        self.topo_used_counts.get(&id).copied().unwrap_or(0)
+    }
+
+    /// Registers a `TopologyCache` entry instance created by this CL (deduped
+    /// by entry id).
+    pub fn note_topo_created(&mut self, key: TopologyCacheKey, id: u64) {
+        if id != 0 && self.topo_created_set.insert(id) {
+            self.topo_created.push((key, id));
+        }
+    }
+
+    /// Clears all per-CL `TopologyCache` accounting lists/sets. Called after a
+    /// successful `ExecuteCommandLists` seal or after `cleanup_emu_cl_unsubmitted`
+    /// has processed them on Reset/Destroy.
+    pub fn clear_topo_keys(&mut self) {
+        self.topo_used.clear();
+        self.topo_used_counts.clear();
+        self.topo_created.clear();
+        self.topo_used_set.clear();
+        self.topo_created_set.clear();
+    }
+
     pub fn full_reset(&mut self, initial_pso: usize) {
         self.pso = initial_pso;
         self.topo = 0;
@@ -292,6 +355,7 @@ impl ClState {
         self.clear_pending_dispatches();
         self.prof_samples.clear();
         self.topo_rb_slots.clear();
+        self.clear_topo_keys();
         self.emu_dirty_reset();
         self.enhanced_barriers_seen = false;
     }
@@ -379,6 +443,20 @@ pub fn on_cmd_destroyed(cl: usize) {
     }
     if let Ok(mut g) = cl_map().write() {
         g.remove(&cl);
+    }
+}
+
+/// Clears TopologyCache per-CL accounting lists on every tracked command list
+/// (device teardown path). Never drops COM references here; the device store
+/// clears its retired values separately.
+pub fn clear_all_cl_topo_accounting() {
+    if let Ok(g) = cl_map().read() {
+        for arc in g.values() {
+            if let Ok(mut s) = arc.lock() {
+                s.topo_rb_slots.clear();
+                s.clear_topo_keys();
+            }
+        }
     }
 }
 
@@ -646,6 +724,69 @@ mod tests {
         s.full_reset(0xDEF);
         assert_eq!(s.pso, 0xDEF);
         assert!(s.state_ver > v0);
+    }
+
+    #[test]
+    fn root_constants_accumulate_dest_offsets_and_clone_isolated() {
+        let cl = 0xC105_E004usize;
+        on_cmd_reset(cl, 0);
+        let arc = get_cl_state(cl).expect("cl state");
+        // SetGraphicsRoot32BitConstant at DestOffset=2 then a range at
+        // offset 0+3: all four dwords must accumulate from offset 0.
+        on_cmd_root_const1(cl, true, 0, 0xAA, 3);
+        on_cmd_root_const_n(cl, true, 0, &[0x10, 0x20, 0x30], 0);
+        let snap = {
+            let s = arc.lock().unwrap();
+            assert_eq!(
+                s.gfx.args[0],
+                RootArg::Consts(vec![0x10, 0x20, 0x30, 0xAA])
+            );
+            s.gfx.clone()
+        };
+        // Snapshot isolation: mutating a later param value must not mutate
+        // the captured clone (fusion `gfx_args_override`).
+        on_cmd_root_const1(cl, true, 0, 0xBB, 1);
+        {
+            let s = arc.lock().unwrap();
+            assert_eq!(
+                s.gfx.args[0],
+                RootArg::Consts(vec![0x10, 0xBB, 0x30, 0xAA])
+            );
+        }
+        assert_eq!(
+            snap.args[0],
+            RootArg::Consts(vec![0x10, 0x20, 0x30, 0xAA])
+        );
+        // Dedupe of TopologyCache keys per CL.
+        {
+            let mut s = arc.lock().unwrap();
+            let key = crate::topo_cache::TopologyCacheKey {
+                pso_key: 7,
+                ox: 0,
+                oy: 0,
+                oz: 0,
+                nx: 9,
+                ny: 9,
+                nz: 1,
+                deps_hash: 42,
+            };
+            assert!(s.note_topo_used(key, 11));
+            assert!(!s.note_topo_used(key, 11));
+            assert_eq!(s.topo_used.len(), 1);
+            assert_eq!(s.topo_used_count(11), 2);
+            // A different instance id with the same key is tracked separately.
+            assert!(s.note_topo_used(key, 12));
+            assert_eq!(s.topo_used.len(), 2);
+            assert_eq!(s.topo_used_count(12), 1);
+            s.note_topo_created(key, 11);
+            s.note_topo_created(key, 11);
+            assert_eq!(s.topo_created.len(), 1);
+            s.clear_topo_keys();
+            assert!(s.topo_used.is_empty() && s.topo_created.is_empty());
+            assert!(s.topo_used_set.is_empty() && s.topo_created_set.is_empty());
+            assert!(s.topo_used_counts.is_empty());
+        }
+        on_cmd_destroyed(cl);
     }
 
     #[test]

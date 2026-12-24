@@ -1,0 +1,111 @@
+# Hotfix `v0.10.8` — Issue #1: estabilidad in-game, flicker/draws perdidos y FPS (TOPO_CACHE auto/off)
+
+- **Rama:** `fix/v0.10.8-ingame-stability-flicker-fps` (base `master` `2acae24`, `v0.10.7`).
+- **Compatibilidad binaria:** intacta (`ABI 11`, `MHMI v1`, `MHPL v1`, `pso_cache.bin` v2); `refs/` sin cambios.
+- **Seguridad:** `#![forbid(unsafe_code)]` intacto en `mh-abi` y `mh-dxil` (sin cambios en esos crates); todo `unsafe` nuevo con `// SAFETY:`.
+- **Contrato de exports/imports:** `d3d12.dll` mantiene exactamente **70 exports**; `mesh_warmer.exe` mantiene `D3D12SDKVersion` + `D3D12SDKPath`; **0 imports estáticos prohibidos** (`d3d12.dll`, `dxgi.dll`, `dxcompiler.dll`, `MSVCP140.dll`).
+- **Evidencia:** `build/issue1_v0107/v0107_run1_default/` (`vodka_console.log`, `capture.jsonl`) y `build/issue1_v0107/run2_extracted/` (equivalente a `capture.jsonl` + `vodka_console.log` de `TOPO_CACHE=off`), más réplica de benchmarks/samples en `build/verify_v0108/` y `build/audit_v0108/`.
+
+## Bloque 1 — Diagnóstico forense `run1-default` (`TOPO_CACHE=auto`) y retiro diferido por fence
+
+### Evidencia forense
+- El proceso **no** muere por `0xC0000005` de CPU: el host reporta `DXGI_ERROR_DEVICE_HUNG` (`0x887A0006` = `device removed ... 0x887A0006`) a las `21:12:49.949Z`, ~13 s tras entrar en escena 3D (`21:12:36-39Z`; últimos FPS `0.7 fps / 1479.4 ms/frame / 2683 draws` a las `21:12:39Z` y `1.4 fps / 691.8 ms/frame / 1675 draws` a las `21:12:45Z`).
+- Remoción: `submission 12027 (graphics queue, fence 12401)` y `submission 12028 (fence 12402)`, **19 submissions en vuelo**, `2334.6 ms` entre submissions; listas con 3 pipelines `compute` seguidos de `[mesh ..., pixel ...]` (ruta TopologyCache/compactor) y otras con compute+mesh. `pipeline blobs` del host compilando en segundo plano hasta `13293.7 ms` (no es la causa, es carga concurrente).
+- `capture.jsonl` run1: 124 858 líneas, **25 931** `dispatch_mesh` emulados, **32** misses `TopologyCache` (1–100 KiB/entrada, presupuesto 64 MiB — sin presión LRU), **16** `TopologyCache omitido (enhanced_barriers); fallback a FAST dinamico`, 1 013 eventos PSO, 574 `driver_pso_failure stage=gfx_fast` + 286 `gfx_fallback`, 35 325 `close_vtable_change`, 33 643 `reset_vtable_change`, 2 216 `create_command_list1`.
+
+### Causa raíz
+- `TopoCacheStore::retire_value` (`crates/mh-emu/src/topo_cache.rs`) guardaba los recursos retirados en `pending_release` con un **fence global** `retire_fence = submitted_fence + 1` (`EmuDevice::next_topo_retire_fence` / `refresh_topo_retire`, `engine.rs`), no con un `last_used_fence` por entrada.
+- El fence `topo_fence` dedicado solo se señalizaba en `ExecuteCommandLists` cuando había `topo_rb_slots` (slots de readback del compactor); las entradas usadas en hits/misses normales no quedaban selladas a la submission que las referencia.
+- En un juego real con `reset/close` masivos y grabación multihilo, un CL grabado pero aún no enviado puede referenciar `ib_res`/`dims_res`; una submission distinta avanza `submitted_fence+1`, completa su fence y `drain_released` hace `drop` del `ComPtr` (`Release()`) con el buffer todavía en uso o por ejecutar → uso tras liberación en GPU → `DEVICE_HUNG`.
+- Además, una entrada creada en un CL que se resetea sin enviarse quedaba en caché con `ib_res` en estado/contenido no inicializado (COMMON, sin compactor ejecutado) y podía recibir hits posteriores.
+- Los bytes pendientes de retiro no se contabilizaban en el presupuesto de 64 MiB; `clear_pending_release` nunca se invocaba al destruir el device.
+
+### Solución aplicada
+- `TopoCacheStore` pasa a llevar por **instancia de entrada** un `entry_id` monótono, `last_used_fence` y `pending_uses`; todas las operaciones de uso/retiro (`mark_used`, `seal_submission`, `cancel_pending_use`, `force_retire_id`) se indexan por `entry_id` (nunca por `TopologyCacheKey`, porque la misma key puede coexistir retirada y reinsertada como nueva instancia activa/retenida); `pending_release` almacena `PendingRelease { id, value, last_used_fence, fence, pending_uses, byte_size }` (sin `key`) y contabiliza bytes pendientes en `total_bytes()` (presupuesto activo+pendiente).
+- Nuevas operaciones por `entry_id`: `mark_used(id)`, `seal_submission(&[(id, count)], fence)`, `cancel_pending_use(id, count)`, `force_retire_id(id)`, `drain_released(completed_fence)` (solo libera con `pending_uses == 0` y `fence != u64::MAX` y `fence <= completed_fence`), `clear_pending_release()`, `hold_retired`, `insert_or_defer`/`insert_checked`.
+- `ClState` registra usos y creaciones como pares `(key, entry_id)` (`topo_used`: `Vec<(TopologyCacheKey, u64)>`; `topo_created`: `Vec<(TopologyCacheKey, u64)>`; `topo_used_counts`: `HashMap<u64, u32>` por `id`); la ruta TopologyCache (hit/miss) marca usos por `entry_id`; `handle_execute_command_lists` recolecta los `(id, count)` usados de cada CL, señaliza **siempre** `topo_fence` en la submission que los usa y sella `last_used_fence` / `pending_uses` tras `orig()`; después drena con `GetCompletedValue()` del `topo_fence`. Si el `Signal` falla o hay multi-queue deshabilitado se cancelan los usos y se limpian listas (fail-safe).
+- `cleanup_emu_cl_unsubmitted` (Reset/Destroy sin enviar) retira las claves creadas y cancela los usos pendientes de las usadas, drenando con el fence completado; evita hits sobre `ib_res` no inicializados.
+- `on_device_destroyed(dev)` implementa `clear_pending_release()` y está cableado en el hook `Release` del device; no es alcanzable en un device real mientras el `EmuDevice` mantenga su `AddRef` (leak conservador documentado, sin test de integración).
+- Presupuesto por defecto se mantiene en **64 MiB** (`DEFAULT_TOPO_CACHE_BYTES`), configurable por `MESH_HYBRID_TOPO_CACHE_MB` con tope duro `1..=2048 MiB`, ahora incluyendo pendientes; las invalidaciones globales por Enhanced Barrier `GLOBAL` con write siguen siendo conservadoras y seguras.
+- **Cierre observación O4 — puerta estricta de admisión:** `TopoCacheStore` expone `contains_active`, `active_is_table_independent` y `can_admit_batch(touched_keys, new_bytes)`. Antes de crear recursos GPU de `TopologyCache`, el motor estima el coste de todos los chunks (`alloc_bytes + 256`), consulta las claves activas tocadas y sólo admite si `active_bytes + pending_bytes + new_bytes <= max_bytes`; los bytes pendientes nunca son reclamables y sólo pueden evacuar entradas activas ya completadas fuera de `touched_keys`. Si no cabe, hace fallback a `FAST` dinámico sin crear recursos GPU ni retener de más vía `hold_retired` (log `TopologyCache sin presupuesto VRAM`). Test unitario `vram_budget_admission_gate_is_strict`.
+- **Techos VRAM:** scratch en una única asignación fija con `K_SCRATCH_TOTAL` (262.06 MiB) + `31 × 2 MiB` = **339 804 416 B (324.06 MiB)** máximo (32 slots; fallback `32→16→8→1`); upload ring acotado a **32 bloques = 32 MiB** con reciclaje por fence; `TopologyCache` 64 MiB por defecto (tope duro 2048 MiB).
+
+### Test
+- Test unitario de `TopoCacheStore` con tipo instrumentado (`Drop` cuenta liberaciones): evicción LRU e invalidaciones (`invalidate_va_range`, `invalidate_pso`, `invalidate_all`) **no** liberan hasta `drain_released(fence >= last_used_fence)`; entradas con `pending_uses > 0` no se liberan hasta `seal_submission(id)` + `drain_released`; el presupuesto cuenta pendientes. Tests de aislamiento por instancia con la misma key (`same_key_two_instances_cancel_isolated_by_entry_id`, `same_key_two_instances_seal_isolated_by_entry_id`, `same_key_held_and_active_instances_isolated_by_id`): el cancel/force-retire/seal de E1 no afecta a E2 activa/retenida, y E2 solo se libera tras sellar su propio id y completar su fence.
+- Test unitario de la puerta de admisión (`vram_budget_admission_gate_is_strict`): sin fence completado no se admite aunque haya entradas activas; con una entrada tocada y otra evictable sólo cabe si la evictable es completada y no tocada; los pendientes bloquean la admisión; una entrada mayor que `max_bytes` se rechaza; tras completar el fence se admite exactamente hasta el presupuesto y no más.
+
+## Bloque 2 — Flicker / saltos de objetos 3D (`TOPO_CACHE=off` y `auto`)
+
+### Evidencia forense (`run2-TOPO_CACHE=off`)
+- 852 077 `dispatch_mesh`: **592 077 emulados** (507 742 indirect + 84 160 direct; log `fused=1` 84 160 = 44 674 FAST + 39 486 FALLBACK) y **260 175 NO emulados** (211 393 indirect + 48 782 direct) = **30.5 % de draws omitidos** silenciosamente.
+- 84 156 `emu: barrier_fusion flush batch=N`: **todos `batch=1`** (la fusión no se aprovecha porque cada setter root hace `maybe_flush_pending` antes de actualizar el parámetro).
+- `driver_pso_failure`: 622 `gfx_fast` + 319 `gfx_fallback` = 941 intentos sobre 488 pares `(stage, layout)` únicos (≈1.9× repetidos).
+- `ExecuteIndirect(DISPATCH_MESH) omitido`: solo 104 warnings emitidos (el resto de fallos silenciados por rate-limit), primer motivo registrado `PSO degradado/sin variante o root signature no coincide`.
+
+### Causa raíz
+1. **Upload ring fijo de 4096 slots × 256 B = 1 MiB** (`UPLOAD_SLOTS=4096`, `UPLOAD_SLOT_BYTES=256`): con 2–3 frames en vuelo y 1 675–8 892 draws/frame (media ≈4 700), la GPU va atrasada; `reserve_upload_slots` devuelve 0/parcial y `handle_dispatch_mesh` / `try_handle_execute_indirect_mesh` devuelven `false` (`Failed`), **omitiendo el draw sin dibujar nada** → objetos que aparecen/desaparecen y saltan entre frames.
+2. **Fallback de chunk parcial en `handle_dispatch_mesh`:** si la fusión no puede encolar todos los chunks (`accepted < total_chunks` o `alloc` falla tras flush), el path inmediato reinicia los bucles en `oz=0/oy=0/ox=0`, re-emitiendo chunks ya emitidos (doble draw) y omitiendo los restantes.
+3. **Barriers/fusión y bindings:** el lote fusionado emite `CS_1..CS_N -> transición UAV→K_SCRATCH_READ (INDEX_BUFFER|NON_PIXEL_SHADER_RESOURCE|INDIRECT_ARGUMENT|COPY_SOURCE) -> VS_1..VS_N`, con slots de scratch disjuntos (comprobación de solapamiento) y presupuesto L2 de 2 MiB que fuerza flush+transición al superarlo. Se auditó que el snapshot de root args por `state_ver` (`gfx_args_override`) y `active_bs` reproducen correctamente CBVs, SRVs, UAVs, tablas y `SetGraphicsRoot32BitConstant(s)` (offset acumulado desde 0) sin mezclar matrices entre objetos.
+4. Los setters `Set*Root*` forzaban flush+restore+forward por draw, impidiendo fusionar y multiplicando el coste por draw.
+
+### Solución aplicada
+- **Upload ring multi-bloque creciente con fence por slot:** bloques de 4096 slots (1 MiB) creados bajo demanda hasta un tope de 32 bloques (32 MiB / 131 072 slots); se reutilizan slots cuando el fence de GPU del slot completó (`upload_slot_free_for_reserve`), con `slot_pending`/`slot_reserva_id` globales y helpers `upload_slot_va/ptr`. El `ExecuteIndirect` usa el mismo helper de reserva (1 slot) con crecimiento. Sin `Release` prematuro: los bloques viven en `EmuDevice` y solo se recicla su memoria tras completar el fence.
+- **Fallback de chunks sin duplicados:** el path inmediato reanuda desde el chunk no emitido (estado `(ox,oy,oz)`), garantizando una única emisión por chunk incluso con flush intermedio o anillo agotado.
+- **Fusión con root args heterogéneos:** auditado y cubierto con tests; `bind_root_args` con `gfx_param_map`/`compute_param_map`, `state_ver` por item y `active_bs` por item; se cachean binds redundantes en el bucle de graphics.
+- **Diferimiento de setters root (`cl_emu_active`):** `mh-emu` expone `cl_emu_active(cl)`; `mh-proxy` (otro subagente) registra `Set*Root*` **sin** flush/restore/forward mientras el CL esté en estado emulado. El estado del host se restaura (reproduciendo los args trackeados) en el siguiente comando no-dispatch (Draw/Dispatch/SetPSO/SetDescriptorHeaps/SetRootSignature/Close/etc.), eliminando restauraciones completas por draw y permitiendo fusionar varios `DispatchMesh` con cambios de root constants/CBVs entre ellos. El orden se conserva porque los snapshots por dispatch son inmutables.
+
+### Tests de regresión
+- GPU (`crates/mh-warmer/tests/`): varios `DispatchMesh` en el mismo CL/frame con distintos root constants (incluidos offsets parciales con `SetGraphicsRoot32BitConstant`/`SetGraphicsRoot32BitConstants`) y CBVs distintos, volumen de vértices > 2 MiB (fuerza flush intermedio), validando ausencia de corrupción cruzada y determinismo de píxeles entre frames consecutivos.
+- GPU: reutilización del upload ring across-frames con varios frames/CLs en vuelo y >4096 draws/indirects, esperando fence y verificando readback determinista sin corrupción.
+- Tests existentes de Debug Layer (`gpu_block3_*` TOPO auto/off) deben seguir en `infoqueue_errors=0 warnings=0`.
+
+## Bloque 3 — Cuello de botella de 1–2 FPS en escena (`run2-TOPO_CACHE=off`)
+
+### Desglose medido
+- Escena 3D: `21:19:11Z` → `21:23:48Z` ≈ **277 s**; **48** muestras FPS en escena, **0.4–3.4 fps**, `296–2170 ms/frame`, `preparing 130–250 ms/frame`, `0.0 ms on the GPU` (backlog asíncrono), `372–8892 draws/frame` (media ≈4 700).
+- `capture.jsonl` de run2: **1 752 334 líneas / 179 795 711 B** = 852 077 `dispatch_mesh` + 682 900 logs info + 208 527 `cl_trace` + 6 842 `pso` + 1 986 warns.
+- **Logging (dominante):** `emit_capture_line` / `trace_roots_line` / `emit_cl_trace` (proxy) abrían el fichero con `OpenOptions::open(create+append)` + `create_dir_all` + `writeln!` + cierre **por línea**. A ~150–160 µs/línea (1,75 M líneas / 277 s ≈ 158 µs) el coste es ~250–270 s de los 277 s de escena (~95 % del wall time CPU): 4 700 draws/frame × 2 líneas × ~150 µs ≈ 1,4 s/frame, que coincide con los 296–2 170 ms/frame observados. `MESH_HYBRID_TRACE_CL=1` añade 208 527 líneas extra y `MESH_HYBRID_CAPTURE=1` duplica líneas por dispatch (evento + log `DispatchMesh emulado`).
+- **Compilación/creación PSO:** 6 842 eventos `pso` / 6 842 `ConvertMeshShader ok=1` sobre **1 293 layouts únicos** (5.3× repetición por PSO del juego); **941** `driver_pso_failure` sobre **488** pares `(stage, layout)` únicos (1.9× repetición de intentos `CreatePipelineState`/`LoadPipeline` y de `driver_pso_failure_detail`, cada uno con inspección del stream).
+- **Fusión/estado:** 84 156 flushes todos `batch=1`; cada draw con cambio de root arg provocaba restore completo del host (`SetPSO` + `SetGraphicsRootSignature` + replay de todos los root args) + forward, además de locks por dispositivo (`record_mu`/`inner`/`pso_cell`) en cada llamada.
+- **Causa directa de draws perdidos (flicker + trabajo desperdiciado):** 260 175 llamadas (30.5 %) hacían reserva fallida y salían sin dibujar (ver Bloque 2).
+
+### Optimizaciones aplicadas
+- **Writer persistente de `capture.jsonl`:** un único `File` abierto bajo `Mutex` y compartido por `emit_capture_line`, `capture_log`, `write_capture_line` (para `cl_trace`/`roots_trace`), con `write_all` + flush por línea (durabilidad ante crash) y sin `open`/`create_dir_all`/close por línea. Coste esperado ~1–5 µs/línea (30–150× menos). `capture_enabled=0` y `trace_cl_enabled=0`: comprobación de booleano cacheado, sin `format!` en rutas calientes.
+- **Caché negativa de fallos PSO:** por dispositivo, clave `(layout_hash, stage, aux_hash)`; un fallo determinista `E_INVALIDARG (0x80070057)` se registra y los intentos posteriores no vuelven a llamar al driver ni re-emiten `driver_pso_failure`/`driver_pso_failure_detail`. No se cachean `DEVICE_REMOVED`/`DEVICE_HUNG`/`E_OUTOFMEMORY`/transitorios.
+- **Menos trabajo por draw:** diferimiento de `Set*Root*` mientras `cl_emu_active` (sin restore/forward por draw), fusión efectiva de batches con múltiples root args, cache de binds redundantes en el bucle de graphics, y eliminación de la apertura/cierre de fichero por evento.
+
+### Portabilidad a C++ `v0.10.5/0.10.6`
+1. `TopologyCache`: añadir `entry_id` monótono por instancia, `last_used_fence` y `pending_uses` por entrada (operaciones de uso/retiro siempre por `entry_id`, nunca por key); retirar a `deferred_releases` con fence; sellar en `ExecuteCommandLists` con el `topoFence` dedicado **siempre** que se usen entradas (hits/misses), no solo con readbacks; drenar con `GetCompletedValue() >= fence`; cancelar usos en Reset/Destroy sin enviar y retirar entradas creadas; `clear` al destruir el device; contabilizar bytes pendientes en el presupuesto.
+2. `ClState`: usos/creaciones `(key, entry_id)` (`topo_used`/`topo_created`) y helper `cl_emu_active`. Upload ring: bloques dinámicos de 4096×256 B (tope 32 MiB), `slot_pending`/`slot_reserva_id` globales y helpers de VA/puntero por slot; reserva compartida para DispatchMesh y ExecuteIndirect; no omitir draws por anillo lleno (crecer/reutilizar tras fence).
+3. Fusion/fallback: reanudar chunks desde el offset no emitido; nunca reiniciar en 0 los bucles del path inmediato; auditar snapshots de root args por item (`state_ver`/`active_bs`) y barriers `UAV → K_SCRATCH_READ`.
+4. Hooks `Set*Root*`: mientras el CL esté emulado, solo tracking (sin flush/restore/forward); el restore completo (replay de args trackeados) se hace en el siguiente comando que no sea `DispatchMesh`/setter root.
+5. `capture.jsonl`: handle/flush persistente en lugar de open/close por línea; caché negativa de fallos PSO por `(device, layout, stage, aux)` limitada a `E_INVALIDARG`.
+
+## Bloque 4 — Verificación `v0.10.8` (`build/verify_v0108/`, `build/audit_v0108/`)
+
+- **Versión:** `Cargo.toml` (`workspace.package.version`) = `0.10.8`; `Cargo.lock` regenerado por Cargo.
+- `cargo check --workspace --all-targets`: OK, 0 warnings (`build/verify_v0108/cargo_check.log`).
+- `cargo test --workspace`: **212 passed / 0 failed** (25 bloques result, 0 ignorados), incluyendo:
+  - Unitarios nuevos en `mh-emu`: retiro diferido (LRU/invalidación no liberan antes del fence; `pending_uses` + `seal_submission`; presupuesto con pendientes), puerta de admisión `vram_budget_admission_gate_is_strict`, upload ring multi-bloque, offsets de root constants, caché negativa PSO.
+  - GPU Debug Layer (`infoqueue_errors=0 warnings=0`): `gpu_v0108_fusion_args_debug_layer` (40 `DispatchMesh` con root constants a distintos offsets + CBVs distintos, >2 MiB, dos frames deterministas) y `gpu_v0108_upload_ring_debug_layer` (3 CLs en vuelo = 4200 reservas >4096 slots + 2 CLs de reutilización = 7000 draws, UAV contador 7000/7000), además de `gpu_block3_*`, `gpu_block2_topo_debug_layer` y `gpu_coldstart_debug_layer`.
+  - `mh-proxy`: 33 tests (incluye los 12 setters con `cl_emu_active` diferido vs camino no-emulado con restore+tracking+forward). `on_device_destroyed` está implementado y cableado en el hook `Release` del device, pero no es alcanzable en un device real mientras el `EmuDevice` mantenga su `AddRef` (leak conservador documentado; sin test de integración).
+- `cargo clippy --workspace --all-targets -- -D warnings`: 0 warnings (`build/verify_v0108/clippy.log`).
+- `cargo build --release -p mh-warmer -p mh-proxy`: OK (`build/verify_v0108/release_build.log`).
+- **`target\release\d3d12.dll`:** **1 361 408 B**, **70 exports exactos** (69 nombres + `@99 NONAME stub_Ordinal99`, idénticos a `v0.10.7`), **0 imports prohibidos** (sólo `api-ms-*`, `KERNEL32`, `ntdll`, `bcryptprimitives`, `VCRUNTIME140`), SHA-256 `5D160F5893DC93131DE1209CC5A832306C46F5538D80CAC6342018B6C95ADD6D`.
+- **`target\release\mesh_warmer.exe`:** **1 414 144 B**, exports `D3D12SDKPath` + `D3D12SDKVersion`, **0 imports prohibidos**, SHA-256 `71CC8CBF0B768C66041A213F70CDFB0A90F6830BC684A18773AC986F2A4287E3`.
+- **4/4 samples oficiales** (`build/verify_v0108/samples/samples_summary.txt`, binario final post-gate): `exit=0`, `skipped=0`, `failed_files=0`, `psoFailed=0`, `err=0`, `warn=0`:
+  - `MeshletRender`: `FAST=1551`
+  - `MeshletInstancing`: `FAST=574`
+  - `MeshletCull`: `FALLBACK=1698`
+  - `DynamicLOD`: `FALLBACK=574`
+- **Benchmark completo de 8 modos (binarios finales post-gate)** (`build/bench_v0108_final9/`, UTC `2026-12-24T00:02:30Z`; `-CppRepoRoot build\verify_v0105\cpp_shim`, `MESH_HYBRID_CAPTURE=0`, schema `mesh-hybrid-rs-bench-v0108`/`Hito 6.8`, 100 % paridad de píxeles, 0 ficheros en `failed/`):
+  - `Standard`: `rs_tier0_indexed` **10.96 µs GPU / 0.57 µs CPU** (min 10.72, max 11.48; `cpp_fast` 13.01 µs; `rs_dynamic` 12.93 µs).
+  - `Large`: `rs_tier0_indexed` **47.83 µs GPU / 0.57 µs CPU** (min 47.27, max 48.92; `cpp_fast` 47.78 µs; `rs_dynamic` 64.02 µs).
+  - `MultiDispatch`: `rs_tier0_indexed` **104.26 µs** (`topo_cache=hit 31, miss 1`; `cpp_fast` 104.08 µs); `rs_dynamic` 112.17 µs (`fused=32, max_fused_batch=32`).
+  - `Indirect`: `rs_fast` **16.37 µs** (−4.86 % vs C++ FAST); `IndirectLarge`: **57.29 µs** (−2.91 %); `AsMs`: **31.46 µs** (−12.29 % vs C++ AS+MS, 25 976 / 51 044 píxeles cubiertos).
+  - `ColdStart`: `rs_prewarmed` **0.462 ms** (−48.95 % vs `MeshEmu` cold, −12.26 % vs C++ prewarmed); `ColdStartHeavy`: **3.334 ms** (−66.33 % / −12.21 %). Sondas: `meta_hits=1/1` y `16/16`, `lib_hits=2/2` y `32/32`, `pso_cache_hits=0`, `dxil_parses=0`, `rej=0`, `ign=0`.
+  - Se ejecutaron 9 corridas completas limpias (`final`..`final9`, todas con 0 ficheros en `failed/` y 100 % de paridad); se seleccionó `final9` y se documenta la varianza del host en [`docs/BENCHMARK_V0108.md`](BENCHMARK_V0108.md). Datos saneados: [`docs/benchmark_v0108_results.json`](benchmark_v0108_results.json).
+- `git status -s refs/` vacío; `refs/` intacto; `#![forbid(unsafe_code)]` intacto en `mh-abi`/`mh-dxil` (sin cambios en esos crates); todos los bloques `unsafe` nuevos con `// SAFETY:`.
+- Script `scripts/run_hito3_benchmark.ps1` actualizado a schema `v0108` / `Hito 6.8` / `0.10.8`.
+
+- **Auditoría `verifier` (`build/audit_v0108/audit_report.txt`, pre-gate):** dictamen **APTO CON OBSERVACIONES** (0 bloqueantes; B1 cerrado con identidad `entry_id` y 3 tests de aislamiento). Observaciones no bloqueantes documentadas: `on_device_destroyed` no alcanzable por el AddRef del `EmuDevice` (leak conservador), `hold_retired` podía exceder el presupuesto temporalmente, fail-safe ante fallo de `Signal(topo_fence)` y `submit_mu` pre-existente fuera de `orig()`+`Signal`. La observación O4 (`hold_retired`) se cerró después en la ruta de producción con la puerta estricta `can_admit_batch` + test `vram_budget_admission_gate_is_strict`; la verificación final post-gate (212 tests, check/clippy 0 warnings, release, samples 4/4 y benchmark 8 modos `final9`) está en `build/verify_v0108/` y `build/bench_v0108_final9/`.

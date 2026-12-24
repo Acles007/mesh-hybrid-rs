@@ -165,6 +165,7 @@ static T_FAC_CREATE_DEVICE: SlotTab = SlotTab::new();
 static T_SDK_CREATE_DEVICE_FACTORY: SlotTab = SlotTab::new();
 
 static T_DEV_QUERY_INTERFACE: SlotTab = SlotTab::new();
+static T_DEV_RELEASE: SlotTab = SlotTab::new();
 
 /// Opt-in command-list hook trace state: 0 = unresolved, 1 = off, 2 = on.
 static TRACE_CL_STATE: AtomicU8 = AtomicU8::new(0);
@@ -306,9 +307,6 @@ fn emit_cl_trace(
     if !trace_cl_enabled() {
         return;
     }
-    // Serialize with `mh_emu::cache::capture_log` / `emit_capture_line` using the
-    // shared capture file lock so JSONL writes from different threads cannot
-    // interleave inside the same line.
     let line = cl_trace_line(
         event,
         cl,
@@ -319,21 +317,7 @@ fn emit_cl_trace(
         has_list7,
         hooked,
     );
-    let log_dir = mh_emu::cache::get_paths().log_dir;
-    if log_dir.as_os_str().is_empty() {
-        return;
-    }
-    let _ = std::fs::create_dir_all(&log_dir);
-    let path = log_dir.join("capture.jsonl");
-    let _capture_guard = mh_emu::cache::capture_file_lock();
-    if let Ok(mut f) = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(path)
-    {
-        use std::io::Write;
-        let _ = writeln!(f, "{line}");
-    }
+    mh_emu::cache::write_capture_line(&line);
 }
 
 /// Runs a `QueryInterface` call with the CL QI post-hook disabled (prevents recursion).
@@ -1354,9 +1338,19 @@ unsafe fn hook_device_locked(obj: *mut c_void) {
     // patched when it is the same pointer/vtable as the validated `dev`.
     unsafe {
         hook_dev_query_interface_slot(dev);
+        T_DEV_RELEASE.hook_slot(
+            dev,
+            slots::UNKNOWN_RELEASE,
+            hk_dev_release as *const () as *mut c_void,
+        );
         hook_device_base_slots(dev);
         if direct_ok {
             hook_dev_query_interface_slot(obj);
+            T_DEV_RELEASE.hook_slot(
+                obj,
+                slots::UNKNOWN_RELEASE,
+                hk_dev_release as *const () as *mut c_void,
+            );
             hook_device_base_slots(obj);
         }
     }
@@ -2930,6 +2924,20 @@ unsafe fn track_created_buffer_if_any(
     );
 }
 
+unsafe extern "system" fn hk_dev_release(self_: *mut IUnknown) -> u32 {
+    // SAFETY: `self_` is a live COM interface whose Release slot was hooked by `hook_device_locked`.
+    let Some(o) = (unsafe { orig_fn::<FnIUnknownRelease>(&T_DEV_RELEASE, self_ as *mut _) }) else {
+        return 0;
+    };
+    // SAFETY: Forwards the Release call to the original slot implementation.
+    let r = unsafe { o(self_) };
+    if r == 0 {
+        // SAFETY: `self_` was the last reference; on_device_destroyed only uses the address as key.
+        mh_emu::on_device_destroyed(self_ as *mut c_void);
+    }
+    r
+}
+
 unsafe extern "system" fn hk_res_release(self_: *mut IUnknown) -> u32 {
     // SAFETY: `self_` is a live COM interface whose Release slot was hooked by `hook_resource_release`.
     let Some(o) = (unsafe { orig_fn::<FnIUnknownRelease>(&T_RES_RELEASE, self_ as *mut _) }) else {
@@ -4268,6 +4276,13 @@ unsafe extern "system" fn hk_c_set_table(
     idx: u32,
     desc: D3D12GpuDescriptorHandle,
 ) {
+    if mh_emu::cl_emu_active(self_ as *mut c_void) {
+        // Emulation owns the driver state: track only; the host is restored by
+        // replaying tracked state on the next non-dispatch command.
+        trace_host_root(false, idx, "SetComputeRootDescriptorTable", self_);
+        track::on_cmd_root_table(self_ as usize, false, idx, desc.ptr);
+        return;
+    }
     // SAFETY: Flush deferred Barrier Fusion dispatches before host root bind.
     unsafe { maybe_flush_pending(self_) };
     trace_host_root(false, idx, "SetComputeRootDescriptorTable", self_);
@@ -4285,6 +4300,13 @@ unsafe extern "system" fn hk_g_set_table(
     idx: u32,
     desc: D3D12GpuDescriptorHandle,
 ) {
+    if mh_emu::cl_emu_active(self_ as *mut c_void) {
+        // Emulation owns the driver state: track only; the host is restored by
+        // replaying tracked state on the next non-dispatch command.
+        trace_host_root(true, idx, "SetGraphicsRootDescriptorTable", self_);
+        track::on_cmd_root_table(self_ as usize, true, idx, desc.ptr);
+        return;
+    }
     // SAFETY: Flush deferred Barrier Fusion dispatches before host root bind.
     unsafe { maybe_flush_pending(self_) };
     trace_host_root(true, idx, "SetGraphicsRootDescriptorTable", self_);
@@ -4303,6 +4325,13 @@ unsafe extern "system" fn hk_c_set_c1(
     src: u32,
     off: u32,
 ) {
+    if mh_emu::cl_emu_active(self_ as *mut c_void) {
+        // Emulation owns the driver state: track only; the host is restored by
+        // replaying tracked state on the next non-dispatch command.
+        trace_host_root(false, idx, "SetComputeRoot32BitConstant", self_);
+        track::on_cmd_root_const1(self_ as usize, false, idx, src, off);
+        return;
+    }
     // SAFETY: Flush deferred Barrier Fusion dispatches before host root bind.
     unsafe { maybe_flush_pending(self_) };
     trace_host_root(false, idx, "SetComputeRoot32BitConstant", self_);
@@ -4321,6 +4350,13 @@ unsafe extern "system" fn hk_g_set_c1(
     src: u32,
     off: u32,
 ) {
+    if mh_emu::cl_emu_active(self_ as *mut c_void) {
+        // Emulation owns the driver state: track only; the host is restored by
+        // replaying tracked state on the next non-dispatch command.
+        trace_host_root(true, idx, "SetGraphicsRoot32BitConstant", self_);
+        track::on_cmd_root_const1(self_ as usize, true, idx, src, off);
+        return;
+    }
     // SAFETY: Flush deferred Barrier Fusion dispatches before host root bind.
     unsafe { maybe_flush_pending(self_) };
     trace_host_root(true, idx, "SetGraphicsRoot32BitConstant", self_);
@@ -4340,6 +4376,17 @@ unsafe extern "system" fn hk_c_set_cn(
     src: *const c_void,
     off: u32,
 ) {
+    if mh_emu::cl_emu_active(self_ as *mut c_void) {
+        // Emulation owns the driver state: track only; the host is restored by
+        // replaying tracked state on the next non-dispatch command.
+        trace_host_root(false, idx, "SetComputeRoot32BitConstants", self_);
+        if !src.is_null() && num > 0 {
+            // SAFETY: Caller guarantees `num` readable `u32` constants at `src`.
+            let vals = unsafe { core::slice::from_raw_parts(src as *const u32, num as usize) };
+            track::on_cmd_root_const_n(self_ as usize, false, idx, vals, off);
+        }
+        return;
+    }
     // SAFETY: Flush deferred Barrier Fusion dispatches before host root bind.
     unsafe { maybe_flush_pending(self_) };
     trace_host_root(false, idx, "SetComputeRoot32BitConstants", self_);
@@ -4363,6 +4410,17 @@ unsafe extern "system" fn hk_g_set_cn(
     src: *const c_void,
     off: u32,
 ) {
+    if mh_emu::cl_emu_active(self_ as *mut c_void) {
+        // Emulation owns the driver state: track only; the host is restored by
+        // replaying tracked state on the next non-dispatch command.
+        trace_host_root(true, idx, "SetGraphicsRoot32BitConstants", self_);
+        if !src.is_null() && num > 0 {
+            // SAFETY: Caller guarantees `num` readable `u32` constants at `src`.
+            let vals = unsafe { core::slice::from_raw_parts(src as *const u32, num as usize) };
+            track::on_cmd_root_const_n(self_ as usize, true, idx, vals, off);
+        }
+        return;
+    }
     // SAFETY: Flush deferred Barrier Fusion dispatches before host root bind.
     unsafe { maybe_flush_pending(self_) };
     trace_host_root(true, idx, "SetGraphicsRoot32BitConstants", self_);
@@ -4384,6 +4442,13 @@ unsafe extern "system" fn hk_c_set_cbv(
     idx: u32,
     va: D3D12GpuVirtualAddress,
 ) {
+    if mh_emu::cl_emu_active(self_ as *mut c_void) {
+        // Emulation owns the driver state: track only; the host is restored by
+        // replaying tracked state on the next non-dispatch command.
+        trace_host_root(false, idx, "SetComputeRootConstantBufferView", self_);
+        track::on_cmd_root_va(self_ as usize, false, 0, idx, va);
+        return;
+    }
     // SAFETY: Flush deferred Barrier Fusion dispatches before host root bind.
     unsafe { maybe_flush_pending(self_) };
     trace_host_root(false, idx, "SetComputeRootConstantBufferView", self_);
@@ -4401,6 +4466,13 @@ unsafe extern "system" fn hk_g_set_cbv(
     idx: u32,
     va: D3D12GpuVirtualAddress,
 ) {
+    if mh_emu::cl_emu_active(self_ as *mut c_void) {
+        // Emulation owns the driver state: track only; the host is restored by
+        // replaying tracked state on the next non-dispatch command.
+        trace_host_root(true, idx, "SetGraphicsRootConstantBufferView", self_);
+        track::on_cmd_root_va(self_ as usize, true, 0, idx, va);
+        return;
+    }
     // SAFETY: Flush deferred Barrier Fusion dispatches before host root bind.
     unsafe { maybe_flush_pending(self_) };
     trace_host_root(true, idx, "SetGraphicsRootConstantBufferView", self_);
@@ -4418,6 +4490,13 @@ unsafe extern "system" fn hk_c_set_srv(
     idx: u32,
     va: D3D12GpuVirtualAddress,
 ) {
+    if mh_emu::cl_emu_active(self_ as *mut c_void) {
+        // Emulation owns the driver state: track only; the host is restored by
+        // replaying tracked state on the next non-dispatch command.
+        trace_host_root(false, idx, "SetComputeRootShaderResourceView", self_);
+        track::on_cmd_root_va(self_ as usize, false, 1, idx, va);
+        return;
+    }
     // SAFETY: Flush deferred Barrier Fusion dispatches before host root bind.
     unsafe { maybe_flush_pending(self_) };
     trace_host_root(false, idx, "SetComputeRootShaderResourceView", self_);
@@ -4435,6 +4514,13 @@ unsafe extern "system" fn hk_g_set_srv(
     idx: u32,
     va: D3D12GpuVirtualAddress,
 ) {
+    if mh_emu::cl_emu_active(self_ as *mut c_void) {
+        // Emulation owns the driver state: track only; the host is restored by
+        // replaying tracked state on the next non-dispatch command.
+        trace_host_root(true, idx, "SetGraphicsRootShaderResourceView", self_);
+        track::on_cmd_root_va(self_ as usize, true, 1, idx, va);
+        return;
+    }
     // SAFETY: Flush deferred Barrier Fusion dispatches before host root bind.
     unsafe { maybe_flush_pending(self_) };
     trace_host_root(true, idx, "SetGraphicsRootShaderResourceView", self_);
@@ -4452,6 +4538,13 @@ unsafe extern "system" fn hk_c_set_uav(
     idx: u32,
     va: D3D12GpuVirtualAddress,
 ) {
+    if mh_emu::cl_emu_active(self_ as *mut c_void) {
+        // Emulation owns the driver state: track only; the host is restored by
+        // replaying tracked state on the next non-dispatch command.
+        trace_host_root(false, idx, "SetComputeRootUnorderedAccessView", self_);
+        track::on_cmd_root_va(self_ as usize, false, 2, idx, va);
+        return;
+    }
     // SAFETY: Flush deferred Barrier Fusion dispatches before host root bind.
     unsafe { maybe_flush_pending(self_) };
     trace_host_root(false, idx, "SetComputeRootUnorderedAccessView", self_);
@@ -4469,6 +4562,13 @@ unsafe extern "system" fn hk_g_set_uav(
     idx: u32,
     va: D3D12GpuVirtualAddress,
 ) {
+    if mh_emu::cl_emu_active(self_ as *mut c_void) {
+        // Emulation owns the driver state: track only; the host is restored by
+        // replaying tracked state on the next non-dispatch command.
+        trace_host_root(true, idx, "SetGraphicsRootUnorderedAccessView", self_);
+        track::on_cmd_root_va(self_ as usize, true, 2, idx, va);
+        return;
+    }
     // SAFETY: Flush deferred Barrier Fusion dispatches before host root bind.
     unsafe { maybe_flush_pending(self_) };
     trace_host_root(true, idx, "SetGraphicsRootUnorderedAccessView", self_);
@@ -4805,6 +4905,7 @@ fn reset_all_hook_tables_for_tests() {
         &T_CL_RELEASE,
         &T_CL_QUERY_INTERFACE,
         &T_RES_RELEASE,
+        &T_DEV_RELEASE,
         &T_FAC_CREATE_DEVICE,
         &T_SDK_CREATE_DEVICE_FACTORY,
     ] {
@@ -6728,61 +6829,75 @@ mod tests {
         let (mut obj, _vt, _guard) = make_host_isolation_cl();
         let cl = &mut *obj as *mut FakeComObject as usize;
         seed_host_state(cl, true);
+        let cl_ptr = &mut *obj as *mut FakeComObject as *mut ID3D12GraphicsCommandList;
 
-        // Compute root table: restores dirty compute state (PSO + compute RS)
-        // before tracking the new arg and forwarding to the original.
+        // With `cl_emu_active == true`, root setters are deferred: only tracking
+        // runs, with no restore and no forward to the driver. Dirty flags remain
+        // set until a non-dispatch host command restores the host state.
         // SAFETY: Fake hooked command list; descriptor handle is a plain value.
-        unsafe {
-            hk_c_set_table(
-                &mut *obj as *mut FakeComObject as *mut ID3D12GraphicsCommandList,
-                3,
-                D3D12GpuDescriptorHandle { ptr: 0xAAAA },
-            )
-        };
-        assert_eq!(HOST_TEST_PSO_CALLS.load(Ordering::Relaxed), 1);
-        assert_eq!(HOST_TEST_PSO_LAST.load(Ordering::Relaxed), HOST_TEST_PSO);
-        assert_eq!(HOST_TEST_CMP_RS_CALLS.load(Ordering::Relaxed), 1);
-        assert_eq!(HOST_TEST_CMP_RS_LAST.load(Ordering::Relaxed), HOST_TEST_CMP_RS);
+        unsafe { hk_c_set_table(cl_ptr, 3, D3D12GpuDescriptorHandle { ptr: 0xAAAA }) };
+        assert_eq!(HOST_TEST_PSO_CALLS.load(Ordering::Relaxed), 0);
+        assert_eq!(HOST_TEST_CMP_RS_CALLS.load(Ordering::Relaxed), 0);
         assert_eq!(HOST_TEST_GFX_RS_CALLS.load(Ordering::Relaxed), 0);
         assert_eq!(HOST_TEST_IB_CALLS.load(Ordering::Relaxed), 0);
         assert_eq!(HOST_TEST_TOPO_CALLS.load(Ordering::Relaxed), 0);
-        assert_eq!(HOST_TEST_ROOT_FWD_LAST_SLOT.load(Ordering::Relaxed), 0);
-        assert_eq!(HOST_TEST_ROOT_FWD_LAST_IDX.load(Ordering::Relaxed), 3);
+        assert_eq!(HOST_TEST_ROOT_FWD_CALLS.load(Ordering::Relaxed), 0);
         {
             let arc = mh_emu::track::get_cl_state(cl).expect("cl state");
             let s = arc.lock().unwrap();
             assert_eq!(s.cmp.rs, HOST_TEST_CMP_RS);
             assert_eq!(s.cmp.args[3], mh_emu::track::RootArg::Table(0xAAAA));
-            assert!(!s.compute_state_dirty);
+            assert!(s.compute_state_dirty);
             assert!(s.graphics_state_dirty);
             assert!(s.emu_active);
         }
 
-        // Graphics root table: restores dirty graphics state (PSO + gfx RS + IB
-        // + topology) before tracking the new arg and forwarding.
         // SAFETY: Fake hooked command list; descriptor handle is a plain value.
-        unsafe {
-            hk_g_set_table(
-                &mut *obj as *mut FakeComObject as *mut ID3D12GraphicsCommandList,
-                2,
-                D3D12GpuDescriptorHandle { ptr: 0xBBBB },
-            )
-        };
+        unsafe { hk_g_set_table(cl_ptr, 2, D3D12GpuDescriptorHandle { ptr: 0xBBBB }) };
+        assert_eq!(HOST_TEST_PSO_CALLS.load(Ordering::Relaxed), 0);
+        assert_eq!(HOST_TEST_CMP_RS_CALLS.load(Ordering::Relaxed), 0);
+        assert_eq!(HOST_TEST_GFX_RS_CALLS.load(Ordering::Relaxed), 0);
+        assert_eq!(HOST_TEST_IB_CALLS.load(Ordering::Relaxed), 0);
+        assert_eq!(HOST_TEST_TOPO_CALLS.load(Ordering::Relaxed), 0);
+        assert_eq!(HOST_TEST_ROOT_FWD_CALLS.load(Ordering::Relaxed), 0);
+        {
+            let arc = mh_emu::track::get_cl_state(cl).expect("cl state");
+            let s = arc.lock().unwrap();
+            assert_eq!(s.gfx.rs, HOST_TEST_GFX_RS);
+            assert_eq!(s.gfx.args[2], mh_emu::track::RootArg::Table(0xBBBB));
+            assert_eq!(s.cmp.rs, HOST_TEST_CMP_RS);
+            assert_eq!(s.cmp.args[3], mh_emu::track::RootArg::Table(0xAAAA));
+            assert!(s.compute_state_dirty);
+            assert!(s.graphics_state_dirty);
+            assert!(s.emu_active);
+        }
+
+        // A subsequent non-dispatch host command (Close) restores both stages
+        // and replays the updated root arguments before forwarding Close.
+        // SAFETY: Fake hooked command list; Close forwards to `fake_orig_close`.
+        let hr = unsafe { hk_cl_close(cl_ptr) };
+        assert_eq!(hr, 0);
+        assert_eq!(FAKE_CLOSE_CALLS.load(Ordering::Relaxed), 1);
         assert_eq!(HOST_TEST_PSO_CALLS.load(Ordering::Relaxed), 2);
+        assert_eq!(HOST_TEST_PSO_LAST.load(Ordering::Relaxed), HOST_TEST_PSO);
+        assert_eq!(HOST_TEST_CMP_RS_CALLS.load(Ordering::Relaxed), 1);
+        assert_eq!(HOST_TEST_CMP_RS_LAST.load(Ordering::Relaxed), HOST_TEST_CMP_RS);
         assert_eq!(HOST_TEST_GFX_RS_CALLS.load(Ordering::Relaxed), 1);
         assert_eq!(HOST_TEST_GFX_RS_LAST.load(Ordering::Relaxed), HOST_TEST_GFX_RS);
         assert_eq!(HOST_TEST_IB_CALLS.load(Ordering::Relaxed), 1);
         assert_eq!(HOST_TEST_IB_LAST.load(Ordering::Relaxed), HOST_TEST_IB_VA);
         assert_eq!(HOST_TEST_TOPO_CALLS.load(Ordering::Relaxed), 1);
         assert_eq!(HOST_TEST_TOPO_LAST.load(Ordering::Relaxed), HOST_TEST_TOPO as usize);
+        // One replay per stage: compute table idx 3 then graphics table idx 2.
+        assert_eq!(HOST_TEST_ROOT_FWD_CALLS.load(Ordering::Relaxed), 2);
         assert_eq!(HOST_TEST_ROOT_FWD_LAST_SLOT.load(Ordering::Relaxed), 1);
         assert_eq!(HOST_TEST_ROOT_FWD_LAST_IDX.load(Ordering::Relaxed), 2);
         {
             let arc = mh_emu::track::get_cl_state(cl).expect("cl state");
             let s = arc.lock().unwrap();
-            assert_eq!(s.gfx.rs, HOST_TEST_GFX_RS);
-            assert_eq!(s.gfx.args[2], mh_emu::track::RootArg::Table(0xBBBB));
-            assert_eq!(s.cmp.rs, HOST_TEST_CMP_RS, "graphics restore keeps compute RS");
+            assert_eq!(s.pso, 0);
+            assert_eq!(s.gfx.rs, 0);
+            assert_eq!(s.cmp.rs, 0);
             assert!(!s.compute_state_dirty);
             assert!(!s.graphics_state_dirty);
             assert!(!s.emu_active);
@@ -6825,26 +6940,19 @@ mod tests {
                     );
                 }
             }
-            assert_eq!(HOST_TEST_PSO_CALLS.load(Ordering::Relaxed), pso_before + 1);
-            if graphics {
-                assert_eq!(HOST_TEST_GFX_RS_CALLS.load(Ordering::Relaxed), gfx_before + 1);
-                assert_eq!(HOST_TEST_CMP_RS_CALLS.load(Ordering::Relaxed), cmp_before);
-                assert_eq!(HOST_TEST_IB_CALLS.load(Ordering::Relaxed), ib_before + 1);
-                assert_eq!(HOST_TEST_TOPO_CALLS.load(Ordering::Relaxed), topo_before + 1);
-                assert_eq!(HOST_TEST_ROOT_FWD_LAST_SLOT.load(Ordering::Relaxed), 1);
-            } else {
-                assert_eq!(HOST_TEST_CMP_RS_CALLS.load(Ordering::Relaxed), cmp_before + 1);
-                assert_eq!(HOST_TEST_GFX_RS_CALLS.load(Ordering::Relaxed), gfx_before);
-                assert_eq!(HOST_TEST_IB_CALLS.load(Ordering::Relaxed), ib_before);
-                assert_eq!(HOST_TEST_TOPO_CALLS.load(Ordering::Relaxed), topo_before);
-                assert_eq!(HOST_TEST_ROOT_FWD_LAST_SLOT.load(Ordering::Relaxed), 0);
-            }
-            assert_eq!(HOST_TEST_ROOT_FWD_LAST_IDX.load(Ordering::Relaxed), ps_index);
-            assert!(HOST_TEST_ROOT_FWD_CALLS.load(Ordering::Relaxed) > fwd_before);
+            assert_eq!(HOST_TEST_PSO_CALLS.load(Ordering::Relaxed), pso_before);
+            assert_eq!(HOST_TEST_CMP_RS_CALLS.load(Ordering::Relaxed), cmp_before);
+            assert_eq!(HOST_TEST_GFX_RS_CALLS.load(Ordering::Relaxed), gfx_before);
+            assert_eq!(HOST_TEST_IB_CALLS.load(Ordering::Relaxed), ib_before);
+            assert_eq!(HOST_TEST_TOPO_CALLS.load(Ordering::Relaxed), topo_before);
+            assert_eq!(HOST_TEST_ROOT_FWD_CALLS.load(Ordering::Relaxed), fwd_before);
             let arc = mh_emu::track::get_cl_state(cl).expect("cl state");
             let s = arc.lock().unwrap();
             let bs = if graphics { &s.gfx } else { &s.cmp };
             assert_eq!(bs.args[ps_index], mh_emu::track::RootArg::Table(0x11));
+            assert!(s.compute_state_dirty);
+            assert!(s.graphics_state_dirty);
+            assert!(s.emu_active);
         }
 
         // Exercise every remaining setter kind (c1/cn/cbv/srv/uav) for both stages.
@@ -6854,25 +6962,19 @@ mod tests {
                    idx: u32,
                    cl: usize| {
             re_dirty_both(cl);
+            let pso_before = HOST_TEST_PSO_CALLS.load(Ordering::Relaxed);
             let cmp_before = HOST_TEST_CMP_RS_CALLS.load(Ordering::Relaxed);
             let gfx_before = HOST_TEST_GFX_RS_CALLS.load(Ordering::Relaxed);
+            let ib_before = HOST_TEST_IB_CALLS.load(Ordering::Relaxed);
+            let topo_before = HOST_TEST_TOPO_CALLS.load(Ordering::Relaxed);
+            let fwd_before = HOST_TEST_ROOT_FWD_CALLS.load(Ordering::Relaxed);
             call(cl_ptr);
-            let (cmp_after, gfx_after) = (
-                HOST_TEST_CMP_RS_CALLS.load(Ordering::Relaxed),
-                HOST_TEST_GFX_RS_CALLS.load(Ordering::Relaxed),
-            );
-            if graphics {
-                assert_eq!(gfx_after, gfx_before + 1);
-                assert_eq!(cmp_after, cmp_before);
-            } else {
-                assert_eq!(cmp_after, cmp_before + 1);
-                assert_eq!(gfx_after, gfx_before);
-            }
-            assert_eq!(
-                HOST_TEST_ROOT_FWD_LAST_SLOT.load(Ordering::Relaxed),
-                expect_slot
-            );
-            assert_eq!(HOST_TEST_ROOT_FWD_LAST_IDX.load(Ordering::Relaxed), idx as usize);
+            assert_eq!(HOST_TEST_PSO_CALLS.load(Ordering::Relaxed), pso_before);
+            assert_eq!(HOST_TEST_CMP_RS_CALLS.load(Ordering::Relaxed), cmp_before);
+            assert_eq!(HOST_TEST_GFX_RS_CALLS.load(Ordering::Relaxed), gfx_before);
+            assert_eq!(HOST_TEST_IB_CALLS.load(Ordering::Relaxed), ib_before);
+            assert_eq!(HOST_TEST_TOPO_CALLS.load(Ordering::Relaxed), topo_before);
+            assert_eq!(HOST_TEST_ROOT_FWD_CALLS.load(Ordering::Relaxed), fwd_before);
             let arc = mh_emu::track::get_cl_state(cl).expect("cl state");
             let s = arc.lock().unwrap();
             let bs = if graphics { &s.gfx } else { &s.cmp };
@@ -6888,6 +6990,9 @@ mod tests {
                 10 | 11 => assert_eq!(arg, mh_emu::track::RootArg::Uav(0x99)),
                 _ => unreachable!(),
             }
+            assert!(s.compute_state_dirty);
+            assert!(s.graphics_state_dirty);
+            assert!(s.emu_active);
         };
 
         // SAFETY: Fake hooked command list; `consts` is a valid stack slice.
@@ -6926,6 +7031,122 @@ mod tests {
             run(true, &|p| hk_g_set_srv(p, 27, 0x88), 9, 27, cl);
             run(false, &|p| hk_c_set_uav(p, 28, 0x99), 10, 28, cl);
             run(true, &|p| hk_g_set_uav(p, 29, 0x99), 11, 29, cl);
+        }
+    }
+
+    #[test]
+    fn root_setter_hooks_when_cl_not_emu_active_restore_before_tracking_and_forwarding() {
+        let _serial = lock_tests();
+        reset_all_hook_tables_for_tests();
+        let (mut obj, _vt, _guard) = make_host_isolation_cl();
+        let cl = &mut *obj as *mut FakeComObject as usize;
+        seed_host_state(cl, false);
+        let cl_ptr = &mut *obj as *mut FakeComObject as *mut ID3D12GraphicsCommandList;
+
+        // Pre-existing tracked bindings that the restore path must replay.
+        mh_emu::track::on_cmd_root_va(cl, false, 0, 1, 0xCAFE);
+        mh_emu::track::on_cmd_root_table(cl, true, 0, 0xBEEF);
+        {
+            let arc = mh_emu::track::get_cl_state(cl).expect("cl state");
+            let mut s = arc.lock().unwrap();
+            // Dirty flags stay set while this CL itself is not emu-active.
+            s.compute_state_dirty = true;
+            s.graphics_state_dirty = true;
+            assert!(!s.emu_active);
+        }
+        // Keep the global `any_emu_active()` gate satisfied from a peer CL so
+        // the non-deferred path actually performs `restore_host_state_if_emu_active`.
+        let peer = cl.wrapping_add(0x10000);
+        let peer_arc = mh_emu::track::get_cl_state(peer).expect("peer cl state");
+        {
+            let mut ps = peer_arc.lock().unwrap();
+            mh_emu::track::set_emu_active(&mut ps, true);
+        }
+        assert!(!mh_emu::cl_emu_active(cl_ptr as *mut c_void));
+
+        // SAFETY: Fake hooked command list; CBV virtual address is a plain value.
+        unsafe { hk_c_set_cbv(cl_ptr, 2, 0x1234) };
+        assert_eq!(HOST_TEST_PSO_CALLS.load(Ordering::Relaxed), 1);
+        assert_eq!(HOST_TEST_PSO_LAST.load(Ordering::Relaxed), HOST_TEST_PSO);
+        assert_eq!(HOST_TEST_CMP_RS_CALLS.load(Ordering::Relaxed), 1);
+        assert_eq!(HOST_TEST_CMP_RS_LAST.load(Ordering::Relaxed), HOST_TEST_CMP_RS);
+        assert_eq!(HOST_TEST_GFX_RS_CALLS.load(Ordering::Relaxed), 0);
+        assert_eq!(HOST_TEST_IB_CALLS.load(Ordering::Relaxed), 0);
+        assert_eq!(HOST_TEST_TOPO_CALLS.load(Ordering::Relaxed), 0);
+        // One replay of the old CBV (root 1) plus the forward of the new CBV (root 2).
+        assert_eq!(HOST_TEST_ROOT_FWD_CALLS.load(Ordering::Relaxed), 2);
+        assert_eq!(HOST_TEST_ROOT_FWD_LAST_SLOT.load(Ordering::Relaxed), 6);
+        assert_eq!(HOST_TEST_ROOT_FWD_LAST_IDX.load(Ordering::Relaxed), 2);
+        {
+            let arc = mh_emu::track::get_cl_state(cl).expect("cl state");
+            let s = arc.lock().unwrap();
+            assert_eq!(s.cmp.rs, HOST_TEST_CMP_RS);
+            assert_eq!(s.cmp.args[1], mh_emu::track::RootArg::Cbv(0xCAFE));
+            assert_eq!(s.cmp.args[2], mh_emu::track::RootArg::Cbv(0x1234));
+            assert!(!s.compute_state_dirty);
+            assert!(s.graphics_state_dirty);
+            assert!(!s.emu_active);
+        }
+
+        // SAFETY: Fake hooked command list; CBV virtual address is a plain value.
+        unsafe { hk_g_set_cbv(cl_ptr, 3, 0x5678) };
+        assert_eq!(HOST_TEST_PSO_CALLS.load(Ordering::Relaxed), 2);
+        assert_eq!(HOST_TEST_GFX_RS_CALLS.load(Ordering::Relaxed), 1);
+        assert_eq!(HOST_TEST_GFX_RS_LAST.load(Ordering::Relaxed), HOST_TEST_GFX_RS);
+        assert_eq!(HOST_TEST_IB_CALLS.load(Ordering::Relaxed), 1);
+        assert_eq!(HOST_TEST_IB_LAST.load(Ordering::Relaxed), HOST_TEST_IB_VA);
+        assert_eq!(HOST_TEST_TOPO_CALLS.load(Ordering::Relaxed), 1);
+        assert_eq!(HOST_TEST_TOPO_LAST.load(Ordering::Relaxed), HOST_TEST_TOPO as usize);
+        // Replay of old graphics table (root 0) + forward of the new CBV (root 3).
+        assert_eq!(HOST_TEST_ROOT_FWD_CALLS.load(Ordering::Relaxed), 4);
+        assert_eq!(HOST_TEST_ROOT_FWD_LAST_SLOT.load(Ordering::Relaxed), 7);
+        assert_eq!(HOST_TEST_ROOT_FWD_LAST_IDX.load(Ordering::Relaxed), 3);
+        {
+            let arc = mh_emu::track::get_cl_state(cl).expect("cl state");
+            let s = arc.lock().unwrap();
+            assert_eq!(s.gfx.rs, HOST_TEST_GFX_RS);
+            assert_eq!(s.gfx.args[0], mh_emu::track::RootArg::Table(0xBEEF));
+            assert_eq!(s.gfx.args[3], mh_emu::track::RootArg::Cbv(0x5678));
+            assert!(!s.compute_state_dirty);
+            assert!(!s.graphics_state_dirty);
+            assert!(!s.emu_active);
+        }
+
+        {
+            let mut ps = peer_arc.lock().unwrap();
+            ps.emu_dirty_reset();
+        }
+        mh_emu::track::on_cmd_destroyed(peer);
+        assert!(!mh_emu::track::any_emu_active());
+
+        // A clean non-emulated CL follows the same normal path but restore is a
+        // no-op; tracking and forwarding still happen.
+        seed_host_state(cl, false);
+        let pso_before = HOST_TEST_PSO_CALLS.load(Ordering::Relaxed);
+        let cmp_rs_before = HOST_TEST_CMP_RS_CALLS.load(Ordering::Relaxed);
+        let gfx_rs_before = HOST_TEST_GFX_RS_CALLS.load(Ordering::Relaxed);
+        let ib_before = HOST_TEST_IB_CALLS.load(Ordering::Relaxed);
+        let topo_before = HOST_TEST_TOPO_CALLS.load(Ordering::Relaxed);
+        HOST_TEST_ROOT_FWD_CALLS.store(0, Ordering::Relaxed);
+        HOST_TEST_ROOT_FWD_LAST_SLOT.store(0, Ordering::Relaxed);
+        HOST_TEST_ROOT_FWD_LAST_IDX.store(0, Ordering::Relaxed);
+        // SAFETY: Fake hooked command list; CBV virtual address is a plain value.
+        unsafe { hk_c_set_cbv(cl_ptr, 4, 0x9ABC) };
+        assert_eq!(HOST_TEST_PSO_CALLS.load(Ordering::Relaxed), pso_before);
+        assert_eq!(HOST_TEST_CMP_RS_CALLS.load(Ordering::Relaxed), cmp_rs_before);
+        assert_eq!(HOST_TEST_GFX_RS_CALLS.load(Ordering::Relaxed), gfx_rs_before);
+        assert_eq!(HOST_TEST_IB_CALLS.load(Ordering::Relaxed), ib_before);
+        assert_eq!(HOST_TEST_TOPO_CALLS.load(Ordering::Relaxed), topo_before);
+        assert_eq!(HOST_TEST_ROOT_FWD_CALLS.load(Ordering::Relaxed), 1);
+        assert_eq!(HOST_TEST_ROOT_FWD_LAST_SLOT.load(Ordering::Relaxed), 6);
+        assert_eq!(HOST_TEST_ROOT_FWD_LAST_IDX.load(Ordering::Relaxed), 4);
+        {
+            let arc = mh_emu::track::get_cl_state(cl).expect("cl state");
+            let s = arc.lock().unwrap();
+            assert_eq!(s.cmp.args[4], mh_emu::track::RootArg::Cbv(0x9ABC));
+            assert!(!s.compute_state_dirty);
+            assert!(!s.graphics_state_dirty);
+            assert!(!s.emu_active);
         }
     }
 
@@ -7068,11 +7289,29 @@ mod tests {
         }
 
         re_dirty_both(cl);
+        // A deferred root setter while emulation is active only updates tracked
+        // state; the following Dispatch restores the host and replays the
+        // updated root binding.
+        assert_eq!(HOST_TEST_ROOT_FWD_CALLS.load(Ordering::Relaxed), 0);
+        // SAFETY: Fake hooked command list; CBV virtual address is a plain value.
+        unsafe { hk_g_set_cbv(cl_ptr, 30, 0x2222) };
+        assert_eq!(HOST_TEST_ROOT_FWD_CALLS.load(Ordering::Relaxed), 0);
+        {
+            let arc = mh_emu::track::get_cl_state(cl).expect("cl state");
+            let s = arc.lock().unwrap();
+            assert_eq!(s.gfx.args[30], mh_emu::track::RootArg::Cbv(0x2222));
+            assert!(s.graphics_state_dirty);
+            assert!(s.compute_state_dirty);
+            assert!(s.emu_active);
+        }
         // SAFETY: Fake hooked command list; dispatch args are plain integers.
         unsafe { hk_cl_dispatch(cl_ptr, 1, 2, 3) };
         assert_eq!(HOST_TEST_DISPATCH_CALLS.load(Ordering::Relaxed), 1);
         // topology restore + index-buffer restore + dispatch flush each bind the host PSO.
         assert_eq!(HOST_TEST_PSO_CALLS.load(Ordering::Relaxed), 3);
+        assert_eq!(HOST_TEST_ROOT_FWD_CALLS.load(Ordering::Relaxed), 1);
+        assert_eq!(HOST_TEST_ROOT_FWD_LAST_SLOT.load(Ordering::Relaxed), 7);
+        assert_eq!(HOST_TEST_ROOT_FWD_LAST_IDX.load(Ordering::Relaxed), 30);
         {
             let arc = mh_emu::track::get_cl_state(cl).expect("cl state");
             let s = arc.lock().unwrap();
