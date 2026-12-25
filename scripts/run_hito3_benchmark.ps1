@@ -1,6 +1,6 @@
 #requires -Version 5.1
 <#
-run_hito3_benchmark.ps1 — Reproducible end-to-end benchmark for mesh-hybrid-rs (Hito 3 / Hito 4 / Hito 5A / Hito 5B / Hito 6 v0.10.11).
+run_hito3_benchmark.ps1 — Reproducible end-to-end benchmark for mesh-hybrid-rs (Hito 3 / Hito 4 / Hito 5A / Hito 5B / Hito 6 v0.10.12).
 
 Compares Rust (d3d12.dll + mesh_warmer.exe) vs C++ local vs MeshEmu 0.3.1-beta across 8 modes
 on the real host GPU without modifying refs/ or -CppRepoRoot:
@@ -42,6 +42,7 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
+$DxilCodegenRev = 'v11_cg12'
 $SuiteList = @($Suites | ForEach-Object { $_ -split ',' } | ForEach-Object { $_.Trim() } | Where-Object { $_ })
 if ($SuiteList.Count -eq 0) { $SuiteList = @('All') }
 function Test-SuiteWanted {
@@ -54,6 +55,58 @@ $WorkDir = Join-Path $BenchRoot 'work'
 $LogsDir = Join-Path $BenchRoot 'logs'
 $RefDir = Join-Path $BenchRoot 'ref'
 $RunsDir = Join-Path $BenchRoot 'runs'
+
+# Synchronizes the offline Rust registry artifact CRCs with the regenerated
+# bundles under <BundlesDir>/<layout_hash>[_np]/bundle.crc32. Recomputes each
+# entry CRC (entry_crc32 field zeroed) and the global header CRC (bytes 44..48
+# zeroed) exactly like mh_abi::registry, writing a new registry file.
+function Sync-RustRegistryArtifactCrcs {
+    param([string]$RegistryPath, [string]$BundlesDir, [string]$OutPath)
+    $py = @"
+import os, struct, sys, zlib
+reg_in, bundles_dir, reg_out = sys.argv[1], sys.argv[2], sys.argv[3]
+data = bytearray(open(reg_in, "rb").read())
+entry_count = struct.unpack_from("<I", data, 12)[0]
+entry_size = struct.unpack_from("<I", data, 16)[0]
+entries_off = struct.unpack_from("<I", data, 20)[0]
+if entry_size != 184:
+    raise SystemExit("unexpected registry entry_size %d" % entry_size)
+updated = 0
+for i in range(entry_count):
+    off = entries_off + i * 184
+    layout_hash = struct.unpack_from("<Q", data, off + 8)[0]
+    crc = None
+    for suffix in ("", "_np"):
+        crc_path = os.path.join(bundles_dir, "%016x%s" % (layout_hash, suffix), "bundle.crc32")
+        if os.path.isfile(crc_path):
+            txt = open(crc_path, "r", encoding="utf-8", errors="replace").read().strip()
+            if len(txt) >= 8:
+                try:
+                    crc = int(txt[:8], 16) & 0xFFFFFFFF
+                except ValueError:
+                    crc = None
+            break
+    if crc is None:
+        continue
+    cur = struct.unpack_from("<I", data, off + 180)[0]
+    if cur != crc:
+        struct.pack_into("<I", data, off + 180, crc)
+        updated += 1
+    entry = bytearray(data[off:off + 184])
+    entry[128:132] = b"\x00\x00\x00\x00"
+    struct.pack_into("<I", data, off + 128, zlib.crc32(bytes(entry)) & 0xFFFFFFFF)
+tmp = bytearray(data)
+tmp[44:48] = b"\x00\x00\x00\x00"
+struct.pack_into("<I", data, 44, zlib.crc32(bytes(tmp)) & 0xFFFFFFFF)
+open(reg_out, "wb").write(bytes(data))
+print(updated)
+"@
+    $scriptPath = Join-Path $WorkDir 'sync_rust_registry.py'
+    [System.IO.File]::WriteAllText($scriptPath, $py, (New-Object System.Text.UTF8Encoding($false)))
+    $out = & python.exe -I $scriptPath $RegistryPath $BundlesDir $OutPath
+    if ($LASTEXITCODE -ne 0) { throw "Sync-RustRegistryArtifactCrcs failed for $RegistryPath" }
+    return [int]($out | Select-Object -Last 1)
+}
 
 function Resolve-RustPrepInputs {
     param(
@@ -87,7 +140,7 @@ function Resolve-RustPrepInputs {
             Sort-Object LastWriteTime -Descending
         foreach ($bp in $benchParents) {
             $cand = Join-Path $bp.FullName 'work\warm_inputs_rs'
-            if (-not (Test-Path (Join-Path $cand 'cache\translated\v11'))) { continue }
+            if (-not (Test-Path (Join-Path $cand "cache\translated\$DxilCodegenRev"))) { continue }
             if ($excludeFull) {
                 try {
                     $candFull = [System.IO.Path]::GetFullPath($cand)
@@ -106,7 +159,7 @@ function Resolve-RustPrepInputs {
     $chosen = ''
     foreach ($root in @($rootCandidates | Select-Object -Unique)) {
         $b = ''
-        foreach ($cand in @((Join-Path $root 'cache2\v11'), (Join-Path $root 'cache\translated\v11'))) {
+        foreach ($cand in @((Join-Path $root "cache2\$DxilCodegenRev"), (Join-Path $root "cache\translated\$DxilCodegenRev"))) {
             if (Test-Path $cand) { $b = $cand; break }
         }
         if (-not $b) { continue }
@@ -129,6 +182,7 @@ function Resolve-RustPrepInputs {
         if (-not $sr -or -not $ss) { continue }
         $gs = ''
         foreach ($cand in @(
+            (Join-Path $root "capture_cache\$DxilCodegenRev\983fa4a8d7cae8a3\gfx_state.bin"),
             (Join-Path $root 'capture_cache\v11\983fa4a8d7cae8a3\gfx_state.bin'),
             (Join-Path $b '983fa4a8d7cae8a3\gfx_state.bin')
         )) {
@@ -154,7 +208,7 @@ function Resolve-RustPrepInputs {
     if ($GfxStateSrc) { $resolvedGfxState = $GfxStateSrc }
 
     $missing = New-Object System.Collections.Generic.List[string]
-    if (-not $resolvedBundles) { $missing.Add('-RustBundlesSrc (cache2\v11 o cache\translated\v11 con meta.bin)') }
+    if (-not $resolvedBundles) { $missing.Add('-RustBundlesSrc (cache2\$DxilCodegenRev o cache\translated\$DxilCodegenRev con meta.bin)') }
     if (-not $resolvedRegistry) { $missing.Add('-RustRegistrySrc (registry_hito5b.bin o logs\mesh_registry.bin)') }
     if (-not $resolvedSidecarRs) { $missing.Add('-RustSidecarRsSrc (logs\warmup\rs o rs)') }
     if (-not $resolvedSidecarSh) { $missing.Add('-RustSidecarShSrc (logs\warmup\shaders o shaders)') }
@@ -548,6 +602,12 @@ if (Test-Path $BenchRoot) { Remove-Item -Recurse -Force $BenchRoot }
 foreach ($d in @($BenchRoot, $WorkDir, $LogsDir, $RefDir, $RunsDir)) {
     New-Item -ItemType Directory -Force -Path $d | Out-Null
 }
+$rustRegistrySynced = Join-Path $WorkDir 'mesh_registry_rs_synced.bin'
+$crcUpdates = Sync-RustRegistryArtifactCrcs -RegistryPath $RustRegistrySrc -BundlesDir $RustBundlesSrc -OutPath $rustRegistrySynced
+if ($crcUpdates -gt 0) {
+    Write-Host ("      Rust registry artifact_crc32 sincronizado con bundles {0} ({1} entradas)" -f $DxilCodegenRev, $crcUpdates)
+}
+$RustRegistrySrc = $rustRegistrySynced
 
 $dumpbin = Find-Dumpbin
 $binInfo = [ordered]@{
@@ -692,13 +752,14 @@ if ((Test-SuiteWanted 'Standard') -or (Test-SuiteWanted 'Large')) {
 $warmInputsRs = Join-Path $WorkDir 'warm_inputs_rs'
 $warmInputsCpp = Join-Path $WorkDir 'warm_inputs_cpp'
 foreach ($wdInput in @($warmInputsRs, $warmInputsCpp)) {
-    New-Item -ItemType Directory -Force -Path (Join-Path $wdInput 'cache\translated\v11'), (Join-Path $wdInput 'logs'), (Join-Path $wdInput 'rs'), (Join-Path $wdInput 'shaders') | Out-Null
+    $subRev = if ($wdInput -eq $warmInputsRs) { $DxilCodegenRev } else { 'v11' }
+    New-Item -ItemType Directory -Force -Path (Join-Path $wdInput "cache\translated\$subRev"), (Join-Path $wdInput 'logs'), (Join-Path $wdInput 'rs'), (Join-Path $wdInput 'shaders') | Out-Null
 }
-Copy-Item -Recurse -Force (Join-Path $RustBundlesSrc '*') (Join-Path $warmInputsRs 'cache\translated\v11')
+Copy-Item -Recurse -Force (Join-Path $RustBundlesSrc '*') (Join-Path $warmInputsRs "cache\translated\$DxilCodegenRev")
 Copy-Item -Force $RustRegistrySrc (Join-Path $warmInputsRs 'logs\mesh_registry.bin')
 Copy-Item -Force (Join-Path $RustSidecarRsSrc '*') (Join-Path $warmInputsRs 'rs')
 Copy-Item -Force (Join-Path $RustSidecarShSrc '*') (Join-Path $warmInputsRs 'shaders')
-foreach ($bd in @(Get-ChildItem (Join-Path $warmInputsRs 'cache\translated\v11') -Directory)) {
+foreach ($bd in @(Get-ChildItem (Join-Path $warmInputsRs "cache\translated\$DxilCodegenRev") -Directory)) {
     if (-not (Test-Path (Join-Path $bd.FullName 'gfx_state.bin'))) {
         Copy-Item -Force $RustGfxStateSrc (Join-Path $bd.FullName 'gfx_state.bin')
     }
@@ -757,14 +818,15 @@ function New-RunDir {
     } else {
         Copy-Item (Join-Path $CppDxcDir 'dxcompiler.dll') $dir -Force
         Copy-Item (Join-Path $CppDxcDir 'dxil.dll') $dir -Force
-        New-Item -ItemType Directory -Force -Path (Join-Path $dir 'cache\translated\v11'), (Join-Path $dir 'logs') | Out-Null
+        $subRev = if ($Kind -eq 'rust') { $DxilCodegenRev } else { 'v11' }
+        New-Item -ItemType Directory -Force -Path (Join-Path $dir "cache\translated\$subRev"), (Join-Path $dir 'logs') | Out-Null
         if ($CacheMode -eq 'fast' -or $CacheMode -eq 'cold') {
             $bSrc = if ($Kind -eq 'rust') { $RustBundlesSrc } else { $BundlesSrc }
             $rSrc = if ($Kind -eq 'rust') { $RustRegistrySrc } else { $RegistrySrc }
-            Copy-Item -Recurse -Force (Join-Path $bSrc '*') (Join-Path $dir 'cache\translated\v11')
+            Copy-Item -Recurse -Force (Join-Path $bSrc '*') (Join-Path $dir "cache\translated\$subRev")
             Copy-Item -Force $rSrc (Join-Path $dir 'logs\mesh_registry.bin')
             if ($Kind -eq 'rust') {
-                foreach ($bd in @(Get-ChildItem (Join-Path $dir 'cache\translated\v11') -Directory)) {
+                foreach ($bd in @(Get-ChildItem (Join-Path $dir "cache\translated\$subRev") -Directory)) {
                     if (-not (Test-Path (Join-Path $bd.FullName 'gfx_state.bin'))) {
                         Copy-Item -Force $RustGfxStateSrc (Join-Path $bd.FullName 'gfx_state.bin')
                     }
@@ -1448,9 +1510,9 @@ if ($null -ne $resAsMs)          { $modesOut['AsMs'] = $resAsMs }
 if ($null -ne $resCold1)         { $modesOut['ColdStart'] = $resCold1 }
 if ($null -ne $resCold16)        { $modesOut['ColdStartHeavy'] = $resCold16 }
 $results = [ordered]@{
-    schema = 'mesh-hybrid-rs-bench-v01011'
-    milestone = 'Hito 6.11'
-    version = '0.10.11'
+    schema = 'mesh-hybrid-rs-bench-v01012'
+    milestone = 'Hito 6.12'
+    version = '0.10.12'
     generated_at_utc = (Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ')
     sanitized = $false
     host = [ordered]@{
@@ -1479,7 +1541,7 @@ $sanJson = Sanitize-Text -Text ($sanObj | ConvertTo-Json -Depth 20)
 Write-Utf8File -Path $sanPath -Text $sanJson
 
 $lines = New-Object System.Collections.Generic.List[string]
-$lines.Add('=== mesh-hybrid-rs v0.10.11 (Hito 6.11) Benchmark Summary ===')
+$lines.Add('=== mesh-hybrid-rs v0.10.12 (Hito 6.12) Benchmark Summary ===')
 $lines.Add(("UTC: {0} | GPU: {1} (MeshShaderTier={2}, SM={3}) | CPUs: {4} | Agility: {5}" -f $results.generated_at_utc, $gpuCaps.adapter_name, $gpuCaps.MeshShaderTier, $gpuCaps.HighestShaderModel, [Environment]::ProcessorCount, $agilityVer))
 $lines.Add(("d3d12.dll: Rust={0} B (exports={1}) | C++={2} B (exports={3}) | MeshEmu={4} B" -f $binInfo.rust_d3d12_dll.bytes, $binInfo.rust_d3d12_dll.export_count, $binInfo.cpp_d3d12_dll.bytes, $binInfo.cpp_d3d12_dll.export_count, $binInfo.meshemu_d3d12_dll.bytes))
 $lines.Add(("Rust d3d12.dll imports: {0}" -f ($binInfo.rust_d3d12_dll.imports -join ', ')))

@@ -1,8 +1,9 @@
 //! Real-GPU Debug Layer regression test for hotfix v0.10.10 (3):
-//! 40 consecutive submissions in flight with `TOPO_CACHE=auto` (>32 scratch
-//! owners/slots and fence tags). Each list records a dynamic-MS draw (generic
-//! FAST scratch owner) + a static TopologyCache-eligible draw with distinct
-//! grid/color, submits without waiting, and verifies deterministic pixels,
+//! 40 consecutive submissions with `TOPO_CACHE=auto` under the compact 12-slot
+//! FAST scratch pool (48 MiB data arena) and in-flight pacing. Each list
+//! records a dynamic-MS draw (generic FAST scratch owner) + a static
+//! TopologyCache-eligible draw with distinct grid/color, submits immediately
+//! so completed owners drain/reuse slots, and verifies deterministic pixels,
 //! `GetDeviceRemovedReason() == S_OK` and Debug Layer 0 errors / 0 warnings.
 
 mod gpu_v0108_common;
@@ -71,6 +72,10 @@ fn gpu_v01010_40_submissions_in_flight_stress_debug_layer() {
     g::create_rtv(&env.dev, &rt, rtv);
     let _ = &rtv_heap;
 
+    let fence = {
+        let (_a, _c, f) = g::create_cmd_objects(&env.dev);
+        f
+    };
     let mut allocs: Vec<ComPtr<ID3D12CommandAllocator>> = Vec::new();
     let mut cls: Vec<ComPtr<ID3D12GraphicsCommandList6>> = Vec::new();
     let mut addrs: Vec<usize> = Vec::new();
@@ -123,6 +128,11 @@ fn gpu_v01010_40_submissions_in_flight_stress_debug_layer() {
         // SAFETY: CL live; close.
         let hr = unsafe { ((*(*gcl).vtbl).close)(gcl) };
         assert_eq!(hr, 0, "stress CL {i} Close hr=0x{:08x}", hr as u32);
+        // Submit immediately so completed submissions drain/submission pacing
+        // recycles the compact 12-slot FAST pool instead of accumulating 40
+        // simultaneously unsubmitted scratch windows.
+        let lists = [cl6 as *mut ID3D12CommandList];
+        g::submit_lists(&env.queue, &lists);
         cls.push(cl);
         allocs.push(alloc);
         addrs.push(addr);
@@ -132,21 +142,12 @@ fn gpu_v01010_40_submissions_in_flight_stress_debug_layer() {
     let mut owners: Vec<u64> = ranges.iter().map(|r| r.cl_id).collect();
     owners.sort_unstable();
     owners.dedup();
-    assert_eq!(
-        owners.len(),
-        N,
-        "expected {N} distinct scratch owners (>32 slots), got {}",
+    assert!(
+        owners.len() <= 12,
+        "compact scratch arena allows at most 12 FAST owners, got {}",
         owners.len()
     );
 
-    let fence = {
-        let (_a, _c, f) = g::create_cmd_objects(&env.dev);
-        f
-    };
-    for cl in &cls {
-        let lists = [cl.as_ptr() as *mut ID3D12CommandList];
-        g::submit_lists(&env.queue, &lists);
-    }
     g::signal_and_wait(&env.queue, &fence, 1);
     let removed = g::device_removed_reason(&env.dev);
     assert_eq!(

@@ -7,7 +7,7 @@ use std::time::Instant;
 
 use mh_abi::pipeline_lib::default_pipeline_lib_path;
 use mh_abi::pso_cache::default_pso_cache_path;
-use mh_abi::registry::{MregFlags, RegistryTable, CONVERT_ABI_CURRENT};
+use mh_abi::registry::{MregFlags, RegistryTable};
 use mh_abi::sha256_u64;
 use mh_dxil::meta::{tier0_vs_meta, VARIANT_FLAG_AVAILABLE};
 use mh_warmer::agility::{configure_agility_sdk_exports, get_agility_sdk_status};
@@ -280,7 +280,7 @@ fn run_warm(raw_args: &[String], opts: &WarmerOptions) -> i32 {
         env_cache
     } else {
         let cands = build_cache_root_candidates(&default_exe_dir, &cwd);
-        let (found, has_bundles) = discover_cache_root(&cands, CONVERT_ABI_CURRENT);
+        let (found, has_bundles) = discover_cache_root(&cands);
         if !has_bundles && !opts.quiet {
             eprintln!("mesh_warmer: warning: no_bundles (default cache_root {found})");
         }
@@ -477,7 +477,7 @@ fn run_warm(raw_args: &[String], opts: &WarmerOptions) -> i32 {
     }
 
     // Discover & load translated bundles in parallel with `rayon`, preserving deterministic order.
-    let discovered = discover_bundles(&cache_root, CONVERT_ABI_CURRENT);
+    let discovered = discover_bundles(&cache_root);
     report.bundles_total = discovered.len() as u32;
     let load_pool = rayon::ThreadPoolBuilder::new().num_threads(threads).build();
     let load_one = |d: &mh_warmer::logic::DiscoveredBundle| -> (BundleSummary, LoadedBundle) {

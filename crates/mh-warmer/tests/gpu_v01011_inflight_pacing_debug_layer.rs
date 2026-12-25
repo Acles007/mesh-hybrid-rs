@@ -37,74 +37,81 @@ fn record_and_submit(
     let mut cls: Vec<ComPtr<ID3D12GraphicsCommandList6>> = Vec::with_capacity(n);
     let mut addrs: Vec<usize> = Vec::with_capacity(n);
     let mut expected: Vec<[u32; 3]> = Vec::with_capacity(n);
-    for i in 0..n {
-        let (alloc, cl, fence) = g::create_cmd_objects(&env.dev);
-        let cl6 = cl.as_ptr();
-        let gcl = cl6 as *mut ID3D12GraphicsCommandList;
-        let addr = cl6 as usize;
-        mh_emu::track::on_cmd_reset(addr, 0);
-        g::setup_graphics_rs_and_pso(gcl, addr, host_rs, mesh_pso);
-        c::clear_rt_and_viewport(gcl, rtv);
-        let r = ((seed as usize + i * 13) % 240 + 5) as u32;
-        let gr = ((seed as usize * 5 + i * 19) % 240 + 5) as u32;
-        expected.push([r, gr, 77]);
-        // SAFETY: CL live; set root constants before emulated dispatch.
-        unsafe { g::set_gfx_consts(gcl, addr, 0, &[2, 4, r, gr], 0) };
-        // 8x8 groups per submission to keep the GPU queue non-trivial.
-        // SAFETY: CL6 + cops wrappers live.
-        let drawn = unsafe { mh_emu::handle_dispatch_mesh(cl6, 8, 8, 1, &cops) };
-        assert!(drawn, "pacing submission {i} must be emulated");
-        // SAFETY: CL live; flush + copy RT to this submission's readback slot.
-        unsafe {
-            mh_emu::flush_emu_state_if_active(gcl, &cops);
-            g::record_rt_copy_to_readback_at(
-                gcl,
-                rt,
-                rb,
-                (i as u64) * g::READBACK_BYTES,
-            );
-        }
-        c::rt_transition(
-            gcl,
-            rt,
-            c::COPY_SOURCE_STATE,
-            g::D3D12_RESOURCE_STATE_RENDER_TARGET,
-        );
-        // SAFETY: CL live; close.
-        let hr = unsafe { ((*(*gcl).vtbl).close)(gcl) };
-        assert_eq!(hr, 0, "pacing CL {i} Close hr=0x{:08x}", hr as u32);
-        drop(fence);
-        allocs.push(alloc);
-        cls.push(cl);
-        addrs.push(addr);
-    }
-
-    // Submit all CLs back-to-back without waiting for the GPU (pacing must cap).
-    for cl in &cls {
-        let lists = [cl.as_ptr() as *mut ID3D12CommandList];
-        g::submit_lists(&env.queue, &lists);
-    }
     let fence = {
         let (_a, _c, f) = g::create_cmd_objects(&env.dev);
         f
     };
+    // Compact scratch has at most 12 simultaneous FAST windows; record in
+    // chunks of 6 and submit each chunk back-to-back without waiting so the
+    // pacing cap is exercised while unsubmitted owners stay well under 12.
+    const CHUNK: usize = 6;
+    let mut i = 0usize;
+    while i < n {
+        let end = (i + CHUNK).min(n);
+        for j in i..end {
+            let (alloc, cl, _fence) = g::create_cmd_objects(&env.dev);
+            let cl6 = cl.as_ptr();
+            let gcl = cl6 as *mut ID3D12GraphicsCommandList;
+            let addr = cl6 as usize;
+            mh_emu::track::on_cmd_reset(addr, 0);
+            g::setup_graphics_rs_and_pso(gcl, addr, host_rs, mesh_pso);
+            c::clear_rt_and_viewport(gcl, rtv);
+            let r = ((seed as usize + j * 13) % 240 + 5) as u32;
+            let gr = ((seed as usize * 5 + j * 19) % 240 + 5) as u32;
+            expected.push([r, gr, 77]);
+            // SAFETY: CL live; set root constants before emulated dispatch.
+            unsafe { g::set_gfx_consts(gcl, addr, 0, &[2, 4, r, gr], 0) };
+            // 8x8 groups per submission to keep the GPU queue non-trivial.
+            // SAFETY: CL6 + cops wrappers live.
+            let drawn = unsafe { mh_emu::handle_dispatch_mesh(cl6, 8, 8, 1, &cops) };
+            assert!(drawn, "pacing submission {j} must be emulated");
+            // SAFETY: CL live; flush + copy RT to this submission's readback slot.
+            unsafe {
+                mh_emu::flush_emu_state_if_active(gcl, &cops);
+                g::record_rt_copy_to_readback_at(
+                    gcl,
+                    rt,
+                    rb,
+                    (j as u64) * g::READBACK_BYTES,
+                );
+            }
+            c::rt_transition(
+                gcl,
+                rt,
+                c::COPY_SOURCE_STATE,
+                g::D3D12_RESOURCE_STATE_RENDER_TARGET,
+            );
+            // SAFETY: CL live; close.
+            let hr = unsafe { ((*(*gcl).vtbl).close)(gcl) };
+            assert_eq!(hr, 0, "pacing CL {j} Close hr=0x{:08x}", hr as u32);
+            allocs.push(alloc);
+            cls.push(cl);
+            addrs.push(addr);
+        }
+        // Submit this chunk back-to-back without waiting (pacing must cap).
+        for cl in &cls[i..end] {
+            let lists = [cl.as_ptr() as *mut ID3D12CommandList];
+            g::submit_lists(&env.queue, &lists);
+        }
+        i = end;
+    }
     g::signal_and_wait(&env.queue, &fence, 1);
     assert_eq!(g::device_removed_reason(&env.dev), 0, "device removed");
 
-    for (i, exp) in expected.iter().enumerate() {
-        let off = (i as u64) * g::READBACK_BYTES;
+    for (j, exp) in expected.iter().enumerate() {
+        let off = (j as u64) * g::READBACK_BYTES;
         for (dx, dy) in [(0u64, 0u64), (4, 4), (7, 7)] {
             let px = g::readback_pixel_at(
                 rb,
                 off + dy * u64::from(g::READBACK_ROW_PITCH) + dx * 4,
             );
-            c::assert_pixel_rgb(px, *exp, &format!("pacing submission {i} ({dx},{dy})"));
+            c::assert_pixel_rgb(px, *exp, &format!("pacing submission {j} ({dx},{dy})"));
         }
     }
 
-    for i in 0..n {
-        mh_emu::on_cl_reset(cls[i].as_ptr() as *mut c_void);
-        mh_emu::track::on_cmd_destroyed(addrs[i]);
+    for j in 0..n {
+        mh_emu::on_cl_reset(cls[j].as_ptr() as *mut c_void);
+        mh_emu::track::on_cmd_destroyed(addrs[j]);
     }
     drop(allocs);
     drop(cls);

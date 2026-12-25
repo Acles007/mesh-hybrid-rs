@@ -59,12 +59,12 @@ fn run_mode(
     let ranges = mh_emu::debug_scratch_ranges(env.dev.as_ptr() as *mut c_void);
     if expect_fast_owner {
         assert!(
-            ranges.iter().any(|r| r.kind == 0 && r.base < 64 << 20),
+            ranges.iter().any(|r| r.kind == 0 && r.base < 48 << 20),
             "{label}: expected FAST scratch owners, got {ranges:#?}"
         );
     } else {
         assert!(
-            ranges.iter().any(|r| r.kind == 1 && r.base >= 64 << 20),
+            ranges.iter().any(|r| r.kind == 1 && r.base < 48 << 20),
             "{label}: expected FALLBACK scratch owners, got {ranges:#?}"
         );
     }

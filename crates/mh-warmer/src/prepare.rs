@@ -3,9 +3,12 @@
 //! Consumes `<log_dir>/capture.jsonl` and raw shader sidecars
 //! (`<log_dir>/shaders/<hash16>.(ms|ps|as).dxil` plus fallback `shader_dirs`),
 //! computes canonical ABI 11 `layout_hash` keys, deduplicates entries, and
-//! emits translated bundles into `<cache_root>/v11/<layout16>` (packed
-//! effective parity) or `<cache_root>/v11/<layout16>_np` (non-packed effective
-//! parity: `PACKED_ATTR=off`, LINE, or MS without compressible attributes) atomically.
+//! emits translated bundles into
+//! `<cache_root>/<DXIL_CODEGEN_REV>/<layout16>` (packed effective parity) or
+//! `<cache_root>/<DXIL_CODEGEN_REV>/<layout16>_np` (non-packed effective
+//! parity: `PACKED_ATTR=off`, LINE, or MS without compressible attributes)
+//! atomically. The versioned subdirectory comes from `mh_abi::dxil_cache_dir`,
+//! shared verbatim with `d3d12.dll`.
 //!
 //! Mirrors `refs/mesh-hybrid-cpp/src/dxil/dxil_converter.cpp::ConvertDumpDirectory`
 //! and `refs/mesh-hybrid-cpp/src/warmer/main.cpp` (`--prepare`).

@@ -162,19 +162,19 @@ fn format_and_failure_helpers() {
 #[test]
 fn discovery_and_5_stage_planning() {
     let tmp = temp_dir("discovery");
-    let v11 = tmp.join(format!("v{CONVERT_ABI_CURRENT}"));
+    let v11 = mh_abi::dxil_cache_dir(&tmp);
     fs::create_dir_all(v11.join("0000000000000002")).unwrap();
     fs::create_dir_all(v11.join("0000000000000001")).unwrap();
     fs::create_dir_all(v11.join("not_a_hash")).unwrap();
     fs::create_dir_all(v11.join("0000000000000003")).unwrap();
     fs::write(v11.join("archivo.txt"), b"x").unwrap();
 
-    let found = discover_bundles(&tmp.to_string_lossy(), CONVERT_ABI_CURRENT);
+    let found = discover_bundles(&tmp.to_string_lossy());
     assert_eq!(found.len(), 4);
     assert_eq!(found[0].dir_name, "0000000000000001");
     assert_eq!(found[1].dir_name, "0000000000000002");
     assert!(found.iter().any(|d| d.dir_name == "not_a_hash" && !d.name_valid));
-    assert!(discover_bundles(&tmp.join("missing").to_string_lossy(), CONVERT_ABI_CURRENT).is_empty());
+    assert!(discover_bundles(&tmp.join("missing").to_string_lossy()).is_empty());
     let _ = fs::remove_dir_all(&tmp);
 
     // Invalid bundle yields no jobs.
@@ -365,9 +365,9 @@ fn registry_cache_and_sidecar_discovery() {
     assert!(found.eq_ignore_ascii_case(&reg_path.to_string_lossy()));
 
     let cache_exe = exe_dir.join("cache").join("translated");
-    fs::create_dir_all(cache_exe.join(format!("v{CONVERT_ABI_CURRENT}")).join("0000000000000001")).unwrap();
+    fs::create_dir_all(mh_abi::dxil_cache_dir(&cache_exe).join("0000000000000001")).unwrap();
     let cache_cands = build_cache_root_candidates(&exe_dir.to_string_lossy(), &root.to_string_lossy());
-    let (chosen, has_bundles) = discover_cache_root(&cache_cands, CONVERT_ABI_CURRENT);
+    let (chosen, has_bundles) = discover_cache_root(&cache_cands);
     assert!(has_bundles);
     assert!(chosen.eq_ignore_ascii_case(&cache_exe.to_string_lossy()));
 
@@ -718,11 +718,11 @@ fn discover_bundles_accepts_parity_suffixed_dirs() {
     assert_eq!(parse_bundle_dir_name("0123456789abcdeg_np"), None);
 
     let root = temp_dir("parity_dirs");
-    let v11 = root.join(format!("v{CONVERT_ABI_CURRENT}"));
+    let v11 = mh_abi::dxil_cache_dir(&root);
     fs::create_dir_all(v11.join("0000000000000011")).unwrap();
     fs::create_dir_all(v11.join("0000000000000011_np")).unwrap();
     fs::create_dir_all(v11.join("0000000000000022_np")).unwrap();
-    let found = discover_bundles(&root.to_string_lossy(), CONVERT_ABI_CURRENT);
+    let found = discover_bundles(&root.to_string_lossy());
     assert_eq!(found.len(), 3);
     assert_eq!(found[0].dir_name, "0000000000000011");
     assert!(found[0].name_valid && found[0].packed_attr);
@@ -736,10 +736,10 @@ fn discover_bundles_accepts_parity_suffixed_dirs() {
 
     // A non-packed-only cache root is still discovered.
     let root_np = temp_dir("parity_dirs_np");
-    let v11_np = root_np.join(format!("v{CONVERT_ABI_CURRENT}"));
+    let v11_np = mh_abi::dxil_cache_dir(&root_np);
     fs::create_dir_all(v11_np.join("0000000000000033_np")).unwrap();
     let cands = vec![root_np.to_string_lossy().into_owned()];
-    let (picked, has) = discover_cache_root(&cands, CONVERT_ABI_CURRENT);
+    let (picked, has) = discover_cache_root(&cands);
     assert!(has);
     assert_eq!(picked, cands[0]);
     let _ = fs::remove_dir_all(&root);
@@ -835,5 +835,26 @@ fn rs_flag_normalization_and_sample_rs_and_gfx_state_sanitize() {
         }
     }
     assert!(seen_orig && seen_gfx && seen_comp);
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn warmer_and_runtime_share_dxil_codegen_cache_subdir() {
+    use mh_warmer::bundle::bundle_dir_with_parity;
+    let root = temp_dir("shared_dxil_rev");
+    let layout = 0x0123_4567_89ab_cdefu64;
+    assert_eq!(mh_abi::dxil_cache_dir_name(), mh_abi::DXIL_CODEGEN_REV);
+    assert_eq!(mh_abi::dxil_cache_dir_name(), "v11_cg12");
+    assert_eq!(CONVERT_ABI_CURRENT, 11, "binary ABI stays 11");
+    let base = mh_abi::dxil_cache_dir(&root);
+    assert_eq!(base.file_name().unwrap(), mh_abi::dxil_cache_dir_name());
+    let packed = base.join(format!("{layout:016x}"));
+    let np = base.join(format!("{layout:016x}_np"));
+    assert_eq!(bundle_dir_with_parity(&root, layout, true), packed);
+    assert_eq!(bundle_dir_with_parity(&root, layout, false), np);
+    assert_eq!(mh_warmer::bundle::bundle_dir(&root, layout), packed);
+    assert_eq!(mh_emu::cache::bundle_dir_for_parity(&root, layout, true), packed);
+    assert_eq!(mh_emu::cache::bundle_dir_for_parity(&root, layout, false), np);
+    assert_ne!(packed, np);
     let _ = fs::remove_dir_all(&root);
 }

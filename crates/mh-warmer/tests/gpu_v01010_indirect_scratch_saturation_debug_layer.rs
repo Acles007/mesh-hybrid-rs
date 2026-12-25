@@ -68,7 +68,7 @@ fn gpu_v01010_execute_indirect_saturated_scratch_slots_debug_layer() {
         ComPtr<ID3D12GraphicsCommandList6>,
         usize,
     )> = Vec::new();
-    for _ in 0..32 {
+    for _ in 0..12 {
         let alloc = g::create_allocator(&env.dev);
         let cl = g::create_cl6(&env.dev, &alloc);
         let gcl = cl.as_ptr() as *mut ID3D12GraphicsCommandList;
@@ -80,7 +80,7 @@ fn gpu_v01010_execute_indirect_saturated_scratch_slots_debug_layer() {
         // SAFETY: CL6 + cops wrappers live.
         assert!(
             unsafe { mh_emu::handle_dispatch_mesh(cl.as_ptr(), 1, 1, 1, &cops) },
-            "holder DispatchMesh must allocate its FAST scratch slot"
+            "holder DispatchMesh must allocate its FAST scratch slot (compact 12-slot pool)"
         );
         // Close without submitting so the scratch slot stays occupied.
         // SAFETY: CL live; all bound state is valid.
@@ -94,9 +94,17 @@ fn gpu_v01010_execute_indirect_saturated_scratch_slots_debug_layer() {
     owner_ids.dedup();
     assert_eq!(
         owner_ids.len(),
-        32,
-        "expected 32 distinct foreign FAST scratch owners, got {owner_ids:?}"
+        12,
+        "expected 12 distinct foreign FAST scratch owners (compact pool cap), got {owner_ids:?}"
     );
+    // All 12 FAST windows cover the 48 MiB data arena; release one
+    // unsubmitted holder so the indirect draw can reuse its freed slot.
+    if let Some((halloc, hcl, haddr)) = holders.pop() {
+        mh_emu::on_cl_reset(hcl.as_ptr() as *mut c_void);
+        mh_emu::track::on_cmd_destroyed(haddr);
+        drop(halloc);
+        drop(hcl);
+    }
 
     let sig_ptr = c::create_command_signature_dispatch_mesh(&env.dev);
     let args = c::create_upload_u32s(&env.dev, &[2, 1, 1, 0]);

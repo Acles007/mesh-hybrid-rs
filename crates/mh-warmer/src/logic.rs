@@ -551,13 +551,15 @@ pub fn parse_bundle_dir_name(name: &str) -> Option<(u64, bool)> {
     }
 }
 
-/// Scans `<cache_root>/v<convert_abi>/<layout_hash_hex16>/` (directories only),
-/// sorted deterministically by directory name.
-pub fn discover_bundles(cache_root: &str, convert_abi: u32) -> Vec<DiscoveredBundle> {
+/// Scans `<cache_root>/<DXIL_CODEGEN_REV>/<layout_hash_hex16>/` (directories
+/// only), sorted deterministically by directory name. The versioned
+/// subdirectory is resolved with `mh_abi::dxil_cache_dir`, exactly like
+/// `d3d12.dll` and `mesh_warmer` bundle writers.
+pub fn discover_bundles(cache_root: &str) -> Vec<DiscoveredBundle> {
     if cache_root.is_empty() {
         return Vec::new();
     }
-    let base = Path::new(cache_root).join(format!("v{convert_abi}"));
+    let base = mh_abi::dxil_cache_dir(Path::new(cache_root));
     let Ok(rd) = std::fs::read_dir(&base) else {
         return Vec::new();
     };
@@ -652,12 +654,12 @@ pub fn build_cache_root_candidates(exe_dir: &str, cwd: &str) -> Vec<String> {
     out
 }
 
-pub fn discover_cache_root(candidates: &[String], convert_abi: u32) -> (String, bool) {
+pub fn discover_cache_root(candidates: &[String]) -> (String, bool) {
     for c in candidates {
         if !Path::new(c).is_dir() {
             continue;
         }
-        if !discover_bundles(c, convert_abi).is_empty() {
+        if !discover_bundles(c).is_empty() {
             return (c.clone(), true);
         }
     }

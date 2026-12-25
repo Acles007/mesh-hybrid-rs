@@ -234,7 +234,7 @@ fn assert_runtime_np_canonical(
         .unwrap_or_else(|e| panic!("{tag}: load_bundle_with_parity(true): {e}"));
     assert_eq!(loaded.dir, expected_dir);
     assert!(!meta_flag_packed_bundle(&loaded));
-    let discovered = discover_bundles(&cache_root.to_string_lossy(), CONVERT_ABI_CURRENT);
+    let discovered = discover_bundles(&cache_root.to_string_lossy());
     let d = discovered
         .iter()
         .find(|d| d.layout_hash == layout)
@@ -402,7 +402,7 @@ fn bundle_parity_roundtrip_line_no_compressible_compressible_and_legacy() {
     let prep_logs = root.join("prep_logs");
     let prep_shaders = prep_logs.join("shaders");
     fs::create_dir_all(&prep_shaders).unwrap();
-    fs::create_dir_all(prep_cache.join(format!("v{CONVERT_ABI_CURRENT}"))).unwrap();
+    fs::create_dir_all(mh_abi::dxil_cache_dir(&prep_cache)).unwrap();
     fs::create_dir_all(prep_logs.join("failed")).unwrap();
     let prep_root_hash = 0x0000_0000_0000_00BBu64;
     let prep_root_hex = format!("{prep_root_hash:016x}");
@@ -455,7 +455,7 @@ fn bundle_parity_roundtrip_line_no_compressible_compressible_and_legacy() {
     assert!(prep_comp_packed.join("meta.bin").is_file());
     assert!(!prep_comp_np.join("meta.bin").is_file());
     // Warmer validation of every discovered bundle (main.rs semantics).
-    for d in discover_bundles(&prep_cache.to_string_lossy(), CONVERT_ABI_CURRENT) {
+    for d in discover_bundles(&prep_cache.to_string_lossy()) {
         load_bundle_from_dir(&d.dir_path, d.layout_hash, Some(d.packed_attr))
             .unwrap_or_else(|e| panic!("discovered {} invalid: {e}", d.dir_name));
     }

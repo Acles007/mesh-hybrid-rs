@@ -27,19 +27,21 @@ pub struct LoadedBundle {
     pub tier0_vs: Vec<u8>,
 }
 
-/// Returns `<cache_root>/v<CONVERT_ABI_CURRENT>/<layout_hash_hex16>` (packed
-/// attribute default parity).
+/// Returns `<cache_root>/<DXIL_CODEGEN_REV>/<layout_hash_hex16>` (packed
+/// attribute default parity). The versioned subdirectory comes from
+/// `mh_abi::dxil_cache_dir`, shared verbatim with `d3d12.dll`.
 pub fn bundle_dir(cache_root: &Path, layout_hash: u64) -> PathBuf {
     bundle_dir_with_parity(cache_root, layout_hash, true)
 }
 
-/// Returns the canonical parity-specific bundle directory: `<layout16>` for
-/// packed attribute FALLBACK bundles and `<layout16>_np` for non-packed
+/// Returns the canonical parity-specific bundle directory:
+/// `<cache_root>/<DXIL_CODEGEN_REV>/<layout16>` for packed attribute FALLBACK
+/// bundles and `<cache_root>/<DXIL_CODEGEN_REV>/<layout16>_np` for non-packed
 /// bundles. Canonical writers select this directory from the **effective**
 /// `VARIANT_FLAG_PACKED_ATTR` in `meta.bin` (LINE / no compressible attributes
 /// are written to `_np`). Legacy non-packed bundles may exist in `<layout16>`.
 pub fn bundle_dir_with_parity(cache_root: &Path, layout_hash: u64, packed_attr: bool) -> PathBuf {
-    let base = cache_root.join(format!("v{CONVERT_ABI_CURRENT}"));
+    let base = mh_abi::dxil_cache_dir(cache_root);
     if packed_attr {
         base.join(format!("{layout_hash:016x}"))
     } else {

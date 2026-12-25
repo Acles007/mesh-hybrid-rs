@@ -1,0 +1,74 @@
+# Hotfix `v0.10.12` — Caché DXIL versionada por codegen, pool scratch compacto (96/128 MiB), auditoría visual y recuperación de rendimiento
+
+- **Rama:** `fix/v0.10.12-vram-cache-ver-visuals-and-perf` (base `master` `2ddbe9f`, `v0.10.11`).
+- **Compatibilidad binaria:** intacta (`ABI 11`, `MHMI v1`, `MHPL v1`, `pso_cache.bin` v2, `meta.bin` 208 B); `refs/` sin cambios (solo lectura).
+- **Nueva revisión de codegen DXIL:** `mh_abi::DXIL_CODEGEN_REV = "v11_cg12"` (subdirectorio de caché `<cacheRoot>/v11_cg12/`). Los bundles/metadata de revisiones anteriores dejan de mezclarse.
+- **Seguridad:** `#![forbid(unsafe_code)]` intacto en `mh-abi` y `mh-dxil`; todo `unsafe` nuevo con `// SAFETY:`.
+- **Contrato exports/imports:** `d3d12.dll` mantiene exactamente **70 exports** (69 nombres + `@99 NONAME`); `mesh_warmer.exe` mantiene `D3D12SDKVersion` + `D3D12SDKPath`; **0 imports estáticos prohibidos** (`d3d12.dll`, `dxgi.dll`, `dxcompiler.dll`, `MSVCP140.dll`).
+
+## Bloque 1 — Versionado automático de la caché `mh_cache` por revisión de codegen DXIL
+
+### Causa raíz
+`v0.10.11` reutilizó `48,324` `.dxil` obsoletos generados por `v0.10.10` porque el subdirectorio de bundles era solo `v11` (`CONVERT_ABI_CURRENT=11`), aunque el codegen DXIL había cambiado.
+
+### Fix
+- `crates/mh-abi/src/codegen.rs` (nuevo) + reexport en `mh-abi/src/lib.rs`:
+  - `pub const DXIL_CODEGEN_REV: &str = "v11_cg12";`
+  - `pub fn dxil_cache_dir_name() -> &'static str` y `pub fn dxil_cache_dir(cache_root: &Path) -> PathBuf` (`cache_root/v11_cg12`).
+- `mh-emu/src/cache.rs::bundle_dir_for_parity` y `mh-warmer/src/{bundle,logic,main,prepare}.rs` (`bundle_dir_with_parity`, `discover_bundles`, `discover_cache_root` y el `--prepare`) resuelven el subdirectorio con exactamente la misma función `mh_abi::dxil_cache_dir`; `d3d12.dll` y `mesh_warmer.exe` comparten 100 % la revisión.
+- Los formatos `meta_index.bin` (`MHMI` v1), `pso_cache.bin` v2, `pipeline_lib.bin` (`MHPL` v1) y `mesh_registry.bin` (ABI 11) no cambian; `meta.bin` conserva 208 B/campos/versión.
+- `scripts/run_hito3_benchmark.ps1`: añade `$DxilCodegenRev = 'v11_cg12'`, usa ese subdirectorio para los insumos Rust (mantiene `v11` para C++ legacy) y sincroniza `artifact_crc32` del registro offline Rust con los bundles regenerados (recalcula `entry_crc32` y CRC global; antes el registro viejo hacía caer FAST a FALLBACK).
+- Tests: `mh-abi` verifica path/constante; `mh-emu`/`mh-warmer` verifican que `bundle_dir_for_parity`/`bundle_dir_with_parity` coinciden con `dxil_cache_dir(root)`; `warmer_logic_parity`/`bundle_parity_v01011` actualizados.
+
+## Bloque 2 — Pool scratch compacto (`339 MiB -> 96/128 MiB`) y auditoría visual
+
+### Causa raíz VRAM / señales visuales
+- El layout scratch de ABI 11 reservaba `K_SCRATCH_CAP = 256 MiB` por item relativo (`draw_args` en +256 MiB, `trash` en +257.06 MiB) y el pool `v0.10.11` creaba `K_SCRATCH_TOTAL (277.06 MiB) + 31 x 2 MiB = 339.06 MiB` fijos al arrancar, agravando `streaming pressure: level 4 of 4` en GTX 1060 6 GB.
+- Fallos de asignación de scratch en `DispatchMesh` devolvían `false` (draw omitido silenciosamente) y podían aparecer como bloques/huecos; además `scratch_ring_slots` se confundió con los slots FAST físicos.
+
+### Fix de layout y pool
+- `mh-dxil::meta`/`ir.rs`: `K_SCRATCH_CAP = 48 << 20` (48 MiB). Offsets derivados: `K_DRAW_ARGS_OFFSET=0x0300_0000`, `K_INDIRECT_COUNT_OFFSET=0x0300_FFF0`, `K_TRASH_OFFSET=0x0301_0000`, `K_AS_HEADER_OFFSET=0x0311_0000`, `K_AS_WORKLIST_OFFSET=0x0311_0100`, `K_AS_PAYLOAD_POOL_OFFSET=0x0351_0100`, `K_SCRATCH_TOTAL=0x0451_0100` (~69.06 MiB). `K_EMU_VS_PARAMS_OFFSET = 0x0300_FF00` (32 B en el hueco libre antes de `K_INDIRECT_COUNT_OFFSET`).
+- `mh-emu::logic`: `SCRATCH_FAST_SLOT_STRIDE = 4 MiB`, `SCRATCH_FAST_SLOTS = 12`, `SCRATCH_FAST_ZONE_BYTES = 48 MiB`; `SCRATCH_FUSION_BATCH_CAP = 32` separado de los slots físicos. Regla de arena: los datos del item (índices/vértices) quedan en `[0, K_SCRATCH_CAP)`; draw-args/params/trash en `base + offsets` (≥48 MiB). `extra` reserva 64 KiB completos para `index_only` (cubre el registro de params).
+- `mh-emu::engine`: pool compacto configurable `MESH_HYBRID_SCRATCH_MB` (default **96 MiB** para VRAM dedicada `<= 6 GiB`/desconocida; **128 MiB** si `> 6 GiB`; `off/0/auto/inválido` -> default; rango `72..=512 MiB`; override de test `set_scratch_pool_mb_override`). Creación con candidatos descendentes (`requested -> 96 -> 72`), nunca 339 MiB. Con 96 MiB: `base_max ≈ 46.94 MiB`, 12 slots FAST de 4 MiB (bases 0..44). La ventana propiedad de una CL reserva sus rangos completos; items que no caben o `used_idx > 4 MiB` se enrutan a base fallback/large (espera/retry `Occupied`), sin truncar meshlets.
+- Diagnósticos públicos: `debug_scratch_total_bytes(dev)`, `debug_scratch_fast_slot_count(dev)`, `debug_scratch_fusion_batch_cap(dev)`, `debug_scratch_clamped()`, `debug_reset_scratch_stats()`. Si una asignación fuera realmente infeasible se incrementa `scratch_clamped` y se emite `warn` CAPTURE=1 `"scratch_clamped ..."`; en toda la verificación GPU permaneció en `0`.
+- **Auditoría Vector B (`mh-dxil`):**
+  - `storeVertexOutput` en bucle multi-iteración (`vi = gtid + k*group_size`, `vi != gtid`, phis): sin bug; guard `vi < max_verts && %emu.ok` por store con dirección segura a TRASH; tests IR puro + DXC real (FALLBACK packed/unpacked y FAST R16 direct/compacted) con 100 % de vértices 0..64 emitidos y 0 recorte.
+  - `PS == null` (depth-only/Z-prepass/shadow): sin bug; `kept_outputs(None)` conserva `SV_Position`/`SV_ClipDistance`/`SV_CullDistance`, layout con `SV_Position` en offset 0 y `gen_vs(None)` válido; tests DXC reales.
+  - `SV_CullPrimitive` / `storePrimitiveOutput`: soportado en FALLBACK y FAST no-compacted (R16 direct/R32 legacy); `compacted` sigue rechazándolo fail-closed y degrada a FALLBACK no fatal (documentado con test); `rows>1`/`row` dinámico siguen fail-closed.
+  - `emitIndices`/clamps de grupos y contador: índices válidos `< max_verts` intactos; `max_groups` FALLBACK se reduce (~5.3x) pero `compute_chunk_dims` trocea y no recorta grupos válidos.
+
+### Tests Bloque 2
+- `mh-dxil`: `tests/ms_hotfix_audit.rs` ampliado (multi-iteración, `PS == null`, `SV_CullPrimitive`, layout 48 MiB/params gap, DXC real) y `dxc_validation` actualizado para validar formato ABI 11 + autoconsistencia del layout compacto (sin exigir offsets numéricos C++ v0.8.0).
+- `mh-emu`: tests unitarios de parser/clamp de pool, geometría 96/72 MiB, arena 48 MiB, cobertura de `K_EMU_VS_PARAMS_OFFSET`, empaquetado FAST secuencial, desbordes a fallback/large, cap de fusión 32 (32 items pequeños caben en 4 MiB y el 33.º es `BatchFull`), contador `scratch_clamped`.
+- GPU Debug Layer `0/0`: `gpu_v01012_compact_pool_and_large_draw_debug_layer.rs` (pool ≤128 MiB, slots ≤12, fusión 32, draw grande sin truncar, píxeles exactos), `gpu_v01012_indirect_fast_params_debug_layer.rs` (indirect FAST con +16 basura/registros siguientes, prefijos/no-prefijos) y `gpu_v01012_store_loop_debug_layer.rs` (bucle `storeVertexOutput` multi-iteración real).
+
+## Bloque 3 — Recuperación de rendimiento (`rs_dynamic` CPU y FAST VS indirecto)
+
+### CPU hot path (`rs_dynamic`: `2.1–4.0 -> <1 µs/draw`)
+- `drain_scratch_owners()` evita la llamada COM `GetCompletedValue` si no hay owners enviados (`scratch_submitted_owners`).
+- Slot FAST cacheado por generación de owner (`emu_scratch_fast_owner_gen`/`emu_scratch_gen`) sin escaneo completo por draw.
+- Items FAST dentro de la ventana propia usan `try_alloc_scratch_fast_seq` O(1) sin `Vec`/sort/intervalos, con la ventana completa reservada por el owner (sin `touch_scratch_owner`/`scratch_alloc_conflicts_other` por draw).
+- Desbordes FAST (`used_idx > 4 MiB` o ventana llena) usan `try_alloc_scratch_fallback_seq` (escaneo fijo ≤32 sin heap) antes del buscador general; owner fallback registrado con sus rangos directamente.
+- `MESH_HYBRID_MAX_INFLIGHT` mantiene default 12 y semántica; coste 0 por debajo del tope.
+
+### GPU `indirect=1` (84 % draws en `vodka-legacy`): magia sin OOB
+- En variantes `index_only`, el CS convertido escribe (solo `tid==0`) un registro de 32 B en `K_EMU_VS_PARAMS_OFFSET`: `[dimx,dimy,dimz,0, magic_x,magic_y,0,0]`, con magics calculados con divisor seguro (`d in 1..=65535`, `0` si inválida) y solo 1–2 `udiv` por grupo (no por vértice).
+- El FAST VS (`convert_ms_to_vs`) solo usa la ruta mágica `emu.fdiv` si el marcador de offset `od3 != 0` **y** ambos magics son `!= 0`; en caso contrario usa `emu.sdiv` (`udiv/urem` por `dimx/dimy`) que no lee `%emu.args+16`. Nunca hay lectura OOB.
+- `ExecuteIndirect` FAST: `emu_args_gfx` se bindea a `scratch_item_va + K_EMU_VS_PARAMS_OFFSET` (registro de 32 B escrito por el CS); el CBV de offset usa el marcador `[0,0,0,1]` en un segundo bloque alineado dentro de `zero_blob` de 512 B (`zero_va + 256`). El directo mantiene el upload slot ≥32 B con dims+magics en +16. FALLBACK mantiene cero/mesh args. En directo/indirecto la ruta lenta sigue siendo segura para 12 B.
+
+## Bloque 4 — Verificación `v0.10.12` (`build/verify_v01012_final/` y `build/bench_v01012_full8/`)
+
+- Versión workspace `0.10.12` (`Cargo.toml`/`Cargo.lock`).
+- `cargo check --workspace --all-targets`: **EXIT=0, 0 warnings** (`cargo_check.log`).
+- `cargo test --workspace`: **338 passed / 0 failed / 0 ignored** (47 bloques; `cargo_test.log`), incluyendo tests GPU `gpu_v01012_*` Debug Layer `0/0`, `ms_hotfix_audit` y DXC real sin skips.
+- `cargo clippy --workspace --all-targets -- -D warnings`: **EXIT=0, 0 warnings** (`clippy.log`).
+- `cargo build --release -p mh-warmer -p mh-proxy`: EXIT=0 (`release_build.log`).
+- `target\release\d3d12.dll`: **1 515 008 B**, **70 exports exactos** (69 nombres + `@99 NONAME`), **0 imports prohibidos**, SHA-256 `485ED80486BF060F13C8EAD03697602307D91F75F223C82C0A50706CC570C08D`.
+- `target\release\mesh_warmer.exe`: **1 465 344 B**, exports `D3D12SDKVersion`+`D3D12SDKPath`, **0 imports prohibidos**, SHA-256 `0E2C1C3A9D7AB163E83300944EF236744AB2C874932C955494F486947F01E4FB`.
+- **4/4 samples oficiales** (`build/verify_v01012_final/samples/samples_summary.txt`, re-ejecutados con el binario final): `exit=0`, `skipped=0`, `failed_files=0`, `psoFailed=0`, `err=0`, `warn=0`: `MeshletRender` dispatch=578/FAST=1734, `MeshletInstancing` 579/579 FAST, `MeshletCull` 1710/1710 FALLBACK, `DynamicLOD` 576/576 FALLBACK (conteos por ventana de ~10 s varían ligeramente; la pasada previa `build/verify_v01012/samples` midió 580/1740, 581/581, 1716/1716, 577/577).
+- **Benchmark completo de 8 modos** (`docs/BENCHMARK_V01012.md`, `docs/benchmark_v01012_results.json`): **8 corridas completas limpias** (`build/bench_v01012_full{1,2,3,4,5,6,7,8}/`, 0 ficheros en `failed/`, 100 % paridad, `sanitized=true`, sin rutas/hostname), reps por defecto 5/3, `MESH_HYBRID_CAPTURE=0`, `-CppRepoRoot build\verify_v0105\cpp_shim` (C++ `d3d12.dll` `62ad2178...`, 1 739 264 B, 70 exports; `mesh_warmer.exe` `778073fa...`, 1 230 336 B). Corrida seleccionada `2026-12-25T21:56:26Z` (`build/bench_v01012_full8/`, menor desviación agregada de ratios frente a las 8 corridas): `Standard` `rs_tier0_indexed` **17.87 µs GPU / 0.42 µs CPU** (`cpp_fast` 16.29/0.60; +4.85 % vs `MeshEmu`, +9.68 % vs C++), `rs_dynamic` **16.89/0.51 µs** (−0.84 %, +3.72 %); `Large` `rs_tier0_indexed` **55.14/0.40 µs** (`cpp_fast` 53.14/0.60; −32.96 %, +3.77 %), `rs_dynamic` **73.03/0.98 µs** (−11.21 %, +37.44 %); `MultiDispatch` `rs_tier0_indexed` **63.92/0.40 µs** (`cpp_fast` 52.28/0.58; +28.66 %, +22.27 %; `topo_cache=hit 31, miss 1`), `rs_dynamic` **55.80/0.30 µs** (+12.30 %, +6.73 %; `fused=32, max_fused_batch=32`); `Indirect` `rs_fast` **18.49/1.86 µs** (−3.66 % vs C++; `rs_fallback` 18.45/1.94); `IndirectLarge` `rs_fast` **70.97/1.83 µs** (+10.99 % vs C++; `rs_fallback` 134.12/1.89); `AsMs` `rs_asms` **21.84/3.20 µs** (+17.72 % vs C++ AS+MS, 25 976 / 51 044 píxeles cubiertos); `ColdStart` `rs_prewarmed` **0.599 ms** (−39.53 % vs `MeshEmu` cold, −5.24 % vs C++ prewarmed; `cpp_prewarmed` 0.632), `rs_cold` 1.385 ms; `ColdStartHeavy` `rs_prewarmed` **4.104 ms** (−62.72 % vs `MeshEmu`, +2.69 % vs C++ prewarmed; `cpp_prewarmed` 3.996), `rs_cold` 14.479 ms. Sondas `ColdStart`/`ColdStartHeavy`: `meta_hits=1/1` y `16/16`, `lib_hits=2/2` y `32/32`, `dxil_parses=0`, `pso_cache_hits=0`, `rej=0`, `ign=0` en las 8 corridas. `Indirect`/`IndirectLarge` con `local_direct_reference_match=true` (hashes `0xc8ac65937b9d7649` / `0x46d12c32f7bd7fad`) y `big_pixels_gt2 == 0`.
+- **Varianza (8 corridas, host AMD integrada compartido):** `Standard` `rs_tier0_indexed` 13.93–27.00 µs (mediana 18.01; `cpp_fast` 10.77–37.16, mediana 16.35; `rs_dynamic` 14.45–25.21, mediana 18.07), `Large` `rs_tier0_indexed` 49.25–62.46 (mediana 55.22; `cpp_fast` 54.46; `rs_dynamic` 66.76–81.81, mediana 71.11), `MultiDispatch` `rs_tier0_indexed` 52.12–104.27 (mediana 104.08; `cpp_fast` 34.73–104.43, mediana 91.83; `rs_dynamic` 38.15–114.33, mediana 57.78), `Indirect` `rs_fast` 16.44–20.23 (mediana 18.65; `cpp_fast` 19.05), `IndirectLarge` `rs_fast` 61.08–76.55 (mediana 72.21; `cpp_fast` 62.57), `AsMs` `rs_asms` 18.90–44.89 (mediana 21.74; `cpp_asms` 18.75), `ColdStart` `rs_prewarmed` 0.544–0.715 ms (mediana 0.585; `cpp_prewarmed` 0.595), `ColdStartHeavy` `rs_prewarmed` 3.350–4.263 ms (mediana 3.839; `cpp_prewarmed` 4.081). **Nota CPU `rs_dynamic`:** 0.48–0.56 µs/draw en `Standard` (mediana 0.514), 0.87–0.98 µs en `Large` (mediana 0.938) y 0.27–0.30 µs en `MultiDispatch` (mediana 0.295), frente a 2.1–4.0 µs en `v0.10.11`; `rs_tier0_indexed` se mantiene en 0.39–0.43 µs.
+- Los bundles usados son `v11_cg12` nuevos (preparados con `mesh_warmer --prepare` y registro offline sincronizado por CRC); no se reutilizaron `.dxil` viejos. La comprobación rápida previa de 6 modos/1 repetición permanece en `build/bench_v01012_quick/` como pre-validación.
+- `git status -s refs/` vacío; `#![forbid(unsafe_code)]` intacto; `mh-d3d12-raw`/`mh-proxy` sin cambios de código (70 exports/vtables/imports intactos).
+- **Auditoría final `verifier`:** **APTO CON OBSERVACIONES** (0 bloqueantes; `build/audit_v01012/audit_report.txt`): 338/338 tests (sin skips DXC en este entorno), 4/4 samples, 8 corridas limpias, JSON `full8` `sanitized=true` y docs coherentes; observaciones no bloqueantes (default local preexistente en `scripts/run_hito3_benchmark.ps1:26`, tests DXC con skip silencioso si falta `dxcompiler.dll`, host AMD integrada no representativo de GTX 1060).
+- **Validación pendiente fuera de esta sesión:** GTX 1060 (`vodka-legacy 0.9.2-a` + `PascalVODKA 0.9.16` + `VIrage 1.0.0`) con caché limpia `v11_cg12`: pool 96 MiB en ≤6 GiB, bloques negros/translucidez, 0 TDR y recuperación `rs_dynamic`. Portabilidad a C++: replicar `DXIL_CODEGEN_REV`, layout compacto de 48 MiB/params y sincronización de `artifact_crc32` del registro offline; formatos binarios ABI 11 intactos.
