@@ -3,7 +3,9 @@
 //! Consumes `<log_dir>/capture.jsonl` and raw shader sidecars
 //! (`<log_dir>/shaders/<hash16>.(ms|ps|as).dxil` plus fallback `shader_dirs`),
 //! computes canonical ABI 11 `layout_hash` keys, deduplicates entries, and
-//! emits translated bundles into `<cache_root>/v11/<layout16>/` atomically.
+//! emits translated bundles into `<cache_root>/v11/<layout16>` (packed
+//! effective parity) or `<cache_root>/v11/<layout16>_np` (non-packed effective
+//! parity: `PACKED_ATTR=off`, LINE, or MS without compressible attributes) atomically.
 //!
 //! Mirrors `refs/mesh-hybrid-cpp/src/dxil/dxil_converter.cpp::ConvertDumpDirectory`
 //! and `refs/mesh-hybrid-cpp/src/warmer/main.cpp` (`--prepare`).
@@ -31,7 +33,7 @@ use mh_dxil::meta::{
     VARIANT_FLAG_NAN_FREE_FAST, VARIANT_FLAG_NAN_SANITIZED, VARIANT_FLAG_PACKED_ATTR,
 };
 
-use crate::bundle::{bundle_dir, load_bundle};
+use crate::bundle::{bundle_dir_with_parity, load_bundle_with_parity};
 use crate::logic::{
     build_failure_json, failure_file_name, join_path, FailureRecord, ReportFailedEntry, HR_FAIL,
     HR_FILE_NOT_FOUND,
@@ -228,6 +230,7 @@ fn convert_and_write_bundle(
     allow_fast: bool,
     force_fallback: bool,
     trust_asset_finite: bool,
+    packed_attr: bool,
 ) -> Result<(), String> {
     let ps_opt = (!ps_bytes.is_empty()).then_some(ps_bytes);
     let ps_inputs = if let Some(ps) = ps_opt {
@@ -247,7 +250,7 @@ fn convert_and_write_bundle(
     }
 
     let mut fb_opts = ConvertMsOptions::fallback(has_as, as_payload_bytes);
-    fb_opts.packed_attr = packed_attr_enabled();
+    fb_opts.packed_attr = packed_attr;
     let fb_res = convert_ms_from_dxbc(ms_bytes, ps_opt, &fb_opts)
         .map_err(|e| format!("fb_convert_ms_failed: {e}"))?;
     let fb_vs_ll = gen_vs(&fb_res.meta, &fb_res.outputs, ps_inputs.as_deref())
@@ -277,11 +280,12 @@ fn convert_and_write_bundle(
         reserved: [0; 3],
     };
 
+    let effective_packed = fb_res.meta.packed_attr;
     let mut fb_flags = VARIANT_FLAG_AVAILABLE | VARIANT_FLAG_NAN_SANITIZED;
     if has_as {
         fb_flags |= VARIANT_FLAG_AMPLIFICATION;
     }
-    if fb_res.meta.packed_attr {
+    if effective_packed {
         fb_flags |= VARIANT_FLAG_PACKED_ATTR;
     }
     meta.fallback = VariantMeta {
@@ -409,7 +413,10 @@ fn convert_and_write_bundle(
         (!tier0_vs.is_empty()).then_some(tier0_vs.as_slice()),
     );
 
-    let dir = bundle_dir(cache_root, layout_hash);
+    // Canonical directory parity = effective FALLBACK layout flag (LINE and
+    // shaders without compressible attributes write to `_np` even when
+    // PACKED_ATTR was requested).
+    let dir = bundle_dir_with_parity(cache_root, layout_hash, effective_packed);
     fs::create_dir_all(&dir).map_err(|e| format!("create_bundle_dir_failed: {e}"))?;
     if !fast_cs.is_empty() {
         write_atomic(&dir.join("fast_cs.dxil"), &fast_cs)
@@ -545,6 +552,7 @@ pub fn run_prepare(
 
     let mut seen_layout = BTreeSet::new();
     let mut dxc: Option<DxcSession> = None;
+    let packed_attr = packed_attr_enabled();
 
     for rec in groups.into_values() {
         let Some(ms_bytes) = find_shader_file(&search_dirs, &rec.ms_hex, "ms.dxil") else {
@@ -661,7 +669,7 @@ pub fn run_prepare(
             continue;
         }
 
-        if load_bundle(cache_root, layout_hash).is_ok() {
+        if load_bundle_with_parity(cache_root, layout_hash, packed_attr).is_ok() {
             out.converted += 1;
             continue;
         }
@@ -706,6 +714,7 @@ pub fn run_prepare(
             true,
             force_fallback,
             trust_asset_finite,
+            packed_attr,
         ) {
             Ok(()) => out.converted += 1,
             Err(reason) => {

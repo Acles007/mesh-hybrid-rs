@@ -11,7 +11,7 @@ use mh_abi::registry::{MregFlags, RegistryTable, CONVERT_ABI_CURRENT};
 use mh_abi::sha256_u64;
 use mh_dxil::meta::{tier0_vs_meta, VARIANT_FLAG_AVAILABLE};
 use mh_warmer::agility::{configure_agility_sdk_exports, get_agility_sdk_status};
-use mh_warmer::bundle::{load_bundle, read_meta_raw, LoadedBundle};
+use mh_warmer::bundle::{load_bundle_from_dir, read_meta_raw, LoadedBundle};
 use mh_warmer::d3d12::{
     emit_sample_root_signatures, run_d3d12_debug_smoke, run_d3d12_warm,
 };
@@ -502,7 +502,10 @@ fn run_warm(raw_args: &[String], opts: &WarmerOptions) -> i32 {
             s.invalid_reason = "bundle_missing".to_string();
             return (s, LoadedBundle::default());
         }
-        match load_bundle(Path::new(&cache_root), d.layout_hash) {
+        // Validate using directory parity compatibility (`<layout16>` accepts
+        // packed or legacy non-packed meta; `_np` requires non-packed meta) so
+        // LINE/no-compressible bundles are not marked `bundle_invalid`.
+        match load_bundle_from_dir(&d.dir_path, d.layout_hash, Some(d.packed_attr)) {
             Ok(bundle) => {
                 let m = &bundle.meta;
                 s.valid = true;

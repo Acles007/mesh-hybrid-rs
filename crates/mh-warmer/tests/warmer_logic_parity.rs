@@ -15,6 +15,7 @@ use mh_dxil::meta::{
     compute_bundle_crc, MetaFile, VariantMeta, K_DRAW_ARGS_OFFSET, K_META_HEADER_SIZE,
     K_META_MAGIC, K_META_VERSION, K_SCRATCH_CAP, K_TRASH_OFFSET, VARIANT_FLAG_AVAILABLE,
     VARIANT_FLAG_INDEX_ONLY, VARIANT_FLAG_INDEX_R16, VARIANT_FLAG_NAN_SANITIZED,
+    VARIANT_FLAG_PACKED_ATTR,
 };
 use mh_warmer::bundle::{bundle_dir, load_bundle};
 use mh_warmer::logic::{
@@ -533,7 +534,9 @@ fn load_bundle_valid_and_rejects_corruption() {
         numthreads_y: 1,
         numthreads_z: 1,
         index_size: 4,
-        flags: VARIANT_FLAG_AVAILABLE | VARIANT_FLAG_NAN_SANITIZED,
+        flags: VARIANT_FLAG_AVAILABLE
+            | VARIANT_FLAG_NAN_SANITIZED
+            | VARIANT_FLAG_PACKED_ATTR,
         cs_size: bcs.len() as u32,
         vs_size: bvs.len() as u32,
         cs_crc32: crc32_ieee(bcs),
@@ -580,6 +583,167 @@ fn load_bundle_valid_and_rejects_corruption() {
     assert!(load_bundle(&root, layout_hash).is_err());
 
     let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn parity_compatibility_contract() {
+    use mh_warmer::bundle::parity_compatible;
+    // Packed effective meta requires packed request; non-packed effective meta
+    // (LINE / no compressible attributes) is valid for both requests.
+    assert!(parity_compatible(true, true));
+    assert!(parity_compatible(true, false));
+    assert!(!parity_compatible(false, true));
+    assert!(parity_compatible(false, false));
+}
+
+#[test]
+fn bundle_loader_accepts_legacy_nonpacked_in_packed_dir_and_rejects_packed_in_np() {
+    use mh_warmer::bundle::{
+        bundle_dir_with_parity, load_bundle_from_dir, load_bundle_with_parity,
+    };
+    let write_bundle = |dir: &PathBuf, layout: u64, packed: bool, cs: &[u8], vs: &[u8]| {
+        fs::create_dir_all(dir).unwrap();
+        let max_verts = 64u32;
+        let max_prims = 16u32;
+        let vertex_bytes = 32u32;
+        let cap = u64::from(K_SCRATCH_CAP);
+        let ib = u64::from(max_prims) * 12;
+        let vb = u64::from(max_verts) * u64::from(vertex_bytes);
+        let mut g = cap / (ib + vb);
+        let mut reg = (g * ib + 255) & !255;
+        while g > 0 && reg + g * vb > cap {
+            g -= 1;
+            reg = (g * ib + 255) & !255;
+        }
+        let mut flags = VARIANT_FLAG_AVAILABLE | VARIANT_FLAG_NAN_SANITIZED;
+        if packed {
+            flags |= VARIANT_FLAG_PACKED_ATTR;
+        }
+        let mut meta = MetaFile {
+            magic: K_META_MAGIC,
+            version: K_META_VERSION,
+            header_size: K_META_HEADER_SIZE as u16,
+            convert_abi: CONVERT_ABI_CURRENT,
+            reserved0: 0,
+            layout_hash: layout,
+            mesh_group_id: 1,
+            dxil_ms_hash: 0xAA,
+            dxil_ps_hash: 0,
+            dxil_as_hash: 0,
+            root_sig_hash: 0xBB,
+            fast: VariantMeta::default(),
+            fallback: VariantMeta {
+                max_verts,
+                max_prims,
+                vertex_bytes,
+                max_groups: g as u32,
+                idx_region: reg as u32,
+                draw_args_offset: K_DRAW_ARGS_OFFSET,
+                trash_offset: K_TRASH_OFFSET,
+                numthreads_x: 32,
+                numthreads_y: 1,
+                numthreads_z: 1,
+                index_size: 4,
+                flags,
+                cs_size: cs.len() as u32,
+                vs_size: vs.len() as u32,
+                cs_crc32: crc32_ieee(cs),
+                vs_crc32: crc32_ieee(vs),
+                reserved: [0; 2],
+            },
+            bundle_crc32: 0,
+            reserved: [0, 0, 0],
+        };
+        meta.bundle_crc32 = compute_bundle_crc(&meta, &[], &[], cs, vs, None);
+        fs::write(dir.join("fallback_cs.dxil"), cs).unwrap();
+        fs::write(dir.join("fallback_vs.dxil"), vs).unwrap();
+        fs::write(dir.join("meta.bin"), meta.to_le_bytes()).unwrap();
+        fs::write(
+            dir.join("bundle.crc32"),
+            format!("{:08x}\n", meta.bundle_crc32),
+        )
+        .unwrap();
+    };
+
+    let root = temp_dir("legacy_nonpacked");
+    let legacy_layout = 0x0102_0304_0506_0708u64;
+    let packed_dir = bundle_dir_with_parity(&root, legacy_layout, true);
+    write_bundle(&packed_dir, legacy_layout, false, b"LEG_CS", b"LEG_VS");
+    // Legacy `<layout16>` non-packed: valid when packaging is requested, but
+    // not the canonical dir for request=false.
+    assert!(load_bundle_with_parity(&root, legacy_layout, true).is_ok());
+    assert!(load_bundle_with_parity(&root, legacy_layout, false).is_err());
+    assert!(load_bundle_from_dir(&packed_dir, legacy_layout, Some(true)).is_ok());
+
+    // Canonical `_np` remains valid for both requests.
+    let canonical_layout = 0x1112_1314_1516_1718u64;
+    let np_dir = bundle_dir_with_parity(&root, canonical_layout, false);
+    write_bundle(&np_dir, canonical_layout, false, b"NP_CS", b"NP_VS");
+    assert!(load_bundle_with_parity(&root, canonical_layout, true).is_ok());
+    assert!(load_bundle_with_parity(&root, canonical_layout, false).is_ok());
+    assert!(load_bundle_from_dir(&np_dir, canonical_layout, Some(false)).is_ok());
+
+    // Packed meta in canonical `<layout16>`: accepted only with request=true.
+    let packed_layout = 0x2122_2324_2526_2728u64;
+    let packed_canon_dir = bundle_dir_with_parity(&root, packed_layout, true);
+    write_bundle(&packed_canon_dir, packed_layout, true, b"PK_CS", b"PK_VS");
+    assert!(load_bundle_with_parity(&root, packed_layout, true).is_ok());
+    assert!(load_bundle_with_parity(&root, packed_layout, false).is_err());
+
+    // Packed meta placed in `_np` is incoherent and rejected by dir validation.
+    let bad_layout = 0x3132_3334_3536_3738u64;
+    let bad_np_dir = bundle_dir_with_parity(&root, bad_layout, false);
+    write_bundle(&bad_np_dir, bad_layout, true, b"BAD_CS", b"BAD_VS");
+    assert!(load_bundle_from_dir(&bad_np_dir, bad_layout, Some(false)).is_err());
+    assert!(load_bundle_with_parity(&root, bad_layout, false).is_err());
+
+    // Corrupted artifact CRC still fails closed.
+    fs::write(packed_canon_dir.join("fallback_vs.dxil"), b"PK_VX").unwrap();
+    assert!(load_bundle_with_parity(&root, packed_layout, true).is_err());
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn discover_bundles_accepts_parity_suffixed_dirs() {
+    use mh_warmer::logic::parse_bundle_dir_name;
+    assert_eq!(
+        parse_bundle_dir_name("0123456789abcdef"),
+        Some((0x0123_4567_89ab_cdef, true))
+    );
+    assert_eq!(
+        parse_bundle_dir_name("0123456789abcdef_np"),
+        Some((0x0123_4567_89ab_cdef, false))
+    );
+    assert_eq!(parse_bundle_dir_name("0123456789abcde_np"), None);
+    assert_eq!(parse_bundle_dir_name("0123456789abcdeg_np"), None);
+
+    let root = temp_dir("parity_dirs");
+    let v11 = root.join(format!("v{CONVERT_ABI_CURRENT}"));
+    fs::create_dir_all(v11.join("0000000000000011")).unwrap();
+    fs::create_dir_all(v11.join("0000000000000011_np")).unwrap();
+    fs::create_dir_all(v11.join("0000000000000022_np")).unwrap();
+    let found = discover_bundles(&root.to_string_lossy(), CONVERT_ABI_CURRENT);
+    assert_eq!(found.len(), 3);
+    assert_eq!(found[0].dir_name, "0000000000000011");
+    assert!(found[0].name_valid && found[0].packed_attr);
+    assert_eq!(found[0].layout_hash, 0x11);
+    assert_eq!(found[1].dir_name, "0000000000000011_np");
+    assert!(found[1].name_valid && !found[1].packed_attr);
+    assert_eq!(found[1].layout_hash, 0x11);
+    assert_eq!(found[2].dir_name, "0000000000000022_np");
+    assert!(found[2].name_valid && !found[2].packed_attr);
+    assert_eq!(found[2].layout_hash, 0x22);
+
+    // A non-packed-only cache root is still discovered.
+    let root_np = temp_dir("parity_dirs_np");
+    let v11_np = root_np.join(format!("v{CONVERT_ABI_CURRENT}"));
+    fs::create_dir_all(v11_np.join("0000000000000033_np")).unwrap();
+    let cands = vec![root_np.to_string_lossy().into_owned()];
+    let (picked, has) = discover_cache_root(&cands, CONVERT_ABI_CURRENT);
+    assert!(has);
+    assert_eq!(picked, cands[0]);
+    let _ = fs::remove_dir_all(&root);
+    let _ = fs::remove_dir_all(&root_np);
 }
 
 #[test]

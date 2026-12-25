@@ -27,11 +27,36 @@ pub struct LoadedBundle {
     pub tier0_vs: Vec<u8>,
 }
 
-/// Returns `<cache_root>/v<CONVERT_ABI_CURRENT>/<layout_hash_hex16>`.
+/// Returns `<cache_root>/v<CONVERT_ABI_CURRENT>/<layout_hash_hex16>` (packed
+/// attribute default parity).
 pub fn bundle_dir(cache_root: &Path, layout_hash: u64) -> PathBuf {
-    cache_root
-        .join(format!("v{CONVERT_ABI_CURRENT}"))
-        .join(format!("{layout_hash:016x}"))
+    bundle_dir_with_parity(cache_root, layout_hash, true)
+}
+
+/// Returns the canonical parity-specific bundle directory: `<layout16>` for
+/// packed attribute FALLBACK bundles and `<layout16>_np` for non-packed
+/// bundles. Canonical writers select this directory from the **effective**
+/// `VARIANT_FLAG_PACKED_ATTR` in `meta.bin` (LINE / no compressible attributes
+/// are written to `_np`). Legacy non-packed bundles may exist in `<layout16>`.
+pub fn bundle_dir_with_parity(cache_root: &Path, layout_hash: u64, packed_attr: bool) -> PathBuf {
+    let base = cache_root.join(format!("v{CONVERT_ABI_CURRENT}"));
+    if packed_attr {
+        base.join(format!("{layout_hash:016x}"))
+    } else {
+        base.join(format!("{layout_hash:016x}_np"))
+    }
+}
+
+/// Parity compatibility between a requested packing mode / directory parity
+/// and the effective FALLBACK flag stored in `meta.bin` (same contract as
+/// `mh_emu::cache::bundle_parity_compatible`):
+/// - `effective_packed = true` requires `requested_packed = true`;
+/// - `effective_packed = false` is valid for both modes (LINE / shaders without
+///   compressible attributes can only produce the non-packed layout, and
+///   legacy `<layout16>` non-packed bundles stay readable when packing is on).
+#[inline]
+pub fn parity_compatible(requested_packed: bool, effective_packed: bool) -> bool {
+    !effective_packed || requested_packed
 }
 
 /// Reads a raw 208-byte `meta.bin` for diagnostics on invalid bundles.
@@ -69,9 +94,62 @@ fn read_artifact(
     Ok(data)
 }
 
-/// Loads and fully validates an ABI 11 translated shader bundle from `cache_root`.
+/// Loads and fully validates an ABI 11 translated shader bundle from the
+/// default `<layout16>` directory, falling back to the canonical
+/// `<layout16>_np` directory (legacy wrapper: parity is not enforced by the
+/// caller; use [`load_bundle_with_parity`] for request-aware loading).
 pub fn load_bundle(cache_root: &Path, layout_hash: u64) -> Result<LoadedBundle, String> {
-    let dir = bundle_dir(cache_root, layout_hash);
+    let packed_dir = bundle_dir_with_parity(cache_root, layout_hash, true);
+    match load_bundle_from_dir(&packed_dir, layout_hash, Some(true)) {
+        Ok(bundle) => Ok(bundle),
+        Err(first_err) => {
+            let np_dir = bundle_dir_with_parity(cache_root, layout_hash, false);
+            load_bundle_from_dir(&np_dir, layout_hash, Some(false)).map_err(|_| first_err)
+        }
+    }
+}
+
+/// Loads and validates a bundle compatible with the requested packing mode
+/// (`PACKED_ATTR`):
+/// - requested `true`: accepts a packed bundle in `<layout16>` (preferred),
+///   otherwise canonical non-packed in `_np`, otherwise legacy non-packed in
+///   `<layout16>`;
+/// - requested `false`: accepts only canonical non-packed in `_np` (a legacy
+///   `<layout16>` non-packed cache is regenerated into `_np`).
+pub fn load_bundle_with_parity(
+    cache_root: &Path,
+    layout_hash: u64,
+    packed_attr: bool,
+) -> Result<LoadedBundle, String> {
+    if !packed_attr {
+        let dir = bundle_dir_with_parity(cache_root, layout_hash, false);
+        return load_bundle_from_dir(&dir, layout_hash, Some(false));
+    }
+    let packed_dir = bundle_dir_with_parity(cache_root, layout_hash, true);
+    let np_dir = bundle_dir_with_parity(cache_root, layout_hash, false);
+    let packed_attempt = load_bundle_from_dir(&packed_dir, layout_hash, Some(true));
+    if let Ok(bundle) = &packed_attempt {
+        if (bundle.meta.fallback.flags & mh_dxil::meta::VARIANT_FLAG_PACKED_ATTR) != 0 {
+            return packed_attempt;
+        }
+    }
+    if let Ok(bundle) = load_bundle_from_dir(&np_dir, layout_hash, Some(false)) {
+        return Ok(bundle);
+    }
+    packed_attempt
+}
+
+/// Loads and validates a bundle from an explicit discovered directory.
+///
+/// `expected_packed` is the directory/request parity: `Some(true)` (`<layout16>`)
+/// accepts packed meta and legacy non-packed meta; `Some(false)` (`_np`) accepts
+/// only non-packed meta (packed meta in `_np` is rejected as inconsistent);
+/// `None` skips the directory parity compatibility check.
+pub fn load_bundle_from_dir(
+    dir: &Path,
+    layout_hash: u64,
+    expected_packed: Option<bool>,
+) -> Result<LoadedBundle, String> {
     let meta_bytes =
         fs::read(dir.join("meta.bin")).map_err(|e| format!("meta.bin: read failed: {e}"))?;
     let meta_arr: [u8; 208] = meta_bytes
@@ -128,28 +206,34 @@ pub fn load_bundle(cache_root: &Path, layout_hash: u64) -> Result<LoadedBundle, 
     }
     validate_variant_basic(&meta.fast, true).map_err(|e| e.to_string())?;
     validate_variant_basic(&meta.fallback, false).map_err(|e| e.to_string())?;
+    if let Some(expect) = expected_packed {
+        let is_packed = (meta.fallback.flags & mh_dxil::meta::VARIANT_FLAG_PACKED_ATTR) != 0;
+        if !parity_compatible(expect, is_packed) {
+            return Err("meta.bin fallback parity mismatch".to_string());
+        }
+    }
 
-    let fast_cs = read_artifact(&dir, "fast_cs.dxil", meta.fast.cs_size, meta.fast.cs_crc32)?;
-    let fast_vs = read_artifact(&dir, "fast_vs.dxil", meta.fast.vs_size, meta.fast.vs_crc32)?;
+    let fast_cs = read_artifact(dir, "fast_cs.dxil", meta.fast.cs_size, meta.fast.cs_crc32)?;
+    let fast_vs = read_artifact(dir, "fast_vs.dxil", meta.fast.vs_size, meta.fast.vs_crc32)?;
     let fallback_cs = read_artifact(
-        &dir,
+        dir,
         "fallback_cs.dxil",
         meta.fallback.cs_size,
         meta.fallback.cs_crc32,
     )?;
     let fallback_vs = read_artifact(
-        &dir,
+        dir,
         "fallback_vs.dxil",
         meta.fallback.vs_size,
         meta.fallback.vs_crc32,
     )?;
     let as_cs = if has_as {
-        read_artifact(&dir, "as_cs.dxil", as_cs_size, as_cs_crc)?
+        read_artifact(dir, "as_cs.dxil", as_cs_size, as_cs_crc)?
     } else {
         Vec::new()
     };
     let tier0_vs = match tier0_meta {
-        Some((sz, crc)) => read_artifact(&dir, "tier0_vs.dxil", sz, crc)?,
+        Some((sz, crc)) => read_artifact(dir, "tier0_vs.dxil", sz, crc)?,
         None => Vec::new(),
     };
 
@@ -182,7 +266,7 @@ pub fn load_bundle(cache_root: &Path, layout_hash: u64) -> Result<LoadedBundle, 
 
     Ok(LoadedBundle {
         meta,
-        dir,
+        dir: dir.to_path_buf(),
         fast_cs,
         fast_vs,
         fallback_cs,

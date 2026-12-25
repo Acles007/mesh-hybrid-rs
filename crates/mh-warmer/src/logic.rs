@@ -526,6 +526,11 @@ pub struct DiscoveredBundle {
     pub dir_path: PathBuf,
     pub dir_name: String,
     pub layout_hash: u64,
+    /// Directory-name parity: `true` for `<layout16>`, `false` for
+    /// `<layout16>_np`. A `<layout16>` directory may contain a legacy
+    /// non-packed bundle (LINE / no compressible attributes with PACKED_ATTR
+    /// on); the effective parity comes from `meta.fallback.flags`.
+    pub packed_attr: bool,
     pub name_valid: bool,
 }
 
@@ -535,6 +540,15 @@ pub fn parse_layout_hash_dir_name(name: &str) -> Option<u64> {
         return None;
     }
     u64::from_str_radix(name, 16).ok()
+}
+
+/// Parses `<layout16>` (packed) or `<layout16>_np` (non-packed) bundle dirs.
+pub fn parse_bundle_dir_name(name: &str) -> Option<(u64, bool)> {
+    if let Some(base) = name.strip_suffix("_np") {
+        parse_layout_hash_dir_name(base).map(|h| (h, false))
+    } else {
+        parse_layout_hash_dir_name(name).map(|h| (h, true))
+    }
 }
 
 /// Scans `<cache_root>/v<convert_abi>/<layout_hash_hex16>/` (directories only),
@@ -557,11 +571,12 @@ pub fn discover_bundles(cache_root: &str, convert_abi: u32) -> Vec<DiscoveredBun
         }
         let path = entry.path();
         let dir_name = entry.file_name().to_string_lossy().into_owned();
-        let parsed = parse_layout_hash_dir_name(&dir_name);
+        let parsed = parse_bundle_dir_name(&dir_name);
         out.push(DiscoveredBundle {
             dir_path: path,
             dir_name,
-            layout_hash: parsed.unwrap_or(0),
+            layout_hash: parsed.map(|(h, _)| h).unwrap_or(0),
+            packed_attr: parsed.map(|(_, p)| p).unwrap_or(false),
             name_valid: parsed.is_some(),
         });
     }
