@@ -36,7 +36,7 @@
 - Solución: writer persistente de `capture.jsonl` con `Mutex<BufWriter<File>>`/`File` y flush por línea compartido por `cl_trace`/`roots_trace`; caché negativa por dispositivo de fallos PSO deterministas `E_INVALIDARG` por `(layout_hash, stage, aux_hash)`; coste cero en rutas calientes con `CAPTURE=0`/`trace_cl_enabled=0`; binds redundantes cacheados en el bucle fusionado.
 
 ### Bloque 4 — Techos estrictos de VRAM y tests
-- **Scratch buffer:** una única asignación fija con slots `K_SCRATCH_TOTAL` (262.06 MiB) + `31 × 2 MiB` = **339 804 416 B (324.06 MiB)** máximo (32 slots); fallback de creación `32 → 16 → 8 → 1` slots, sin crecimiento adicional.
+- **Scratch buffer:** una única asignación fija con slots `K_SCRATCH_TOTAL` (277.06 MiB) + `31 × 2 MiB` = **355 533 056 B (339.06 MiB)** máximo (32 slots); fallback de creación `32 → 16 → 8 → 1` slots, sin crecimiento adicional.
 - **Upload ring:** crecimiento acotado a **32 bloques = 32 MiB** (4096 slots/bloque × 256 B), con reciclaje por fence y sin liberar memoria antes de completar la GPU.
 - **`TopologyCache`:** **64 MiB** por defecto (`DEFAULT_TOPO_CACHE_BYTES`), configurable por `MESH_HYBRID_TOPO_CACHE_MB` con tope duro `1..=2048 MiB`; presupuesto activo+pendiente y puerta estricta de admisión (`can_admit_batch`).
 - **Retiro diferido acotado:** `pending_release` se drena por fence de uso por entrada; al contabilizarse en `total_bytes()` y bloquear la admisión cuando no cabe, no se acumula VRAM fuera de presupuesto en la ruta de producción.

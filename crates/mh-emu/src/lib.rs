@@ -48,14 +48,15 @@ pub use cache::{
 };
 pub use engine::{
     cl_emu_active, cl_emu_compute_active, cl_emu_graphics_active, cl_stage_emu_flags,
-    debug_scratch_ranges, debug_upload_slots, flush_emu_state_if_active, flush_pending_dispatches, get_device_native16, handle_create_mesh_pipeline_state, handle_dispatch_mesh,
-    handle_execute_command_lists, handle_execute_indirect_mesh, is_emu_pso,
-    is_mesh_command_signature, on_cl_destroyed, on_cl_reset, on_device_created,
-    on_device_destroyed, prepare_new_compute_root_signature, prepare_new_graphics_root_signature,
-    register_command_signature, restore_host_compute_state_if_dirty,
-    restore_host_graphics_state_if_dirty, set_barrier_fusion_override, set_device_native16,
-    try_handle_execute_indirect_mesh, EmuClOps, EmuDeviceOps, ExecuteIndirectOutcome,
-    PfnQueueExecuteCommandLists, ScratchDebugRange,
+    debug_indirect_skip_count, debug_scratch_ranges, debug_upload_slots,
+    flush_emu_state_if_active, flush_pending_dispatches, get_device_native16,
+    handle_create_mesh_pipeline_state, handle_dispatch_mesh, handle_execute_command_lists,
+    handle_execute_indirect_mesh, is_emu_pso, is_mesh_command_signature, on_cl_destroyed,
+    on_cl_reset, on_device_created, on_device_destroyed, prepare_new_compute_root_signature,
+    prepare_new_graphics_root_signature, register_command_signature,
+    restore_host_compute_state_if_dirty, restore_host_graphics_state_if_dirty,
+    set_barrier_fusion_override, set_device_native16, try_handle_execute_indirect_mesh, EmuClOps,
+    EmuDeviceOps, ExecuteIndirectOutcome, PfnQueueExecuteCommandLists, ScratchDebugRange,
 };
 pub use track::{mark_emu_compute_dirty, mark_emu_graphics_dirty};
 pub use root_sig::{

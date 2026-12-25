@@ -3322,6 +3322,183 @@ declare void @dx.op.storePrimitiveOutput.i32(i32, i32, i32, i8, i32, i32)\n\
     }
 
     #[test]
+    fn store_po_parser_uses_last_argument_as_primitive_index() {
+        // Real DXC form: StorePrimitiveOutput(outputSigId, rowIndex,
+        // colIndex, value, primitiveIndex).
+        let po = parse_store_po(
+            "call void @dx.op.storePrimitiveOutput.i32(i32 172, i32 0, i32 0, i8 0, i32 %c, i32 %pidx)",
+        )
+        .expect("parse storePrimitiveOutput");
+        assert_eq!(po.sig_id, 0);
+        assert_eq!(po.row, "0");
+        assert_eq!(po.col, 0);
+        assert_eq!(po.ty, "i32");
+        assert_eq!(po.vty, "i32");
+        assert_eq!(po.val, "%c");
+        assert_eq!(po.pi, "%pidx");
+        // A dynamic row is parsed but rejected as an unsupported store form.
+        let dynamic_row = parse_store_po(
+            "call void @dx.op.storePrimitiveOutput.i32(i32 172, i32 0, i32 %row, i8 0, i32 %c, i32 %pidx)",
+        )
+        .expect("parse dynamic-row form");
+        assert_eq!(dynamic_row.row, "%row");
+        assert_eq!(dynamic_row.pi, "%pidx");
+    }
+
+    const MS_CULL_DYN: &str = "\
+define void @main() {\n\
+  %tid = call i32 @dx.op.threadIdInGroup.i32(i32 95, i32 0)\n\
+  %gid = call i32 @dx.op.groupId.i32(i32 94, i32 0)\n\
+  %pidx = and i32 %tid, 3\n\
+  %c = and i32 %gid, 1\n\
+  call void @dx.op.setMeshOutputCounts(i32 168, i32 4, i32 4)\n\
+  call void @dx.op.storeVertexOutput.f32(i32 171, i32 0, i32 0, i8 0, float 1.0, i32 %tid)\n\
+  call void @dx.op.storeVertexOutput.f32(i32 171, i32 0, i32 0, i8 1, float 2.0, i32 %tid)\n\
+  call void @dx.op.storeVertexOutput.f32(i32 171, i32 0, i32 0, i8 2, float 3.0, i32 %tid)\n\
+  call void @dx.op.storeVertexOutput.f32(i32 171, i32 0, i32 0, i8 3, float 1.0, i32 %tid)\n\
+  call void @dx.op.emitIndices(i32 169, i32 %pidx, i32 0, i32 1, i32 2)\n\
+  call void @dx.op.storePrimitiveOutput.i32(i32 172, i32 0, i32 0, i8 0, i32 %c, i32 %pidx)\n\
+  ret void\n\
+}\n\
+declare i32 @dx.op.threadIdInGroup.i32(i32, i32)\n\
+declare i32 @dx.op.groupId.i32(i32, i32)\n\
+declare void @dx.op.setMeshOutputCounts(i32, i32, i32)\n\
+declare void @dx.op.storeVertexOutput.f32(i32, i32, i32, i8, float, i32)\n\
+declare void @dx.op.emitIndices(i32, i32, i32, i32, i32)\n\
+declare void @dx.op.storePrimitiveOutput.i32(i32, i32, i32, i8, i32, i32)\n\
+!dx.shaderModel = !{!3}\n\
+!dx.entryPoints = !{!5}\n\
+!3 = !{!\"ms\", i32 6, i32 5}\n\
+!5 = !{void ()* @main, !\"main\", !6, null, !13}\n\
+!6 = !{null, !7, !11}\n\
+!7 = !{!8}\n\
+!8 = !{i32 0, !\"SV_Position\", i8 9, i8 3, !9, i8 4, i32 1, i8 4, i32 0, i8 0, !10}\n\
+!9 = !{i32 0}\n\
+!10 = !{i32 3, i32 15}\n\
+!11 = !{!12}\n\
+!12 = !{i32 0, !\"SV_CullPrimitive\", i8 1, i8 30, !9, i8 1, i32 1, i8 1, i32 -1, i8 -1, !10}\n\
+!13 = !{i32 0, i64 0, i32 9, !14}\n\
+!14 = !{!15, i32 4, i32 4, i32 2, i32 0}\n\
+!15 = !{i32 32, i32 1, i32 1}\n";
+
+    #[test]
+    fn cull_dynamic_primitive_index_and_init_barrier_order() {
+        let res = convert_ms(MS_CULL_DYN, None, &ConvertMsOptions::fallback(false, 0)).unwrap();
+        // Flag write uses the dynamic primitive index (clamped) and value.
+        assert!(res.ll.contains("icmp ult i32 %pidx, 4"));
+        assert!(res.ll.contains("= select i1 %emu.t"), "clamped index select");
+        assert!(res.ll.contains("store i32 %c, i32 addrspace(3)*"));
+        assert!(!res.ll.contains("storePrimitiveOutput"));
+        assert!(res
+            .ll
+            .contains("@emu.cullflags = external addrspace(3) global [5 x i32], align 4"));
+
+        let ll = &res.ll;
+        let lines: Vec<&str> = ll.lines().collect();
+        let pos = |needle: &str| -> usize {
+            lines
+                .iter()
+                .position(|l| l.contains(needle))
+                .unwrap_or_else(|| panic!("missing {needle}"))
+        };
+        let init_zero = pos("store i32 0, i32 addrspace(3)* %emu.cfi0g");
+        let first_barrier = pos("call void @dx.op.barrier(i32 80, i32 11)");
+        let cont = pos("emu.cont:");
+        let epi = pos("emu.cf_epi:");
+        let last_barrier = lines
+            .iter()
+            .rposition(|l| l.contains("call void @dx.op.barrier(i32 80, i32 11)"))
+            .expect("epilogue barrier");
+        let epi_load = lines
+            .iter()
+            .enumerate()
+            .skip(epi)
+            .find(|(_, l)| l.contains("load i32, i32 addrspace(3)*"))
+            .map(|(i, _)| i)
+            .expect("epilogue flag load");
+        let epi_store = lines
+            .iter()
+            .enumerate()
+            .skip(epi)
+            .rev()
+            .find(|(_, l)| l.contains("rawBufferStore.i32") && l.contains("%emu.gv"))
+            .map(|(i, _)| i)
+            .expect("epilogue degenerate store");
+        assert!(init_zero < first_barrier, "flags zeroed before barrier");
+        assert!(first_barrier < cont, "entry barrier before body");
+        assert!(cont < epi);
+        assert!(epi < last_barrier, "epilogue barrier before flag read");
+        assert!(last_barrier < epi_load);
+        assert!(epi_load < epi_store);
+
+        // A dynamic row is still an Unsupported store form.
+        let bad_row = MS_CULL_DYN.replace(
+            "call void @dx.op.storePrimitiveOutput.i32(i32 172, i32 0, i32 0, i8 0, i32 %c, i32 %pidx)",
+            "call void @dx.op.storePrimitiveOutput.i32(i32 172, i32 0, i32 %tid, i8 0, i32 %c, i32 %pidx)",
+        );
+        assert!(matches!(
+            convert_ms(&bad_row, None, &ConvertMsOptions::fallback(false, 0)),
+            Err(DxilError::Unsupported(_))
+        ));
+    }
+
+    #[test]
+    fn cull_epilogue_runs_on_every_return_path() {
+        let multi_ret = MS_CULL_DYN
+            .replace(
+                "%c = and i32 %gid, 1\n",
+                "%c = and i32 %gid, 1\n%z = icmp eq i32 %gid, 0\nbr i1 %z, label %early, label %late\nearly:\n",
+            )
+            .replace(
+                "call void @dx.op.storePrimitiveOutput.i32(i32 172, i32 0, i32 0, i8 0, i32 %c, i32 %pidx)\nret void\n}\n",
+                "ret void\nlate:\ncall void @dx.op.storePrimitiveOutput.i32(i32 172, i32 0, i32 0, i8 0, i32 %c, i32 %pidx)\ncall void @dx.op.emitIndices(i32 169, i32 %pidx, i32 0, i32 1, i32 2)\nret void\n}\n",
+            );
+        let res = convert_ms(&multi_ret, None, &ConvertMsOptions::fallback(false, 0)).unwrap();
+        assert_eq!(res.ll.matches("br label %emu.cf_epi").count(), 2);
+        assert_eq!(res.ll.matches("ret void").count(), 1);
+        assert!(res.ll.contains("emu.cf_epi:"));
+        assert!(res.ll.contains("load i32, i32 addrspace(3)*"));
+    }
+
+    #[test]
+    fn emit_indices_line_and_r16_direct_are_bounded() {
+        // Line topology (FALLBACK only) with dynamic primitive index/count.
+        let line_src = MS_LINE
+            .replace(
+                "call void @dx.op.setMeshOutputCounts(i32 168, i32 8, i32 12)\n",
+                "%p = and i32 %tid, 7\ncall void @dx.op.setMeshOutputCounts(i32 168, i32 8, i32 %p)\n",
+            )
+            .replace(
+                "call void @dx.op.emitIndices(i32 169, i32 0, i32 0, i32 1, i32 0)",
+                "call void @dx.op.emitIndices(i32 169, i32 %tid, i32 0, i32 1, i32 0)",
+            );
+        let line = convert_ms(&line_src, None, &ConvertMsOptions::fallback(false, 0)).unwrap();
+        assert!(line.meta.is_line);
+        assert!(line.ll.contains("icmp ult i32 %tid, 12"));
+        assert!(line.ll.contains("store i32 %p, i32* %emu.primbound, align 4"));
+        assert!(line.ll.contains("= load i32, i32* %emu.primbound, align 4"));
+        assert!(line
+            .ll
+            .lines()
+            .any(|l| l.contains("icmp ult i32 %tid, %emu.t")));
+        assert!(line.ll.contains("= select i1 %emu.t"));
+        // Line index stores still use the 2-component mask/stride.
+        assert!(line.ll.contains("i8 3, i32 4"));
+
+        // Triangle FAST R16 direct with dynamic primitive index/count.
+        let tri = convert_ms(MS_TRI_DYN_COUNTS, None, &ConvertMsOptions::fast_r16_direct(false))
+            .unwrap();
+        assert!(tri.meta.index_size == 2 && !tri.meta.compacted);
+        assert!(tri.ll.contains("icmp ult i32 %tid, 126"));
+        assert!(tri
+            .ll
+            .lines()
+            .any(|l| l.contains("icmp ult i32 %tid, %emu.t")));
+        assert!(tri.ll.contains("rawBufferStore.i16"));
+        assert!(tri.ll.contains("trunc i32"));
+    }
+
+    #[test]
     fn converts_all_ms_variants() {
         // FALLBACK (triangle, sanitized)
         let fb = convert_ms(MS_TRI, None, &ConvertMsOptions::fallback(false, 0)).unwrap();

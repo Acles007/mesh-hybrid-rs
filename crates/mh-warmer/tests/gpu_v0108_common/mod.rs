@@ -1350,6 +1350,16 @@ pub fn assert_debug_clean(debug: &DebugState, label: &str) {
     );
 }
 
+/// Calls `ID3D12Device::GetDeviceRemovedReason` and returns the HRESULT.
+pub fn device_removed_reason(dev: &ComPtr<ID3D12Device>) -> i32 {
+    // SAFETY: `dev` is a live `ID3D12Device` and slot 37 reads its vtable.
+    let slot: OpaqueSlot = unsafe { (*(*dev.as_ptr()).vtbl).get_device_removed_reason };
+    // SAFETY: slot 37 of ID3D12DeviceVtbl is GetDeviceRemovedReason(this) -> HRESULT.
+    let f: unsafe extern "system" fn(*mut c_void) -> i32 = unsafe { core::mem::transmute(slot) };
+    // SAFETY: `dev` is a live ID3D12Device.
+    unsafe { f(dev.as_ptr() as *mut c_void) }
+}
+
 /// Helper for `Path`-typed callers (keeps parity with gpu_block3_common).
 pub fn log_dir_of(env: &GpuEnv) -> &Path {
     &env.log_dir

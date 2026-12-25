@@ -1026,6 +1026,22 @@ pub const fn upload_slot_free_for_reserve(pending: u64, completed: u64) -> bool 
     }
 }
 
+/// Lowest submitted upload-slot fence value that has not completed yet.
+/// `None` when every slot is free or only unsubmitted reservations remain
+/// (waiting on the GPU fence cannot make progress in that case).
+pub fn min_inflight_upload_fence(slot_pending: &[u64], completed: u64) -> Option<u64> {
+    slot_pending
+        .iter()
+        .copied()
+        .filter(|&p| p != 0 && p != UPLOAD_SLOT_RESERVED && p > completed)
+        .min()
+}
+
+/// `true` when any upload slot is reserved by an unsubmitted recording.
+pub fn upload_ring_has_reserved(slot_pending: &[u64]) -> bool {
+    slot_pending.contains(&UPLOAD_SLOT_RESERVED)
+}
+
 pub fn reserve_upload_slot(
     slot: u32,
     reserva_id: u64,
@@ -2817,7 +2833,9 @@ fn make_scratch_alloc(
     }
     let idx_lo = base;
     let idx_hi = base.checked_add(used_idx_bytes)?;
-    if index_only && idx_hi > u64::from(K_SCRATCH_CAP) {
+    // The shader-relative index window is bounded by `K_SCRATCH_CAP` from the
+    // item base (not from byte 0: large fallback partitions have base > 0).
+    if index_only && used_idx_bytes > u64::from(K_SCRATCH_CAP) {
         return None;
     }
     let (vtx_lo, vtx_hi) = if index_only || used_vtx_bytes == 0 {
