@@ -53,13 +53,15 @@ pub use engine::{
     debug_scratch_fast_slot_count, debug_scratch_fusion_batch_cap, debug_scratch_ranges,
     debug_scratch_total_bytes, debug_topo_cache_stats, debug_topo_plan_stats, debug_upload_slots,
     flush_emu_state_if_active, flush_pending_dispatches, get_device_native16,
-    handle_create_mesh_pipeline_state, handle_dispatch_mesh, handle_execute_command_lists,
-    handle_execute_indirect_mesh, is_emu_pso, is_mesh_command_signature, on_cl_destroyed,
-    on_cl_reset, on_device_created, on_device_destroyed, prepare_new_compute_root_signature,
+    handle_create_mesh_pipeline_state, handle_dispatch_mesh, handle_dispatch_mesh_reason,
+    handle_execute_command_lists, handle_execute_indirect_mesh, is_emu_pso,
+    is_mesh_command_signature, on_cl_destroyed, on_cl_reset, on_device_created,
+    on_device_destroyed, prepare_new_compute_root_signature,
     prepare_new_graphics_root_signature, register_command_signature,
     restore_host_compute_state_if_dirty, restore_host_graphics_state_if_dirty,
-    set_barrier_fusion_override, set_device_native16, try_handle_execute_indirect_mesh, EmuClOps,
-    EmuDeviceOps, ExecuteIndirectOutcome, PfnQueueExecuteCommandLists, ScratchDebugRange,
+    set_barrier_fusion_override, set_device_native16, try_handle_execute_indirect_mesh,
+    try_handle_execute_indirect_mesh_reason, EmuClOps, EmuDeviceOps, ExecuteIndirectOutcome,
+    PfnQueueExecuteCommandLists, ScratchDebugRange,
 };
 pub use logic::{
     max_inflight_submissions, set_max_inflight_override, set_scratch_pool_mb_override,
@@ -73,7 +75,8 @@ pub use root_sig::{
 };
 pub use stream::{AlignedStreamBuf, StreamView};
 pub use topo_cache::{
-    debug_reset_topo_dynamic_stats, debug_topo_dynamic_skips, notify_descriptor_mutated,
-    notify_pso_released, notify_resource_mutated, register_tracked_buffer,
-    set_topo_cache_enabled_override, topo_cache_enabled, unregister_tracked_buffer,
+    debug_reset_topo_dynamic_stats, debug_topo_active_entries, debug_topo_dynamic_skips,
+    notify_descriptor_mutated, notify_pso_released, notify_resource_mutated,
+    register_tracked_buffer, set_topo_cache_enabled_override, topo_cache_enabled,
+    unregister_tracked_buffer,
 };

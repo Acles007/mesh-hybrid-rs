@@ -165,6 +165,20 @@ pub struct ClState {
     pub emu_scratch_fast_owner_gen: u64,
     /// Fallback base offsets owned by this CL (indexed by pending batch item).
     pub emu_scratch_fallback_bases: Vec<u64>,
+    /// Reusable compact FAST slot runs owned by this CL in the current
+    /// recording generation (`(slot_start, slot_len)`). Used to reuse the same
+    /// disjoint slot runs across sequential fusion batches without scanning
+    /// device owners (O(1) per draw when the dispatch shape repeats).
+    pub emu_scratch_slot_runs: Vec<(u32, u32)>,
+    /// Generation that `emu_scratch_slot_runs` belongs to (`0` = stale).
+    pub emu_scratch_slot_runs_gen: u64,
+    /// Next `emu_scratch_slot_runs` index to reuse in the current fusion batch
+    /// (reset whenever `pending_allocs` is cleared).
+    pub emu_scratch_slot_reuse_cursor: usize,
+    /// `true` when the current pending fusion batch contains a non-FAST
+    /// (legacy fallback) allocation, so FAST allocations must validate against
+    /// `pending_allocs` instead of relying only on bitmap disjointness.
+    pub emu_pending_has_nonfast_alloc: bool,
     /// `true` when this CL holds the exclusive AS scratch reservation (base 0).
     pub emu_scratch_as_owned: bool,
     /// `true` when this CL owns at least one scratch owner (including
@@ -279,6 +293,10 @@ impl ClState {
             emu_scratch_fast_slot: SCRATCH_NO_SLOT,
             emu_scratch_fast_owner_gen: 0,
             emu_scratch_fallback_bases: Vec::new(),
+            emu_scratch_slot_runs: Vec::new(),
+            emu_scratch_slot_runs_gen: 0,
+            emu_scratch_slot_reuse_cursor: 0,
+            emu_pending_has_nonfast_alloc: false,
             emu_scratch_as_owned: false,
             emu_scratch_has_owner: false,
             emu_scratch_gen: 1,
@@ -377,6 +395,8 @@ impl ClState {
         self.pending_dispatches.clear();
         self.pending_allocs.clear();
         self.pending_last_state_ver = 0;
+        self.emu_scratch_slot_reuse_cursor = 0;
+        self.emu_pending_has_nonfast_alloc = false;
         set_has_pending_dispatches(self, false);
     }
 
@@ -447,6 +467,10 @@ impl ClState {
         self.emu_scratch_fast_slot = SCRATCH_NO_SLOT;
         self.emu_scratch_fast_owner_gen = 0;
         self.emu_scratch_fallback_bases.clear();
+        self.emu_scratch_slot_runs.clear();
+        self.emu_scratch_slot_runs_gen = 0;
+        self.emu_scratch_slot_reuse_cursor = 0;
+        self.emu_pending_has_nonfast_alloc = false;
         self.emu_scratch_as_owned = false;
         self.emu_scratch_has_owner = false;
         self.emu_shrink_cb_cache.clear();

@@ -142,9 +142,10 @@ fn gpu_v01010_40_submissions_in_flight_stress_debug_layer() {
     let mut owners: Vec<u64> = ranges.iter().map(|r| r.cl_id).collect();
     owners.sort_unstable();
     owners.dedup();
+    let fast_slots = mh_emu::debug_scratch_fast_slot_count(env.dev.as_ptr() as *mut c_void) as usize;
     assert!(
-        owners.len() <= 12,
-        "compact scratch arena allows at most 12 FAST owners, got {}",
+        owners.len() <= fast_slots.max(12),
+        "scratch owners must stay within compact slot capacity ({fast_slots}), got {}",
         owners.len()
     );
 

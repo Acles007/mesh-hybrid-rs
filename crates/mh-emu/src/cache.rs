@@ -572,13 +572,57 @@ pub fn capture_pso(
     ));
 }
 
-pub fn capture_dispatch_mesh(x: u32, y: u32, z: u32, emulated: bool, indirect: bool) {
+/// Formats one `dispatch_mesh` capture JSON line. Pure helper so the exact
+/// field layout (including `skip_reason`) is unit-testable without file I/O.
+pub fn format_dispatch_mesh_capture_line(
+    x: u32,
+    y: u32,
+    z: u32,
+    emulated: bool,
+    indirect: bool,
+    skip_reason: &str,
+) -> String {
+    let reason = if emulated {
+        "none"
+    } else if skip_reason.is_empty() {
+        "unspecified"
+    } else {
+        skip_reason
+    };
+    let esc = json_escape_simple(reason);
+    format!(
+        r#"{{"type":"dispatch_mesh","x":{x},"y":{y},"z":{z},"emulated":{emulated},"indirect":{indirect},"skip_reason":"{esc}"}}"#
+    )
+}
+
+/// Extra diagnostic semantics for omission: same JSON fields as
+/// [`capture_dispatch_mesh`] plus `"skip_reason":"..."` (JSON-escaped; always
+/// `"none"` when `emulated == true`).
+pub fn capture_dispatch_mesh_reason(
+    x: u32,
+    y: u32,
+    z: u32,
+    emulated: bool,
+    indirect: bool,
+    skip_reason: &str,
+) {
     if !capture_enabled() {
         return;
     }
-    emit_capture_line(&format!(
-        r#"{{"type":"dispatch_mesh","x":{x},"y":{y},"z":{z},"emulated":{emulated},"indirect":{indirect}}}"#
+    emit_capture_line(&format_dispatch_mesh_capture_line(
+        x,
+        y,
+        z,
+        emulated,
+        indirect,
+        skip_reason,
     ));
+}
+
+/// Backwards-compatible wrapper (emulated true -> `skip_reason:"none"`;
+/// non-emulated without a reason -> `skip_reason:"unspecified"`).
+pub fn capture_dispatch_mesh(x: u32, y: u32, z: u32, emulated: bool, indirect: bool) {
+    capture_dispatch_mesh_reason(x, y, z, emulated, indirect, "");
 }
 
 pub fn get_paths() -> EmuPaths {

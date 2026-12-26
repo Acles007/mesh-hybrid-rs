@@ -2466,6 +2466,8 @@ unsafe extern "system" fn hk_dev_create_graphics_pso(
     riid: *const GUID,
     pp_pso: *mut *mut c_void,
 ) -> HRESULT {
+    // Legacy `D3D12_GRAPHICS_PIPELINE_STATE_DESC` cannot carry MS/AS
+    // subobjects, so it can never create a Mesh Shader PSO: pure passthrough.
     // SAFETY: `self_` is a live `ID3D12Device`.
     let Some(o) = (unsafe { orig_fn::<FnDevCreatePsoLegacy>(&T_DEV_CREATE_GRAPHICS_PSO, self_ as *mut _) }) else {
         return E_FAIL;
@@ -3382,6 +3384,8 @@ unsafe extern "system" fn hk_pl_load_graphics_pipeline(
     riid: *const GUID,
     pp_pso: *mut *mut c_void,
 ) -> HRESULT {
+    // Legacy `D3D12_GRAPHICS_PIPELINE_STATE_DESC` cannot carry MS/AS
+    // subobjects, so it can never load a Mesh Shader PSO: pure passthrough.
     // SAFETY: `self_` is a live `ID3D12PipelineLibrary`.
     let Some(o) = (unsafe { orig_fn::<FnPlLoadLegacy>(&T_PL_LOAD_GRAPHICS_PIPELINE, self_ as *mut _) }) else {
         return E_FAIL;
@@ -3416,13 +3420,15 @@ unsafe extern "system" fn hk_pl_load_pipeline(
     let Some(o) = (unsafe { orig_fn::<FnPlLoadPipeline>(&T_PL_LOAD_PIPELINE, self_ as *mut _) }) else {
         return E_FAIL;
     };
+    // Only intercept valid streams containing a Mesh Shader subobject; malformed
+    // streams and non-mesh streams are forwarded to the original runtime method.
+    let mut dev2_raw: *mut c_void = ptr::null_mut();
     let intercepted = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         // SAFETY: `desc` is readable per caller contract.
         let sv = unsafe { StreamView::parse(desc) };
         if !sv.ok || sv.find(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_MS).is_none() {
             return None;
         }
-        let mut dev2_raw: *mut c_void = ptr::null_mut();
         // SAFETY: `self_` inherits `ID3D12DeviceChild::GetDevice` as `base.base.get_device`.
         let ghr = unsafe {
             let vtbl = (*self_).vtbl;
@@ -3450,10 +3456,11 @@ unsafe extern "system" fn hk_pl_load_pipeline(
                 &eops,
             )
         };
-        // SAFETY: Release our temporary reference from `GetDevice`.
-        unsafe { release_raw(dev2_raw) };
         Some(hr)
     }));
+    // SAFETY: Release the temporary reference from `GetDevice` even if the
+    // emulator panicked; `release_raw` is a no-op for null.
+    unsafe { release_raw(dev2_raw) };
     if let Ok(Some(hr)) = intercepted {
         return hr;
     }
@@ -4852,10 +4859,15 @@ unsafe extern "system" fn hk_cl_execute_indirect(
     } else {
         mh_emu::ExecuteIndirectOutcome::NotMesh
     };
+    let mut reason: &'static str = if is_mesh_sig {
+        "default_failed"
+    } else {
+        "not_mesh"
+    };
     let handled = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         // SAFETY: Arguments match `ExecuteIndirect` contract; `self_` is a live hooked CL.
-        outcome = unsafe {
-            mh_emu::try_handle_execute_indirect_mesh(
+        let (new_outcome, new_reason) = unsafe {
+            mh_emu::try_handle_execute_indirect_mesh_reason(
                 self_,
                 sig,
                 max_count,
@@ -4866,6 +4878,8 @@ unsafe extern "system" fn hk_cl_execute_indirect(
                 || make_emu_cl_ops(self_ as *mut c_void),
             )
         };
+        outcome = new_outcome;
+        reason = new_reason;
     }));
     if handled.is_err() {
         if is_mesh_sig {
@@ -4874,17 +4888,19 @@ unsafe extern "system" fn hk_cl_execute_indirect(
                 "emu: ExecuteIndirect(DISPATCH_MESH) panic; se omite sin llamar nativo",
             );
             outcome = mh_emu::ExecuteIndirectOutcome::Failed;
+            reason = "panic";
         } else {
             outcome = mh_emu::ExecuteIndirectOutcome::NotMesh;
+            reason = "not_mesh";
         }
     }
     match outcome {
         mh_emu::ExecuteIndirectOutcome::Emulated => {
-            mh_emu::cache::capture_dispatch_mesh(max_count, 1, 1, true, true);
+            mh_emu::cache::capture_dispatch_mesh_reason(max_count, 1, 1, true, true, "none");
             return;
         }
         mh_emu::ExecuteIndirectOutcome::Failed => {
-            mh_emu::cache::capture_dispatch_mesh(max_count, 1, 1, false, true);
+            mh_emu::cache::capture_dispatch_mesh_reason(max_count, 1, 1, false, true, reason);
             return; // Never invoke native ExecuteIndirect(DISPATCH_MESH) on non-mesh GPUs.
         }
         mh_emu::ExecuteIndirectOutcome::NotMesh => {}
@@ -4914,16 +4930,17 @@ unsafe extern "system" fn hk_cl_dispatch_mesh(
     z: u32,
 ) {
     // Never call native `DispatchMesh` with a stand-in PSO.
-    let mut emulated = false;
-    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         // SAFETY: `self_` is a live hooked `ID3D12GraphicsCommandList6*`.
         let ops = unsafe { make_emu_cl_ops(self_ as *mut c_void) };
         // SAFETY: `self_` and `ops` are valid per contract.
-        unsafe {
-            emulated = mh_emu::handle_dispatch_mesh(self_, x, y, z, &ops);
-        }
+        unsafe { mh_emu::handle_dispatch_mesh_reason(self_, x, y, z, &ops) }
     }));
-    mh_emu::cache::capture_dispatch_mesh(x, y, z, emulated, false);
+    let (emulated, reason) = match result {
+        Ok((emulated, reason)) => (emulated, reason),
+        Err(_) => (false, "panic"),
+    };
+    mh_emu::cache::capture_dispatch_mesh_reason(x, y, z, emulated, false, reason);
 }
 
 // ---------------------------------------------------------------------------

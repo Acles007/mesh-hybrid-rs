@@ -1,9 +1,11 @@
-//! Real-GPU Debug Layer test for hotfix v0.10.12: compact scratch pool
-//! selection/metrics and a single DispatchMesh item larger than the 4 MiB FAST
-//! window routed to a fallback/large base without truncation.
+//! Real-GPU Debug Layer test for hotfix v0.10.12 (slot geometry updated
+//! v0.10.13): compact scratch pool selection/metrics and a single DispatchMesh
+//! item larger than 4 MiB routed to a multi-slot fallback run without
+//! truncation.
 //!
 //! Verifies `debug_scratch_total_bytes <= 128 MiB`, `debug_scratch_fast_slot_count
-//! <= 12`, `debug_scratch_clamped == 0`, exact pixels and Debug Layer 0/0.
+//! <= 765` (749 at 96 MiB / 765 at >=128 MiB), `debug_scratch_clamped == 0`,
+//! exact pixels and Debug Layer 0/0.
 
 mod gpu_v01010_common;
 mod gpu_v0108_common;
@@ -116,11 +118,19 @@ fn gpu_v01012_compact_pool_and_large_draw_debug_layer() {
         total_bytes >= u64::from(mh_dxil::meta::K_SCRATCH_TOTAL),
         "scratch pool must be >= K_SCRATCH_TOTAL, got {total_bytes}"
     );
-    assert!(fast_slots <= 12, "FAST slots must be <= 12, got {fast_slots}");
+    let expected_slots = mh_emu::logic::scratch_pool_fast_slot_count(total_bytes);
+    assert_eq!(
+        fast_slots, expected_slots,
+        "FAST slot count must match compact stride formula for pool {total_bytes}"
+    );
+    assert!(
+        (366..=765).contains(&fast_slots),
+        "FAST slots must be in [366, 765] (749 at 96 MiB, 765 at >=128 MiB), got {fast_slots}"
+    );
     let fusion_cap = mh_emu::debug_scratch_fusion_batch_cap(dev_ptr);
     assert_eq!(
         fusion_cap, 32,
-        "fusion batch cap must stay 32 independent of 12 FAST slots"
+        "fusion batch cap must stay 32 independent of compact slot count"
     );
     assert_eq!(mh_emu::debug_scratch_clamped(), 0, "no scratch_clamped expected");
     let ranges = mh_emu::debug_scratch_ranges(dev_ptr);

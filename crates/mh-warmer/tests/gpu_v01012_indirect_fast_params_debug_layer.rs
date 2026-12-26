@@ -92,10 +92,13 @@ fn run_compacted_no_prefix(
         "no scratch_clamped expected for FAST indirect"
     );
     let ranges = mh_emu::debug_scratch_ranges(env.dev.as_ptr() as *mut c_void);
+    // v0.10.13: a compacted FAST item spanning multiple compact slots uses a
+    // contiguous slot run owned as kind 1 (multi-slot run); its extra region
+    // must still reserve the full 64 KiB params/draw-args window.
     assert!(
         ranges
             .iter()
-            .any(|r| r.kind == 0 && r.hi - r.lo == u64::from(mh_dxil::meta::K_DRAW_ARGS_REGION_BYTES)),
+            .any(|r| r.kind <= 1 && r.hi - r.lo == u64::from(mh_dxil::meta::K_DRAW_ARGS_REGION_BYTES)),
         "FAST owner must reserve the 64 KiB params/draw-args region, got {ranges:#?}"
     );
 

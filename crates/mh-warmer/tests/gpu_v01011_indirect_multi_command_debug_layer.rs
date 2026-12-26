@@ -199,9 +199,11 @@ fn run_compacted_case(
         "compacted multi-command indirect must not skip"
     );
     let ranges = mh_emu::debug_scratch_ranges(env.dev.as_ptr() as *mut c_void);
+    // v0.10.13 compact slot-run geometry: single-slot FAST owners are kind 0,
+    // multi-slot FAST runs (large compacted item) are kind 1.
     assert!(
-        ranges.iter().any(|r| r.kind == 0),
-        "compacted multi-command case must use FAST scratch owner, got {ranges:#?}"
+        ranges.iter().any(|r| r.kind <= 1),
+        "compacted multi-command case must use a FAST slot-run owner, got {ranges:#?}"
     );
     // SAFETY: CL live; flush + copy RT to readback.
     unsafe {

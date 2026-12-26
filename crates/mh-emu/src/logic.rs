@@ -2339,9 +2339,11 @@ mod tests {
     #[test]
     fn windowed_fast_slot_packs_and_rejects_foreign_overlap() {
         let total = 96u64 << 20;
-        let slot_base = 3u64 * SCRATCH_FAST_SLOT_STRIDE;
+        // Logical 4 MiB window helper test (independent of physical slot stride).
+        const WIN: u64 = 4 << 20;
+        let slot_base = 3u64 * WIN;
         let item = 48u64 << 10;
-        let stride = SCRATCH_FAST_SLOT_STRIDE;
+        let stride = WIN;
         let step = (u64::from(K_DRAW_ARGS_REGION_BYTES) + SCRATCH_TRASH_WRITE_BYTES + 255) & !255;
         let mut own = Vec::new();
         for k in 0..4u32 {
@@ -2373,7 +2375,7 @@ mod tests {
             &[],
             &[],
             5,
-            5 * SCRATCH_FAST_SLOT_STRIDE,
+            5 * WIN,
             stride,
             stride,
             total,
@@ -2389,7 +2391,7 @@ mod tests {
             &[],
             &[other],
             4,
-            4 * SCRATCH_FAST_SLOT_STRIDE,
+            4 * WIN,
             stride,
             stride,
             total,
@@ -2936,9 +2938,9 @@ mod tests {
     #[test]
     fn scratch_batch_cap_matches_ring_slots() {
         assert_eq!(SCRATCH_FUSION_BATCH_CAP, 32);
-        assert_eq!(SCRATCH_FAST_SLOTS, 12);
+        assert_eq!(SCRATCH_FAST_MAX_SLOTS, 765);
         assert_ne!(
-            SCRATCH_FUSION_BATCH_CAP, SCRATCH_FAST_SLOTS,
+            SCRATCH_FUSION_BATCH_CAP, SCRATCH_FAST_MAX_SLOTS,
             "fusion batch cap is independent from physical FAST slot count"
         );
         assert!(!scratch_batch_full(0, SCRATCH_FUSION_BATCH_CAP));
@@ -3382,17 +3384,33 @@ mod tests {
         let total72 = scratch_pool_total_bytes(72);
         assert_eq!(total96, 96 << 20);
         assert_eq!(total128, 128 << 20);
-        assert_eq!(scratch_pool_fast_slot_count(total96), 12);
-        assert_eq!(scratch_pool_fast_slot_count(total128), 12);
-        assert_eq!(scratch_pool_fast_slot_count(total72), 6);
+        assert_eq!(SCRATCH_FAST_SLOT_STRIDE, 65_792);
+        assert_eq!(SCRATCH_FAST_MAX_SLOTS, 765);
+        assert_eq!(SCRATCH_FAST_BITMAP_WORDS, 12);
+        assert_eq!(scratch_pool_fast_slot_count(total96), 749);
+        assert_eq!(scratch_pool_fast_slot_count(total128), 765);
+        assert_eq!(scratch_pool_fast_slot_count(total72), 366);
         assert!(scratch_pool_base_max(total128) > 0);
         let base_max96 = scratch_pool_base_max(total96);
         assert_eq!(base_max96, total96 - SCRATCH_ITEM_MAX_REL);
-        // Last FAST slot must stay within the 48 MiB data arena.
-        let last_base = (scratch_pool_fast_slot_count(total96) as u64 - 1) * SCRATCH_FAST_SLOT_STRIDE;
-        assert_eq!(last_base, 44 << 20);
+        // Last FAST slot must stay within the 48 MiB data arena and the pool.
+        let slot_count_96 = scratch_pool_fast_slot_count(total96);
+        let last_base = (slot_count_96 as u64 - 1) * SCRATCH_FAST_SLOT_STRIDE;
         assert!(last_base + SCRATCH_FAST_SLOT_STRIDE <= u64::from(K_SCRATCH_CAP));
-        assert_eq!(SCRATCH_FAST_ZONE_BYTES, u64::from(K_SCRATCH_CAP));
+        assert!(last_base + SCRATCH_ITEM_MAX_REL <= total96);
+        let last_base_128 =
+            (scratch_pool_fast_slot_count(total128) as u64 - 1) * SCRATCH_FAST_SLOT_STRIDE;
+        assert!(last_base_128 + SCRATCH_FAST_SLOT_STRIDE <= u64::from(K_SCRATCH_CAP));
+        assert!(last_base_128 + SCRATCH_ITEM_MAX_REL <= total128);
+        let last_base_72 =
+            (scratch_pool_fast_slot_count(total72) as u64 - 1) * SCRATCH_FAST_SLOT_STRIDE;
+        assert!(last_base_72 + SCRATCH_FAST_SLOT_STRIDE <= u64::from(K_SCRATCH_CAP));
+        assert!(last_base_72 + SCRATCH_ITEM_MAX_REL <= total72);
+        assert_eq!(
+            SCRATCH_FAST_ZONE_BYTES,
+            SCRATCH_FAST_SLOT_STRIDE * SCRATCH_FAST_MAX_SLOTS as u64
+        );
+        assert!(SCRATCH_FAST_ZONE_BYTES <= u64::from(K_SCRATCH_CAP));
         // AS base 0 reserves K_SCRATCH_TOTAL, which fits the default 96 MiB pool.
         assert!(u64::from(mh_dxil::meta::K_SCRATCH_TOTAL) <= total96);
         assert_eq!(
@@ -3410,8 +3428,9 @@ mod tests {
     fn scratch_arena_48mib_bounds_and_extra_params_record() {
         let total = scratch_pool_total_bytes(96);
         let cap = u64::from(K_SCRATCH_CAP);
-        // Slot 11 BASE = 44 MiB + 4 MiB data ends exactly at K_SCRATCH_CAP.
-        let slot11_base = 11 * SCRATCH_FAST_SLOT_STRIDE;
+        // Logical 44 MiB window end: [44 MiB, 48 MiB) ends exactly at the arena.
+        let win = 4u64 << 20;
+        let slot11_base = 11 * win;
         assert_eq!(slot11_base, 44 << 20);
         let a = try_alloc_scratch_at_base(
             &[],
@@ -3519,8 +3538,9 @@ mod tests {
     #[test]
     fn fast_seq_allocator_empty_step_separation_and_window_exhaustion() {
         let total = scratch_pool_total_bytes(96);
-        let window_base = 3 * SCRATCH_FAST_SLOT_STRIDE;
-        let window_size = SCRATCH_FAST_SLOT_STRIDE;
+        const WIN: u64 = 4 << 20;
+        let window_base = 3 * WIN;
+        let window_size = WIN;
         let used_idx = 512u64 << 10;
         // Empty pending -> base == window_base directly.
         let first = try_alloc_scratch_fast_seq(
@@ -3641,7 +3661,7 @@ mod tests {
 
         // Window at 44 MiB: one 4 MiB item fits, any second one does not
         // (data arena ends at 48 MiB).
-        let last_win = 11 * SCRATCH_FAST_SLOT_STRIDE;
+        let last_win = 11 * WIN;
         let one = try_alloc_scratch_fast_seq(
             &[],
             11,
@@ -3676,8 +3696,9 @@ mod tests {
     #[test]
     fn fusion_batch_32_small_fast_items_pack_in_4mib_window_and_33rd_is_batch_full() {
         let total = scratch_pool_total_bytes(96);
-        let win_base = 2 * SCRATCH_FAST_SLOT_STRIDE;
-        let win_size = SCRATCH_FAST_SLOT_STRIDE;
+        const WIN: u64 = 4 << 20;
+        let win_base = 2 * WIN;
+        let win_size = WIN;
         let used_idx = 48u64 << 10; // ~47 KiB benchmark 9x9 item
         let step = (u64::from(K_DRAW_ARGS_REGION_BYTES) + SCRATCH_TRASH_WRITE_BYTES + 255) & !255;
         let mut pending: Vec<ScratchSlotAlloc> = Vec::with_capacity(SCRATCH_FUSION_BATCH_CAP as usize);
@@ -3725,8 +3746,9 @@ mod tests {
     #[test]
     fn fusion_batch_32_large_items_overflow_fast_window_to_fallback_without_clamped() {
         let total = scratch_pool_total_bytes(96);
+        const WIN: u64 = 4 << 20;
         let win_base = 0u64;
-        let win_size = SCRATCH_FAST_SLOT_STRIDE;
+        let win_size = WIN;
         let used_idx = 512u64 << 10;
         // Only 8 large items fit the 4 MiB window; the remaining 24 must route
         // to disjoint fallback/large bases in the 48 MiB data arena via the
@@ -3806,8 +3828,154 @@ mod tests {
     }
 
     #[test]
+    fn scratch_fast_slot_bitmap_alloc_free_runs_and_32_owners_no_overlap() {
+        let total = scratch_pool_total_bytes(96);
+        let slot_count = scratch_pool_fast_slot_count(total);
+        assert_eq!(slot_count, 749);
+        let mut words = [0u64; SCRATCH_FAST_BITMAP_WORDS];
+
+        // Run length formula: tiny items are 1 slot, large items span the
+        // contiguous coverage needed for their index data.
+        assert_eq!(scratch_slot_run_len(0), 1);
+        assert_eq!(scratch_slot_run_len(256), 1);
+        assert_eq!(scratch_slot_run_len(SCRATCH_FAST_SLOT_STRIDE), 1);
+        assert_eq!(scratch_slot_run_len(SCRATCH_FAST_SLOT_STRIDE + 1), 2);
+        let huge_used = 5u64 << 20;
+        let huge_run = scratch_slot_run_len(huge_used);
+        assert!(huge_run > 64, "5 MiB item must exceed a 4 MiB run: {huge_run}");
+        assert_eq!(huge_run, 80);
+
+        // >12 (32) concurrent owners: one slot each, no overlap.
+        let mut allocs: Vec<(u32, u32, ScratchSlotAlloc)> = Vec::new();
+        for i in 0..32u32 {
+            let run = scratch_slot_run_len(256);
+            let start = scratch_fast_bitmap_find_run(&words, slot_count, 0, run)
+                .expect("free slot for owner");
+            scratch_fast_bitmap_mark(&mut words, start, run);
+            assert!(scratch_fast_bitmap_is_set(&words, start));
+            let base = u64::from(start) * SCRATCH_FAST_SLOT_STRIDE;
+            let alloc = try_alloc_scratch_at_base(
+                &[],
+                &[],
+                start,
+                base,
+                total,
+                256,
+                256,
+                0,
+                true,
+                false,
+                0,
+            )
+            .expect("valid slot allocation");
+            assert_eq!(alloc.idx_lo, base);
+            assert_eq!(
+                alloc.extra_lo,
+                base + u64::from(K_DRAW_ARGS_OFFSET)
+            );
+            assert_eq!(
+                alloc.trash_lo,
+                base + u64::from(K_TRASH_OFFSET)
+            );
+            for (_, _, prev) in &allocs {
+                assert!(
+                    !alloc.conflicts_with(prev),
+                    "owner {i} overlaps a previous owner"
+                );
+            }
+            // Reserved data runs are pairwise disjoint too.
+            let run_lo = base;
+            let run_hi = run_lo + u64::from(run) * SCRATCH_FAST_SLOT_STRIDE;
+            for (_, _, prev) in &allocs {
+                let p_run_hi = prev.base_offset
+                    + u64::from(scratch_slot_run_len(256)) * SCRATCH_FAST_SLOT_STRIDE;
+                assert!(
+                    run_hi <= prev.base_offset || p_run_hi <= run_lo,
+                    "reserved slot runs overlap"
+                );
+            }
+            allocs.push((start, run, alloc));
+        }
+        assert_eq!(allocs.len(), 32);
+        assert_eq!(words[0] & 0xFFFF_FFFF, 0xFFFF_FFFF);
+
+        // Large run (>4 MiB => 80 slots) gets a contiguous run after owner 31.
+        let start_large = scratch_fast_bitmap_find_run(&words, slot_count, 0, huge_run)
+            .expect("contiguous large run");
+        assert_eq!(start_large, 32);
+        scratch_fast_bitmap_mark(&mut words, start_large, huge_run);
+        let base_large = u64::from(start_large) * SCRATCH_FAST_SLOT_STRIDE;
+        let large_alloc = try_alloc_scratch_at_base(
+            &[],
+            &[],
+            start_large,
+            base_large,
+            total,
+            huge_used,
+            huge_used,
+            0,
+            true,
+            true,
+            0,
+        )
+        .expect("large index-only run");
+        assert_eq!(large_alloc.idx_hi, base_large + huge_used);
+        for (_, _, prev) in &allocs {
+            assert!(!large_alloc.conflicts_with(prev));
+        }
+        for s in start_large..start_large + huge_run {
+            assert!(scratch_fast_bitmap_is_set(&words, s));
+        }
+        // Next free slot is right after the large run; need=3 also available.
+        assert_eq!(
+            scratch_fast_bitmap_find_run(&words, slot_count, 0, 1),
+            Some(start_large + huge_run)
+        );
+        assert_eq!(
+            scratch_fast_bitmap_find_run(&words, slot_count, 0, 3),
+            Some(start_large + huge_run)
+        );
+        // Too big for the remaining contiguous space is None.
+        let used_slots = 32 + huge_run;
+        assert_eq!(
+            scratch_fast_bitmap_find_run(&words, slot_count, 0, slot_count - used_slots + 1),
+            None
+        );
+
+        // Freeing a middle run makes the slot reusable and leaves neighbours set.
+        scratch_fast_bitmap_clear(&mut words, 7, 3);
+        assert!(!scratch_fast_bitmap_is_set(&words, 7));
+        assert!(!scratch_fast_bitmap_is_set(&words, 9));
+        assert!(scratch_fast_bitmap_is_set(&words, 10));
+        assert_eq!(
+            scratch_fast_bitmap_find_run(&words, slot_count, 0, 1),
+            Some(7)
+        );
+        assert_eq!(
+            scratch_fast_bitmap_find_run(&words, slot_count, 0, 3),
+            Some(7)
+        );
+        // Freeing the large run restores a contiguous run of 80 slots.
+        scratch_fast_bitmap_clear(&mut words, start_large, huge_run);
+        assert_eq!(
+            scratch_fast_bitmap_find_run(&words, slot_count, 0, huge_run),
+            Some(start_large)
+        );
+        // start_hint skips earlier free slots; out-of-range hint returns None.
+        assert_eq!(
+            scratch_fast_bitmap_find_run(&words, slot_count, 32, 1),
+            Some(32)
+        );
+        assert_eq!(
+            scratch_fast_bitmap_find_run(&words, slot_count, slot_count, 1),
+            None
+        );
+    }
+
+    #[test]
     fn full_fast_window_obstacle_routes_large_item_to_fallback_base() {
         let total = scratch_pool_total_bytes(96);
+        const WIN: u64 = 4 << 20;
         let win_base = 0u64;
         let probe = try_alloc_scratch_at_base(
             &[],
@@ -3815,7 +3983,7 @@ mod tests {
             0,
             win_base,
             total,
-            SCRATCH_FAST_SLOT_STRIDE,
+            WIN,
             0,
             0,
             true,
@@ -3847,7 +4015,7 @@ mod tests {
             0,
         )
         .expect("large item must find a fallback base outside the owned FAST window");
-        assert!(base >= SCRATCH_FAST_SLOT_STRIDE);
+        assert!(base >= WIN);
         assert!(base + used <= u64::from(K_SCRATCH_CAP));
         let alloc = make_scratch_alloc(
             1,
@@ -3987,18 +4155,128 @@ impl ScratchSlotAlloc {
 pub const SCRATCH_ITEM_MAX_REL: u64 =
     K_TRASH_OFFSET as u64 + K_TRASH_REGION_BYTES as u64;
 
-/// Fast / compacted scratch base-offset zone: 12 slots of 4 MiB
-/// (`[0, 48 MiB) == [0, K_SCRATCH_CAP)`).
-pub const SCRATCH_FAST_SLOT_STRIDE: u64 = 4 << 20;
-pub const SCRATCH_FAST_SLOTS: u32 = 12;
-pub const SCRATCH_FAST_ZONE_BYTES: u64 = SCRATCH_FAST_SLOT_STRIDE * SCRATCH_FAST_SLOTS as u64;
+/// Compact FAST slot stride: the data footprint of one slot plus the
+/// draw-args region and a 256-byte guard.
+///
+/// `K_DRAW_ARGS_REGION_BYTES` (64 KiB) + 256 = 65_792. Consecutive slot extra
+/// regions `[base+K_DRAW_ARGS_OFFSET, +64 KiB)` and trash sandboxes
+/// `[base+K_TRASH_OFFSET, +16)` are strictly disjoint (each slot reserves
+/// `STRIDE` bytes above its base, and the trash region starts exactly at
+/// `extra_hi` with 256 bytes of guard before the next slot's extra).
+pub const SCRATCH_FAST_SLOT_STRIDE: u64 = K_DRAW_ARGS_REGION_BYTES as u64 + 256;
+/// Maximum number of FAST slots representable in `[0, K_SCRATCH_CAP)`:
+/// `floor(K_SCRATCH_CAP / STRIDE)` = 765 at 48 MiB data arena.
+pub const SCRATCH_FAST_MAX_SLOTS: u32 =
+    (K_SCRATCH_CAP as u64 / SCRATCH_FAST_SLOT_STRIDE) as u32;
+/// Fixed bitmap size in `u64` words covering [`SCRATCH_FAST_MAX_SLOTS`] slots
+/// (12 words = 768 bits; >= 765).
+pub const SCRATCH_FAST_BITMAP_WORDS: usize =
+    (SCRATCH_FAST_MAX_SLOTS as usize).div_ceil(64);
+/// Bytes covered by the maximum slot count (<= `K_SCRATCH_CAP`).
+pub const SCRATCH_FAST_ZONE_BYTES: u64 =
+    SCRATCH_FAST_SLOT_STRIDE * SCRATCH_FAST_MAX_SLOTS as u64;
 
 /// Maximum number of deferred fusion items collected in one batch. This is
 /// the v0.10.8 batch admission cap (32) and is intentionally independent from
-/// the physical FAST slot count (12): multiple small FAST items pack
-/// sequentially inside a single owned 4 MiB window; once a window fills, the
-/// extra items route to fallback/large bases instead of truncating.
+/// the physical FAST slot count (up to 765): each FAST item reserves a
+/// contiguous run of compact slots from the device bitmap; once the fusion
+/// batch is full the caller flushes and retries.
 pub const SCRATCH_FUSION_BATCH_CAP: u32 = 32;
+
+/// Number of contiguous compact FAST slots required to cover an index-only
+/// item of `used_idx_bytes` bytes: `max(1, ceil(max(used_idx,256)/STRIDE))`.
+#[inline]
+pub fn scratch_slot_run_len(used_idx_bytes: u64) -> u32 {
+    let eff = used_idx_bytes.max(256);
+    if SCRATCH_FAST_SLOT_STRIDE == 0 {
+        return 1;
+    }
+    eff.div_ceil(SCRATCH_FAST_SLOT_STRIDE).max(1) as u32
+}
+
+/// Finds the first run of `need` consecutive free slots at or after
+/// `start_hint` in a fixed bitmap. `need == 1` (the common FAST draw case) is
+/// a tight word/bit scan; larger runs are a bounded bit scan (<= 765 bits).
+/// No heap allocation.
+pub fn scratch_fast_bitmap_find_run(
+    words: &[u64],
+    slot_count: u32,
+    start_hint: u32,
+    need: u32,
+) -> Option<u32> {
+    if need == 0 || slot_count == 0 || need > slot_count {
+        return None;
+    }
+    let limit = (slot_count as usize).min(words.len().saturating_mul(64));
+    let start = start_hint as usize;
+    if start >= limit {
+        return None;
+    }
+    if need == 1 {
+        let mut bit = start;
+        while bit < limit {
+            let wi = bit / 64;
+            let off = bit % 64;
+            let mut free = (!words[wi]) >> off;
+            let remaining = limit - bit;
+            if remaining < 64 {
+                free &= (1u64 << remaining) - 1;
+            }
+            if free != 0 {
+                return Some((bit + free.trailing_zeros() as usize) as u32);
+            }
+            bit = (wi + 1) * 64;
+        }
+        return None;
+    }
+    let mut run_start = 0usize;
+    let mut run_len = 0u32;
+    for bit in start..limit {
+        let used = ((words[bit / 64] >> (bit % 64)) & 1) != 0;
+        if !used {
+            if run_len == 0 {
+                run_start = bit;
+            }
+            run_len += 1;
+            if run_len >= need {
+                return Some(run_start as u32);
+            }
+        } else {
+            run_len = 0;
+        }
+    }
+    None
+}
+
+/// Marks slots `[start, start+len)` allocated in the fixed bitmap.
+#[inline]
+pub fn scratch_fast_bitmap_mark(words: &mut [u64], start: u32, len: u32) {
+    let end = start.saturating_add(len);
+    for bit in start..end {
+        if let Some(w) = words.get_mut((bit / 64) as usize) {
+            *w |= 1u64 << (bit % 64);
+        }
+    }
+}
+
+/// Clears slots `[start, start+len)` in the fixed bitmap.
+#[inline]
+pub fn scratch_fast_bitmap_clear(words: &mut [u64], start: u32, len: u32) {
+    let end = start.saturating_add(len);
+    for bit in start..end {
+        if let Some(w) = words.get_mut((bit / 64) as usize) {
+            *w &= !(1u64 << (bit % 64));
+        }
+    }
+}
+
+/// Returns true when `slot` is marked allocated in the bitmap.
+#[inline]
+pub fn scratch_fast_bitmap_is_set(words: &[u64], slot: u32) -> bool {
+    words
+        .get((slot / 64) as usize)
+        .is_some_and(|w| ((w >> (slot % 64)) & 1) != 0)
+}
 
 // ---------------------------------------------------------------------------
 // Scratch pool sizing (`MESH_HYBRID_SCRATCH_MB`)
@@ -4098,9 +4376,10 @@ pub const fn scratch_pool_base_max(total_scratch_bytes: u64) -> u64 {
     total_scratch_bytes.saturating_sub(SCRATCH_ITEM_MAX_REL)
 }
 
-/// Number of usable 4 MiB FAST slots for a scratch pool total: each slot base
-/// `slot * STRIDE` must satisfy `base + STRIDE <= K_SCRATCH_CAP` and
-/// `base <= base_max`.
+/// Number of usable compact FAST slots for a scratch pool total: each slot
+/// base `slot * STRIDE` must satisfy `base + STRIDE <= K_SCRATCH_CAP` and
+/// `base + SCRATCH_ITEM_MAX_REL <= total_scratch_bytes` (i.e.
+/// `base <= base_max`). Returns 749 at 96 MiB, 765 (cap) at >= 128 MiB.
 pub fn scratch_pool_fast_slot_count(total_scratch_bytes: u64) -> u32 {
     if total_scratch_bytes < SCRATCH_ITEM_MAX_REL || SCRATCH_FAST_SLOT_STRIDE == 0 {
         return 0;
@@ -4108,7 +4387,9 @@ pub fn scratch_pool_fast_slot_count(total_scratch_bytes: u64) -> u32 {
     let base_max = scratch_pool_base_max(total_scratch_bytes);
     let by_base_max = base_max / SCRATCH_FAST_SLOT_STRIDE + 1;
     let by_arena = u64::from(K_SCRATCH_CAP) / SCRATCH_FAST_SLOT_STRIDE;
-    let n = by_base_max.min(by_arena).min(u64::from(SCRATCH_FAST_SLOTS));
+    let n = by_base_max
+        .min(by_arena)
+        .min(u64::from(SCRATCH_FAST_MAX_SLOTS));
     n as u32
 }
 

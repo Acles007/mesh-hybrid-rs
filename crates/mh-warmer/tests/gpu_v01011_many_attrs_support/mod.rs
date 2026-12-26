@@ -58,9 +58,18 @@ fn run_mode(
     }
     let ranges = mh_emu::debug_scratch_ranges(env.dev.as_ptr() as *mut c_void);
     if expect_fast_owner {
+        // v0.10.13 compact slot geometry: FAST items (single or multi-slot
+        // runs, kind 0 or 1) always reserve the full 64 KiB draw-args region
+        // relative to their base; legacy FALLBACK owners reserve only 20 B.
+        let extra_lo_delta = u64::from(mh_dxil::meta::K_DRAW_ARGS_OFFSET);
+        let extra_len = u64::from(mh_dxil::meta::K_DRAW_ARGS_REGION_BYTES);
         assert!(
-            ranges.iter().any(|r| r.kind == 0 && r.base < 48 << 20),
-            "{label}: expected FAST scratch owners, got {ranges:#?}"
+            ranges.iter().any(|r| {
+                r.base < 48 << 20
+                    && r.lo == r.base + extra_lo_delta
+                    && r.hi - r.lo == extra_len
+            }),
+            "{label}: expected FAST slot-run owners, got {ranges:#?}"
         );
     } else {
         assert!(
