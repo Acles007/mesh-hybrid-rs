@@ -7,7 +7,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use mh_abi::mix64;
 use mh_d3d12_raw::vtables::{ID3D12PipelineState, ID3D12Resource, ID3D12RootSignature};
@@ -32,6 +32,20 @@ const MIN_ENTRY_BYTES: u64 = 256;
 /// Maximum number of tracked buffers before the global invalidation bus
 /// clears its map and switches to conservative fail-safe (`overflow`).
 const MAX_TRACKED_BUFFERS: usize = 16384;
+
+/// Maximum unique (uncached) MS DXIL topology analyses allowed while the device
+/// `TopoCacheStore` has produced zero hits (low-hit adaptive bypass). Once the
+/// budget is reached new `ms_hash64` values are treated as ineligible (fallback
+/// FAST) except for one probe per [`TOPO_LOW_HIT_REPROBE_INTERVAL`] eligible
+/// direct-route dispatches. Any real cache hit resets the low-hit state.
+pub const TOPO_LOW_HIT_ANALYSIS_BUDGET: u64 = 64;
+/// Eligible direct-route dispatches between probe analyses once the low-hit
+/// analysis budget has been exhausted.
+pub const TOPO_LOW_HIT_REPROBE_INTERVAL: u64 = 1024;
+/// Consecutive all-miss TopologyCache dispatches on one command list before
+/// the command list bypasses the entire TopologyCache route until reset or a
+/// hit (`ClState::topo_auto_bypass`).
+pub const TOPO_CL_MISS_BYPASS_THRESHOLD: u32 = 4;
 
 /// `D3D12_ROOT_PARAMETER_TYPE_*` constants used when mapping `(space, reg)` to root indices.
 const RP_TABLE: u32 = 0;
@@ -91,6 +105,95 @@ pub fn topo_cache_budget_bytes() -> u64 {
             .map(|mb| mb << 20)
             .unwrap_or(DEFAULT_TOPO_CACHE_BYTES)
     })
+}
+
+// ---------------------------------------------------------------------------
+// Global MS DXBC pool + static-topology analysis cache (per unique ms_hash64)
+// ---------------------------------------------------------------------------
+
+/// One shared copy of the raw MS DXBC per unique `ms_hash64` so thousands of
+/// `EmuPso` instances sharing a shader never duplicate the bytecode.
+fn ms_dxbc_pool() -> &'static Mutex<HashMap<u64, Arc<[u8]>>> {
+    static POOL: OnceLock<Mutex<HashMap<u64, Arc<[u8]>>>> = OnceLock::new();
+    POOL.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+type TopoAnalysisMap = Mutex<HashMap<u64, Option<mh_dxil::StaticTopologyInfo>>>;
+
+/// Cached result of `analyze_static_topology_eligibility_from_dxbc` per unique
+/// `ms_hash64`. `None` caches parse errors as ineligible so a broken shader is
+/// never re-analyzed either.
+fn topo_analysis_map() -> &'static TopoAnalysisMap {
+    static CACHE: OnceLock<TopoAnalysisMap> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+static TOPO_ANALYSIS_CALLS: AtomicU64 = AtomicU64::new(0);
+
+/// Number of real MS DXIL topology analyses executed in this process
+/// (diagnostic/test counter; cache hits do not increment it).
+pub fn debug_topo_analysis_calls() -> u64 {
+    TOPO_ANALYSIS_CALLS.load(Ordering::Acquire)
+}
+
+/// Resets the MS topology analysis call counter (tests).
+pub fn debug_reset_topo_analysis_stats() {
+    TOPO_ANALYSIS_CALLS.store(0, Ordering::Release);
+}
+
+/// Number of unique MS bytecodes retained in the global pool (tests/diagnostics).
+pub fn debug_topo_ms_pool_len() -> usize {
+    ms_dxbc_pool().lock().map(|m| m.len()).unwrap_or(0)
+}
+
+/// Registers the raw MS DXBC for `ms_hash64` in the process-wide pool. Only
+/// the first registration for a hash copies the bytes.
+pub fn register_ms_dxbc_for_topo(ms_hash64: u64, ms_bytes: &[u8]) {
+    if ms_hash64 == 0 || ms_bytes.is_empty() {
+        return;
+    }
+    if let Ok(mut pool) = ms_dxbc_pool().lock() {
+        pool.entry(ms_hash64)
+            .or_insert_with(|| Arc::<[u8]>::from(ms_bytes));
+    }
+}
+
+/// Whether the topology analysis result for `ms_hash64` is already cached.
+pub fn topo_analysis_is_cached(ms_hash64: u64) -> bool {
+    topo_analysis_map()
+        .lock()
+        .map(|m| m.contains_key(&ms_hash64))
+        .unwrap_or(false)
+}
+
+/// Returns `(StaticTopologyInfo or None when ineligible/error, performed)`.
+/// The DXIL analysis runs at most once per unique `ms_hash64` per process;
+/// `performed` is `true` only when the analysis actually executed (cache miss).
+/// Returns `(None, false)` when no DXBC bytes were registered for the hash.
+pub fn analyze_ms_topo_for_hash(
+    ms_hash64: u64,
+) -> (Option<mh_dxil::StaticTopologyInfo>, bool) {
+    let bytes: Arc<[u8]> = {
+        let Ok(pool) = ms_dxbc_pool().lock() else {
+            return (None, false);
+        };
+        match pool.get(&ms_hash64) {
+            Some(b) => Arc::clone(b),
+            None => return (None, false),
+        }
+    };
+    let Ok(mut cache) = topo_analysis_map().lock() else {
+        TOPO_ANALYSIS_CALLS.fetch_add(1, Ordering::Relaxed);
+        let info = mh_dxil::analyze_static_topology_eligibility_from_dxbc(&bytes).ok();
+        return (info, true);
+    };
+    if let Some(cached) = cache.get(&ms_hash64) {
+        return (cached.clone(), false);
+    }
+    TOPO_ANALYSIS_CALLS.fetch_add(1, Ordering::Relaxed);
+    let info = mh_dxil::analyze_static_topology_eligibility_from_dxbc(&bytes).ok();
+    cache.insert(ms_hash64, info.clone());
+    (info, true)
 }
 
 // ---------------------------------------------------------------------------
@@ -314,23 +417,57 @@ static GLOBAL_DESC_GEN: AtomicU64 = AtomicU64::new(0);
 static GLOBAL_TABLE_BUF_GEN: AtomicU64 = AtomicU64::new(0);
 static GLOBAL_PENDING_SEQ: AtomicU64 = AtomicU64::new(0);
 
+/// Number of pending-range / pending-PSO pushes enqueued on the global
+/// invalidation queue (diagnostic: table-only loads must keep this at 0).
+static TOPO_INV_QUEUE_PUSHES: AtomicU64 = AtomicU64::new(0);
+
+/// Number of invalidation queue push operations performed (tests/diagnostics).
+pub fn debug_topo_inv_queue_pushes() -> u64 {
+    TOPO_INV_QUEUE_PUSHES.load(Ordering::Relaxed)
+}
+
+#[inline]
+fn note_inv_queue_push() {
+    TOPO_INV_QUEUE_PUSHES.fetch_add(1, Ordering::Relaxed);
+}
+
 /// Union count of active (cacheable) `TopoCacheStore` entries across all
 /// devices. Maintained on every active-entry insert/removal; used as a cheap
-/// gate so mutation/descriptor hooks can skip queueing/work when no cached
-/// entry can possibly be invalidated. Conservative: a count > 0 only costs the
-/// existing path, never correctness.
+/// gate so mutation hooks can skip lock/queue work when nothing can be
+/// invalidated. Conservative: a count > 0 only costs a path, never correctness.
 static ACTIVE_TOPO_ENTRIES: AtomicU64 = AtomicU64::new(0);
+
+/// Subset of [`ACTIVE_TOPO_ENTRIES`] that actually requires targeted VA
+/// invalidation (`!has_table_dep && !tracked_vas.is_empty()`). Table-dependent
+/// entries are invalidated cheaply via generation checks (`created_desc_gen` /
+/// `created_table_buf_gen`), so hooks only need the global queue lock when
+/// this counter is non-zero.
+static ACTIVE_TOPO_DIRECT_ENTRIES: AtomicU64 = AtomicU64::new(0);
 
 #[inline]
 fn active_topology_entries() -> u64 {
     ACTIVE_TOPO_ENTRIES.load(Ordering::Acquire)
 }
 
-/// True when mutation/descriptor hooks must do invalidation work (any active
-/// cached entry exists anywhere). Kept pure for unit tests.
 #[inline]
-fn invalidation_hook_needed(active_entries: u64) -> bool {
-    active_entries > 0
+fn active_topology_direct_entries() -> u64 {
+    ACTIVE_TOPO_DIRECT_ENTRIES.load(Ordering::Acquire)
+}
+
+/// True when an entry needs targeted VA invalidation (no table generation
+/// coordination and at least one topology-dependent tracked VA).
+#[inline]
+fn entry_is_direct(has_table_dep: bool, tracked_vas: &[u64]) -> bool {
+    !has_table_dep && !tracked_vas.is_empty()
+}
+
+#[inline]
+fn atomic_saturating_sub(counter: &AtomicU64, n: u64) {
+    if n != 0 {
+        let _ = counter.try_update(Ordering::AcqRel, Ordering::Acquire, |v| {
+            Some(v.saturating_sub(n))
+        });
+    }
 }
 
 #[inline]
@@ -342,16 +479,46 @@ fn active_topology_entries_add(n: u64) {
 
 #[inline]
 fn active_topology_entries_sub(n: u64) {
+    atomic_saturating_sub(&ACTIVE_TOPO_ENTRIES, n);
+}
+
+#[inline]
+fn active_topology_direct_entries_add(n: u64) {
     if n != 0 {
-        let _ = ACTIVE_TOPO_ENTRIES.try_update(Ordering::AcqRel, Ordering::Acquire, |v| {
-            Some(v.saturating_sub(n))
-        });
+        ACTIVE_TOPO_DIRECT_ENTRIES.fetch_add(n, Ordering::Release);
+    }
+}
+
+#[inline]
+fn active_topology_direct_entries_sub(n: u64) {
+    atomic_saturating_sub(&ACTIVE_TOPO_DIRECT_ENTRIES, n);
+}
+
+/// Adds/removes one active entry (and the direct subset when applicable).
+#[inline]
+fn active_topology_entry_add(direct: bool) {
+    active_topology_entries_add(1);
+    if direct {
+        active_topology_direct_entries_add(1);
+    }
+}
+
+#[inline]
+fn active_topology_entry_sub(direct: bool) {
+    active_topology_entries_sub(1);
+    if direct {
+        active_topology_direct_entries_sub(1);
     }
 }
 
 /// Diagnostic counter of currently active entries (tests/diagnostics).
 pub fn debug_topo_active_entries() -> u64 {
     active_topology_entries()
+}
+
+/// Diagnostic counter of currently active direct-VA entries (tests/diagnostics).
+pub fn debug_topo_active_direct_entries() -> u64 {
+    active_topology_direct_entries()
 }
 
 /// Bumps every global invalidation generation. Used by `GLOBAL` barriers
@@ -398,11 +565,12 @@ pub fn register_tracked_buffer(res_ptr: usize, gpu_va: u64, size_bytes: u64, is_
         .insert(gpu_va, (size_bytes, res_ptr, is_upload_heap));
 }
 
-/// Removes a tracked buffer; when the topology cache is enabled and any active
-/// entry exists, queues its VA range as pending invalidation and bumps the
-/// relevant generations.
+/// Removes a tracked buffer; when the topology cache is enabled, bumps the
+/// table-buffer generation (cheap atomic, invalidates table-dependent entries)
+/// and only queues the VA range / bumps `GLOBAL_PENDING_SEQ` when some active
+/// direct entry actually needs targeted invalidation.
 pub fn unregister_tracked_buffer(res_ptr: usize) {
-    if res_ptr == 0 {
+    if !topo_cache_enabled() || res_ptr == 0 {
         return;
     }
     let Ok(mut q_guard) = inv_queue().lock() else {
@@ -412,19 +580,20 @@ pub fn unregister_tracked_buffer(res_ptr: usize) {
     let Some(&(gpu_va, size_bytes, _)) = q.buffers.get(&res_ptr) else {
         return;
     };
-    if topo_cache_enabled() && invalidation_hook_needed(active_topology_entries()) {
-        if gpu_va != 0 && size_bytes != 0 {
-            q.pending_ranges.push((gpu_va, size_bytes));
-        }
-        GLOBAL_TABLE_BUF_GEN.fetch_add(1, Ordering::Release);
-        GLOBAL_PENDING_SEQ.fetch_add(1, Ordering::Release);
-    }
     q.buffers.remove(&res_ptr);
     if q.va_index
         .get(&gpu_va)
         .is_some_and(|&(_, rp, _)| rp == res_ptr)
     {
         q.va_index.remove(&gpu_va);
+    }
+    GLOBAL_TABLE_BUF_GEN.fetch_add(1, Ordering::Release);
+    if active_topology_direct_entries() != 0 {
+        if gpu_va != 0 && size_bytes != 0 {
+            q.pending_ranges.push((gpu_va, size_bytes));
+            note_inv_queue_push();
+        }
+        GLOBAL_PENDING_SEQ.fetch_add(1, Ordering::Release);
     }
 }
 
@@ -451,24 +620,32 @@ pub fn is_upload_heap_va(va: u64) -> bool {
 /// (via `CopyBufferRegion`, `CopyResource`, UAV barrier, legacy transition from
 /// `UNORDERED_ACCESS`/`COPY_DEST`, or an Enhanced Barrier).
 ///
-/// - `res_ptr == 0` (Enhanced Barrier `D3D12_BARRIER_TYPE_GLOBAL` with
-///   write/UAV access): bumps `GLOBAL_ALL_GEN`, `GLOBAL_TABLE_BUF_GEN` and
-///   `GLOBAL_PENDING_SEQ`, invalidating every cached entry on next sync.
-/// - `res_ptr != 0` (including `D3D12_BARRIER_TYPE_BUFFER`): queues the tracked
-///   buffer's full GPU VA range `(gpu_va, size)` for `invalidate_va_range`
-///   (buffer-barrier subranges are conservatively widened to the whole
-///   resource) and bumps `GLOBAL_TABLE_BUF_GEN` + `GLOBAL_PENDING_SEQ`.
-///   Untracked resources conservatively bump `GLOBAL_TABLE_BUF_GEN`.
+/// Always bumps `GLOBAL_TABLE_BUF_GEN` when the cache is enabled (lock-free):
+/// table-dependent entries are invalidated by generation mismatch even when no
+/// hook queue work is needed, and concurrent inserts that snapshotted before
+/// this bump are rejected on post-insert validation.
 ///
-/// Fast path: when no active topology-cache entry exists anywhere, there is
-/// nothing to invalidate and new entries snapshot current generations, so the
-/// hook returns immediately without locks or atomic bumps.
+/// - `res_ptr == 0` (Enhanced Barrier `D3D12_BARRIER_TYPE_GLOBAL` with
+///   write/UAV access): also bumps `GLOBAL_ALL_GEN` (no queue lock/push;
+///   invalidates every cached entry on next sync).
+/// - `res_ptr != 0` (including `D3D12_BARRIER_TYPE_BUFFER`): only when an active
+///   direct-VA entry exists (`ACTIVE_TOPO_DIRECT_ENTRIES > 0`) takes the queue
+///   lock to queue the tracked buffer's full GPU VA range `(gpu_va, size)` for
+///   `invalidate_va_range` and bump `GLOBAL_PENDING_SEQ`. Lock poisoning falls
+///   back to bumping `GLOBAL_ALL_GEN`.
+///
+/// Fast paths: table-only entries cost two lock-free atomics; zero direct
+/// entries never touch `inv_queue`.
 pub fn notify_resource_mutated(res_ptr: usize) {
-    if !topo_cache_enabled() || !invalidation_hook_needed(active_topology_entries()) {
+    if !topo_cache_enabled() {
         return;
     }
+    GLOBAL_TABLE_BUF_GEN.fetch_add(1, Ordering::Release);
     if res_ptr == 0 {
-        bump_global_all_invalidation();
+        GLOBAL_ALL_GEN.fetch_add(1, Ordering::Release);
+        return;
+    }
+    if active_topology_direct_entries() == 0 {
         return;
     }
     match inv_queue().lock() {
@@ -476,28 +653,26 @@ pub fn notify_resource_mutated(res_ptr: usize) {
             if let Some(&(va, size, _)) = q.buffers.get(&res_ptr) {
                 if va != 0 && size != 0 {
                     q.pending_ranges.push((va, size));
+                    note_inv_queue_push();
                 }
-                GLOBAL_TABLE_BUF_GEN.fetch_add(1, Ordering::Release);
                 GLOBAL_PENDING_SEQ.fetch_add(1, Ordering::Release);
-            } else {
-                // Unknown resource mutated (e.g. created before tracking): conservatively
-                // bump table_buf_gen so table-backed entries refresh without hurting direct SRV caches.
-                GLOBAL_TABLE_BUF_GEN.fetch_add(1, Ordering::Release);
             }
+            // Unknown resource: `GLOBAL_TABLE_BUF_GEN` was already bumped above.
         }
         Err(_) => {
             // Lock poisoned: cannot resolve the tracked VA range; fail safe by
             // invalidating everything instead of returning with stale entries.
-            bump_global_all_invalidation();
+            GLOBAL_ALL_GEN.fetch_add(1, Ordering::Release);
         }
     }
 }
 
-/// Notifies the topology cache that a shader resource / UAV descriptor was created or updated.
-/// Fast path: no active entry exists -> nothing to invalidate (new entries
-/// snapshot the current descriptor generation), so skip the atomic bump.
+/// Notifies the topology cache that a shader resource / UAV descriptor was
+/// created or updated. Always bumps `GLOBAL_DESC_GEN` when enabled (lock-free);
+/// table-dependent entries check it cheaply on lookup/sync and concurrent
+/// inserts validate their snapshot after insertion.
 pub fn notify_descriptor_mutated() {
-    if !topo_cache_enabled() || !invalidation_hook_needed(active_topology_entries()) {
+    if !topo_cache_enabled() {
         return;
     }
     GLOBAL_DESC_GEN.fetch_add(1, Ordering::Release);
@@ -505,11 +680,12 @@ pub fn notify_descriptor_mutated() {
 
 /// Notifies the topology cache that a PSO key was released/unregistered.
 pub fn notify_pso_released(pso_key: u64) {
-    if pso_key == 0 || !topo_cache_enabled() {
+    if pso_key == 0 || !topo_cache_enabled() || active_topology_entries() == 0 {
         return;
     }
     if let Ok(mut q) = inv_queue().lock() {
         q.pending_psos.push(pso_key);
+        note_inv_queue_push();
         GLOBAL_PENDING_SEQ.fetch_add(1, Ordering::Release);
     }
 }
@@ -736,8 +912,10 @@ impl TopoDynamicDetector {
         self.states.remove(&pso_key);
     }
 
-    /// Records an all-miss dispatch with signature `sig`.
-    fn record_all_miss(&mut self, pso_key: u64, sig: TopoDynamicSig) {
+    /// Records an all-miss dispatch with signature `sig`. Returns `true` when
+    /// the PSO just entered (or re-armed) the skip cooldown, so the caller can
+    /// retire its now-useless active entries.
+    fn record_all_miss(&mut self, pso_key: u64, sig: TopoDynamicSig) -> bool {
         if !self.states.contains_key(&pso_key) && self.states.len() >= TOPO_DYNAMIC_MAX_PSOS {
             self.states.clear();
         }
@@ -749,7 +927,7 @@ impl TopoDynamicDetector {
             st.varying_miss_streak = 0;
             st.same_miss_streak = 1;
             st.last_sig = Some(sig);
-            return;
+            return true;
         }
         match st.last_sig {
             Some(prev) if prev == sig => {
@@ -773,7 +951,9 @@ impl TopoDynamicDetector {
             st.same_miss_streak = 0;
             st.skip_remaining = TOPO_DYNAMIC_SKIP_COOLDOWN;
             st.probing = false;
+            return true;
         }
+        false
     }
 
     fn clear_pso(&mut self, pso_key: u64) {
@@ -790,6 +970,7 @@ impl TopoDynamicDetector {
 }
 
 static TOPO_DYNAMIC_SKIPS: AtomicU64 = AtomicU64::new(0);
+static TOPO_CL_BYPASS_SKIPS: AtomicU64 = AtomicU64::new(0);
 
 /// Number of dispatches that bypassed TopologyCache because the dynamic-mesh
 /// detector classified their PSO as dynamic (diagnostic/test counter).
@@ -797,15 +978,28 @@ pub fn debug_topo_dynamic_skips() -> u64 {
     TOPO_DYNAMIC_SKIPS.load(Ordering::Relaxed)
 }
 
+/// Number of dispatches skipped by the per-command-list miss-streak bypass.
+pub fn debug_topo_cl_bypass_skips() -> u64 {
+    TOPO_CL_BYPASS_SKIPS.load(Ordering::Relaxed)
+}
+
 /// Resets TopologyCache dynamic-detector diagnostic counters (tests).
 pub fn debug_reset_topo_dynamic_stats() {
     TOPO_DYNAMIC_SKIPS.store(0, Ordering::Relaxed);
+    TOPO_CL_BYPASS_SKIPS.store(0, Ordering::Relaxed);
+    TOPO_INV_QUEUE_PUSHES.store(0, Ordering::Relaxed);
 }
 
 /// Records one dispatch skipped by the dynamic detector.
 #[inline]
 pub fn note_topo_dynamic_skip() {
     TOPO_DYNAMIC_SKIPS.fetch_add(1, Ordering::Relaxed);
+}
+
+/// Records one dispatch skipped by the per-command-list miss-streak bypass.
+#[inline]
+pub fn note_topo_cl_bypass_skip() {
+    TOPO_CL_BYPASS_SKIPS.fetch_add(1, Ordering::Relaxed);
 }
 
 // ---------------------------------------------------------------------------
@@ -863,6 +1057,11 @@ pub struct TopoCacheStore<V> {
     tick: u64,
     seen_all_gen: u64,
     seen_pending_seq: u64,
+    /// Last descriptor/table-buffer generations observed by
+    /// `sync_global_invalidations` (lets it proactively retire stale
+    /// table-dependent entries without rescanning on unchanged generations).
+    seen_desc_gen: u64,
+    seen_table_buf_gen: u64,
     pub hits: u64,
     pub misses: u64,
     pub evictions: u64,
@@ -875,6 +1074,10 @@ pub struct TopoCacheStore<V> {
     last_lookup_invalidated_table: bool,
     /// Dynamic-mesh detector state (bounded, per-device through this store).
     topo_dynamic: TopoDynamicDetector,
+    /// Low-hit adaptive analysis state: unique new MS analyses performed while
+    /// `hits == 0` and eligible direct-route dispatches since the last probe.
+    low_hit_new_analyses: u64,
+    low_hit_probe_dispatches: u64,
 }
 
 impl<V> TopoCacheStore<V> {
@@ -890,6 +1093,8 @@ impl<V> TopoCacheStore<V> {
             tick: 0,
             seen_all_gen: GLOBAL_ALL_GEN.load(Ordering::Acquire),
             seen_pending_seq: GLOBAL_PENDING_SEQ.load(Ordering::Acquire),
+            seen_desc_gen: GLOBAL_DESC_GEN.load(Ordering::Acquire),
+            seen_table_buf_gen: GLOBAL_TABLE_BUF_GEN.load(Ordering::Acquire),
             hits: 0,
             misses: 0,
             evictions: 0,
@@ -897,6 +1102,8 @@ impl<V> TopoCacheStore<V> {
             stale_table_misses: 0,
             last_lookup_invalidated_table: false,
             topo_dynamic: TopoDynamicDetector::default(),
+            low_hit_new_analyses: 0,
+            low_hit_probe_dispatches: 0,
         }
     }
 
@@ -1009,7 +1216,7 @@ impl<V> TopoCacheStore<V> {
         let Some(ev) = self.entries.remove(&key) else {
             return false;
         };
-        active_topology_entries_sub(1);
+        active_topology_entry_sub(entry_is_direct(ev.has_table_dep, &ev.tracked_vas));
         self.active_bytes = self.active_bytes.saturating_sub(ev.byte_size);
         self.invalidations += 1;
         self.retire_value(
@@ -1105,7 +1312,7 @@ impl<V> TopoCacheStore<V> {
 
     fn remove_active_to_pending(&mut self, key: &TopologyCacheKey) -> bool {
         if let Some(ev) = self.entries.remove(key) {
-            active_topology_entries_sub(1);
+            active_topology_entry_sub(entry_is_direct(ev.has_table_dep, &ev.tracked_vas));
             self.active_bytes = self.active_bytes.saturating_sub(ev.byte_size);
             self.retire_value(
                 ev.id,
@@ -1169,9 +1376,78 @@ impl<V> TopoCacheStore<V> {
         self.topo_dynamic.record_hit(pso_key);
     }
 
-    /// Dynamic-mesh detector: observes an all-miss dispatch signature.
+    /// Dynamic-mesh detector: observes an all-miss dispatch signature. When the
+    /// PSO enters (or re-arms) the skip cooldown its active entries are retired
+    /// proactively so no useless table/direct entries remain active.
     pub fn topo_dynamic_record_all_miss(&mut self, pso_key: u64, sig: TopoDynamicSig) {
-        self.topo_dynamic.record_all_miss(pso_key, sig);
+        if self.topo_dynamic.record_all_miss(pso_key, sig) {
+            let _ = self.retire_active_for_pso(pso_key);
+        }
+    }
+
+    /// Proactively retires all active entries belonging to `pso_key` (moves
+    /// them to pending release, updating active/direct counters and
+    /// invalidations). Does not touch the dynamic detector state.
+    pub fn retire_active_for_pso(&mut self, pso_key: u64) -> u64 {
+        let keys: Vec<TopologyCacheKey> = self
+            .entries
+            .iter()
+            .filter(|(k, _)| k.pso_key == pso_key)
+            .map(|(k, _)| *k)
+            .collect();
+        let mut count = 0u64;
+        for k in keys {
+            if self.remove_active_to_pending(&k) {
+                count += 1;
+            }
+        }
+        if count != 0 {
+            self.invalidations += count;
+        }
+        count
+    }
+
+    /// Low-hit adaptive analysis gate: returns `true` when a new (uncached) MS
+    /// topology analysis may run. While `hits == 0` and the unique-analysis
+    /// budget is reached, only one probe dispatch per
+    /// [`TOPO_LOW_HIT_REPROBE_INTERVAL`] is allowed. A cached analysis
+    /// (`analysis_cached == true`) or any real hit is always allowed.
+    pub fn low_hit_new_analysis_allowed(&mut self, analysis_cached: bool) -> bool {
+        if analysis_cached || self.hits != 0 {
+            return true;
+        }
+        if self.low_hit_new_analyses < TOPO_LOW_HIT_ANALYSIS_BUDGET {
+            return true;
+        }
+        self.low_hit_probe_tick()
+    }
+
+    /// Gate for a dispatch whose PSO was previously suppressed by the low-hit
+    /// policy: ticks the probe interval and returns `true` when a probe may
+    /// analyze/retry (or immediately after any hit reset the low-hit state).
+    pub fn low_hit_probe_dispatch(&mut self) -> bool {
+        if self.hits != 0 {
+            return true;
+        }
+        self.low_hit_probe_tick()
+    }
+
+    fn low_hit_probe_tick(&mut self) -> bool {
+        self.low_hit_probe_dispatches = self.low_hit_probe_dispatches.saturating_add(1);
+        if self.low_hit_probe_dispatches >= TOPO_LOW_HIT_REPROBE_INTERVAL {
+            self.low_hit_probe_dispatches = 0;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Records that a real (uncached) MS analysis was performed while the
+    /// store still has zero hits so it counts against the low-hit budget.
+    pub fn note_low_hit_new_analysis(&mut self) {
+        if self.hits == 0 {
+            self.low_hit_new_analyses = self.low_hit_new_analyses.saturating_add(1);
+        }
     }
 
     /// Number of PSOs currently tracked by the dynamic detector (tests).
@@ -1241,6 +1517,34 @@ impl<V> TopoCacheStore<V> {
             // drive the same-signature bypass instead of resetting it.
             self.invalidate_all_entries();
         }
+        // Proactively retire table-dependent entries whose descriptor/table
+        // generation is already stale (lock-free atomics; avoids accumulating
+        // useless active entries in table/CBV thrash loads).
+        let desc_gen = GLOBAL_DESC_GEN.load(Ordering::Acquire);
+        let tb_gen = GLOBAL_TABLE_BUF_GEN.load(Ordering::Acquire);
+        if desc_gen != self.seen_desc_gen || tb_gen != self.seen_table_buf_gen {
+            self.seen_desc_gen = desc_gen;
+            self.seen_table_buf_gen = tb_gen;
+            let stale: Vec<TopologyCacheKey> = self
+                .entries
+                .iter()
+                .filter(|(_, e)| {
+                    e.has_table_dep
+                        && (e.created_desc_gen != desc_gen
+                            || e.created_table_buf_gen != tb_gen)
+                })
+                .map(|(k, _)| *k)
+                .collect();
+            let mut count = 0u64;
+            for k in stale {
+                if self.remove_active_to_pending(&k) {
+                    count += 1;
+                }
+            }
+            if count != 0 {
+                self.invalidations += count;
+            }
+        }
         let seq = GLOBAL_PENDING_SEQ.load(Ordering::Acquire);
         if seq != self.seen_pending_seq {
             self.seen_pending_seq = seq;
@@ -1291,7 +1595,10 @@ impl<V> TopoCacheStore<V> {
                 && (e.created_desc_gen != desc_gen || e.created_table_buf_gen != tb_gen)
             {
                 let removed = self.entries.remove(key).unwrap();
-                active_topology_entries_sub(1);
+                active_topology_entry_sub(entry_is_direct(
+                    removed.has_table_dep,
+                    &removed.tracked_vas,
+                ));
                 self.active_bytes = self.active_bytes.saturating_sub(removed.byte_size);
                 self.invalidations += 1;
                 self.misses += 1;
@@ -1311,6 +1618,10 @@ impl<V> TopoCacheStore<V> {
             self.tick = self.tick.wrapping_add(1);
             e.last_used_tick = self.tick;
             self.hits += 1;
+            // Any real hit resets the low-hit adaptive analysis state so a
+            // static mesh that eventually hits is never suppressed.
+            self.low_hit_new_analyses = 0;
+            self.low_hit_probe_dispatches = 0;
             let id = e.id;
             Some((id, &mut e.value))
         } else {
@@ -1323,15 +1634,66 @@ impl<V> TopoCacheStore<V> {
         self.get_mut_with_id(key).map(|(_, v)| v)
     }
 
-    /// Attempts to insert an entry into the active cache. Returns `Ok(())` when
+    /// Attempts to insert an entry into the active cache. Returns `Ok(id)` when
     /// inserted and `Err(value)` (leaving active entries untouched) when the
-    /// budget cannot accommodate it. Retiring an active LRU entry cannot free
+    /// budget cannot accommodate it or the creation `InvSnapshot` was already
+    /// stale when the entry landed. Retiring an active LRU entry cannot free
     /// budget by itself (retired values stay accounted in `pending_bytes` until
     /// their GPU fence completes), so eviction is only performed for entries
     /// that are already safe to drop (`pending_uses == 0` and
     /// `last_used_fence <= last_completed_fence`). Everything else is a
     /// conservative no-op.
+    ///
+    /// Counters `ACTIVE_TOPO_ENTRIES` / `ACTIVE_TOPO_DIRECT_ENTRIES` are
+    /// published **before** the insert work and rolled back on any `Err`; after
+    /// the entry is inserted the global snapshot is re-read and a changed
+    /// generation rolls the new entry back (fail-safe: never keep an entry
+    /// created against a stale invalidation snapshot active).
     pub fn insert_checked(
+        &mut self,
+        key: TopologyCacheKey,
+        value: V,
+        tracked_vas: Vec<u64>,
+        has_table_dep: bool,
+        byte_size: u64,
+        inv: InvSnapshot,
+    ) -> Result<u64, V> {
+        self.insert_checked_core(
+            key,
+            value,
+            tracked_vas,
+            has_table_dep,
+            byte_size,
+            inv,
+            false,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn insert_checked_core(
+        &mut self,
+        key: TopologyCacheKey,
+        value: V,
+        tracked_vas: Vec<u64>,
+        has_table_dep: bool,
+        byte_size: u64,
+        inv: InvSnapshot,
+        counts_prepublished: bool,
+    ) -> Result<u64, V> {
+        let direct = entry_is_direct(has_table_dep, &tracked_vas);
+        if !counts_prepublished {
+            active_topology_entry_add(direct);
+        }
+        match self.insert_checked_inner(key, value, tracked_vas, has_table_dep, byte_size, inv) {
+            Ok(id) => Ok(id),
+            Err(value) => {
+                active_topology_entry_sub(direct);
+                Err(value)
+            }
+        }
+    }
+
+    fn insert_checked_inner(
         &mut self,
         key: TopologyCacheKey,
         value: V,
@@ -1350,7 +1712,7 @@ impl<V> TopoCacheStore<V> {
         // Replacing an active key retires the old instance first; it remains in
         // the pending budget until its own GPU fence completes.
         if let Some(old) = self.entries.remove(&key) {
-            active_topology_entries_sub(1);
+            active_topology_entry_sub(entry_is_direct(old.has_table_dep, &old.tracked_vas));
             active = active.saturating_sub(old.byte_size);
             pending = pending.saturating_add(old.byte_size);
             let fence = if old.pending_uses > 0 {
@@ -1405,7 +1767,10 @@ impl<V> TopoCacheStore<V> {
             }
             for k in chosen {
                 if let Some(ev) = self.entries.remove(&k) {
-                    active_topology_entries_sub(1);
+                    active_topology_entry_sub(entry_is_direct(
+                        ev.has_table_dep,
+                        &ev.tracked_vas,
+                    ));
                     active = active.saturating_sub(ev.byte_size);
                     self.evictions += 1;
                     // Safe: no pending uses and its last GPU fence was already
@@ -1438,8 +1803,52 @@ impl<V> TopoCacheStore<V> {
                 pending_uses: 0,
             },
         );
-        active_topology_entries_add(1);
+        // Post-insert validation: a mutation hook that raced after our snapshot
+        // bumped one of the global generations. Never leave an entry with a
+        // stale snapshot active; roll it back and report rejection.
+        let cur = current_inv_snapshot();
+        if cur.all_gen != inv.all_gen
+            || cur.desc_gen != inv.desc_gen
+            || cur.table_buf_gen != inv.table_buf_gen
+        {
+            if let Some(removed) = self.entries.remove(&key) {
+                self.active_bytes = active;
+                self.pending_bytes = pending;
+                return Err(removed.value);
+            }
+        }
         Ok(id)
+    }
+
+    /// Insert-or-defer variant that publishes the active/direct counters
+    /// **before** snapshotting `InvSnapshot` (closing the hook-race window) and
+    /// then inserts/validates atomically with respect to generation bumps.
+    pub fn insert_or_defer_fresh(
+        &mut self,
+        key: TopologyCacheKey,
+        value: V,
+        tracked_vas: Vec<u64>,
+        has_table_dep: bool,
+        byte_size: u64,
+    ) -> (u64, bool) {
+        let direct = entry_is_direct(has_table_dep, &tracked_vas);
+        active_topology_entry_add(direct);
+        let inv = current_inv_snapshot();
+        match self.insert_checked_core(
+            key,
+            value,
+            tracked_vas,
+            has_table_dep,
+            byte_size,
+            inv,
+            true,
+        ) {
+            Ok(id) => (id, true),
+            Err(value) => {
+                let id = self.hold_retired(key, value, byte_size);
+                (id, false)
+            }
+        }
     }
 
     /// Inserts or, when the budget rejects the active slot, retains the value
@@ -1505,21 +1914,7 @@ impl<V> TopoCacheStore<V> {
 
     pub fn invalidate_pso(&mut self, pso_key: u64) {
         self.topo_dynamic.clear_pso(pso_key);
-        let hit_keys: Vec<TopologyCacheKey> = self
-            .entries
-            .iter()
-            .filter(|(k, _)| k.pso_key == pso_key)
-            .map(|(k, _)| *k)
-            .collect();
-        let mut count = 0u64;
-        for k in &hit_keys {
-            if self.remove_active_to_pending(k) {
-                count += 1;
-            }
-        }
-        if count != 0 {
-            self.invalidations += count;
-        }
+        let _ = self.retire_active_for_pso(pso_key);
     }
 
     pub fn invalidate_all(&mut self) {
@@ -1530,9 +1925,16 @@ impl<V> TopoCacheStore<V> {
 
 impl<V> Drop for TopoCacheStore<V> {
     fn drop(&mut self) {
-        // Release this store's contribution to the global active-entry gate so
+        // Release this store's contribution to the global active-entry gates so
         // destroyed devices/tests never keep invalidation hooks on the slow path.
-        active_topology_entries_sub(self.entries.len() as u64);
+        let n = self.entries.len() as u64;
+        let direct = self
+            .entries
+            .values()
+            .filter(|e| entry_is_direct(e.has_table_dep, &e.tracked_vas))
+            .count() as u64;
+        active_topology_entries_sub(n);
+        active_topology_direct_entries_sub(direct);
     }
 }
 
@@ -1972,6 +2374,7 @@ mod tests {
 
     #[test]
     fn cache_hit_and_miss_on_dims_or_srv() {
+        let _guard = lock_global_state();
         let mut store: TopoCacheStore<u32> = TopoCacheStore::new(4096);
         let inv = current_inv_snapshot();
         let k1 = mk_key(10, 9, 9, 100);
@@ -2020,6 +2423,7 @@ mod tests {
 
     #[test]
     fn lru_eviction_respects_vram_budget() {
+        let _guard = lock_global_state();
         let mut store: TopoCacheStore<u32> = TopoCacheStore::new(2048);
         // Observe a completed fence of 0 so never-used entries are safe to drop
         // when evicted under budget pressure.
@@ -2060,6 +2464,7 @@ mod tests {
 
     #[test]
     fn insert_oversize_preserves() {
+        let _guard = lock_global_state();
         let mut store: TopoCacheStore<u32> = TopoCacheStore::new(2048);
         let inv = current_inv_snapshot();
         let k1 = mk_key(21, 1, 1, 1);
@@ -2332,7 +2737,11 @@ mod tests {
         let after = current_inv_snapshot();
         assert!(after.all_gen > before.all_gen);
         assert!(after.table_buf_gen > before.table_buf_gen);
-        assert!(GLOBAL_PENDING_SEQ.load(Ordering::Acquire) > seq_before);
+        assert_eq!(
+            GLOBAL_PENDING_SEQ.load(Ordering::Acquire),
+            seq_before,
+            "global invalidation must not enqueue pending-range work"
+        );
 
         store.sync_global_invalidations();
         assert_eq!(store.len(), 0);
@@ -2444,6 +2853,7 @@ mod tests {
 
     #[test]
     fn deferred_pending_release_holds_entries_until_fence_completes() {
+        let _guard = lock_global_state();
         let (drops, mk) = drop_counter();
         let mut store: TopoCacheStore<DropCounted> = TopoCacheStore::new(4096);
         let inv = current_inv_snapshot();
@@ -2512,6 +2922,7 @@ mod tests {
 
     #[test]
     fn lru_eviction_defers_drop_until_completed_fence() {
+        let _guard = lock_global_state();
         let (drops, mk) = drop_counter();
         let mut store: TopoCacheStore<DropCounted> = TopoCacheStore::new(2048);
         let inv = current_inv_snapshot();
@@ -2554,6 +2965,7 @@ mod tests {
 
     #[test]
     fn retired_entry_with_pending_uses_is_held_until_seal_and_drain() {
+        let _guard = lock_global_state();
         let (drops, mk) = drop_counter();
         let mut store: TopoCacheStore<DropCounted> = TopoCacheStore::new(4096);
         let inv = current_inv_snapshot();
@@ -2593,6 +3005,7 @@ mod tests {
 
     #[test]
     fn budget_counts_pending_retired_bytes_and_hold_retired() {
+        let _guard = lock_global_state();
         let (drops, mk) = drop_counter();
         let mut store: TopoCacheStore<DropCounted> = TopoCacheStore::new(2048);
         let inv = current_inv_snapshot();
@@ -2645,6 +3058,7 @@ mod tests {
     /// never counts pending retired values or touched active keys as reclaimable.
     #[test]
     fn vram_budget_admission_gate_is_strict() {
+        let _guard = lock_global_state();
         let (_drops, mk) = drop_counter();
         let mut store: TopoCacheStore<DropCounted> = TopoCacheStore::new(2048);
         let inv = current_inv_snapshot();
@@ -2687,6 +3101,7 @@ mod tests {
     /// E2 is only released after sealing its own id and completing its fence.
     #[test]
     fn same_key_two_instances_cancel_isolated_by_entry_id() {
+        let _guard = lock_global_state();
         let (drops, mk) = drop_counter();
         let mut store: TopoCacheStore<DropCounted> = TopoCacheStore::new(4096);
         let inv = current_inv_snapshot();
@@ -2746,6 +3161,7 @@ mod tests {
     /// its own id, and no completed fence may drop E2 in between.
     #[test]
     fn same_key_two_instances_seal_isolated_by_entry_id() {
+        let _guard = lock_global_state();
         let (drops, mk) = drop_counter();
         let mut store: TopoCacheStore<DropCounted> = TopoCacheStore::new(4096);
         let inv = current_inv_snapshot();
@@ -2786,6 +3202,7 @@ mod tests {
     /// the others.
     #[test]
     fn same_key_held_and_active_instances_isolated_by_id() {
+        let _guard = lock_global_state();
         let (drops, mk) = drop_counter();
         let inv = current_inv_snapshot();
         let k = mk_key(703, 2, 2, 99);
@@ -2950,9 +3367,9 @@ mod tests {
 
     #[test]
     fn invalidation_fast_path_gate_and_global_sync_preserves_dynamic_detector() {
-        assert!(!invalidation_hook_needed(0));
-        assert!(invalidation_hook_needed(1));
-        assert!(invalidation_hook_needed(42));
+        assert!(!entry_is_direct(true, &[0x1000]));
+        assert!(!entry_is_direct(false, &[]));
+        assert!(entry_is_direct(false, &[0x1000]));
 
         let _guard = lock_global_state();
         let mut store: TopoCacheStore<u32> = TopoCacheStore::new(4096);
@@ -3052,6 +3469,7 @@ mod tests {
 
     #[test]
     fn topo_dynamic_detector_map_is_bounded_and_invalidations_clear_it() {
+        let _guard = lock_global_state();
         let mut det = TopoDynamicDetector::default();
         for k in 1..=TOPO_DYNAMIC_MAX_PSOS as u64 {
             det.record_all_miss(k, dyn_sig(1));
@@ -3078,5 +3496,263 @@ mod tests {
         store.topo_dynamic_record_all_miss(11, dyn_sig(2));
         store.invalidate_all();
         assert_eq!(store.topo_dynamic_tracked_psos(), 0);
+    }
+
+    #[test]
+    fn active_and_direct_counters_track_all_transitions() {
+        let _guard = lock_global_state();
+        let base_a = debug_topo_active_entries();
+        let base_d = debug_topo_active_direct_entries();
+
+        // Insert / replace / force-retire / invalidate_all.
+        {
+            let mut store: TopoCacheStore<u32> = TopoCacheStore::new(8192);
+            store.drain_released(0);
+            let inv = current_inv_snapshot();
+            let k_dir = mk_key(901, 1, 1, 1);
+            let k_tbl = mk_key(901, 2, 1, 1);
+            store.insert(k_dir, 1, vec![0x1000], false, 1024, inv);
+            assert_eq!(debug_topo_active_entries(), base_a + 1);
+            assert_eq!(debug_topo_active_direct_entries(), base_d + 1);
+
+            store.insert(k_tbl, 2, vec![], true, 1024, inv);
+            assert_eq!(debug_topo_active_entries(), base_a + 2);
+            assert_eq!(debug_topo_active_direct_entries(), base_d + 1);
+
+            // Replace direct with direct: count stays, direct stays.
+            store.insert(k_dir, 3, vec![0x2000], false, 1024, inv);
+            assert_eq!(debug_topo_active_entries(), base_a + 2);
+            assert_eq!(debug_topo_active_direct_entries(), base_d + 1);
+
+            // Replace table-dependent (even with tracked VAs) is never direct.
+            store.insert(k_tbl, 4, vec![0x3000], true, 1024, inv);
+            assert_eq!(debug_topo_active_entries(), base_a + 2);
+            assert_eq!(debug_topo_active_direct_entries(), base_d + 1);
+
+            let (id_dir, _) = store.get_mut_with_id(&k_dir).unwrap();
+            assert!(store.force_retire_id(id_dir, "test"));
+            assert_eq!(debug_topo_active_entries(), base_a + 1);
+            assert_eq!(debug_topo_active_direct_entries(), base_d);
+
+            store.invalidate_all();
+            assert_eq!(debug_topo_active_entries(), base_a);
+            assert_eq!(debug_topo_active_direct_entries(), base_d);
+        }
+        assert_eq!(debug_topo_active_entries(), base_a);
+        assert_eq!(debug_topo_active_direct_entries(), base_d);
+
+        // Eviction keeps active/direct counts exact.
+        {
+            let mut store: TopoCacheStore<u32> = TopoCacheStore::new(2048);
+            store.drain_released(0);
+            let inv = current_inv_snapshot();
+            store.insert(mk_key(910, 1, 1, 1), 1, vec![0x10], false, 1024, inv);
+            store.insert(mk_key(910, 2, 1, 1), 2, vec![0x20], false, 1024, inv);
+            assert_eq!(debug_topo_active_entries(), base_a + 2);
+            assert_eq!(debug_topo_active_direct_entries(), base_d + 2);
+            store.insert(mk_key(910, 3, 1, 1), 3, vec![0x30], false, 1024, inv);
+            assert_eq!(store.evictions, 1);
+            assert_eq!(debug_topo_active_entries(), base_a + 2);
+            assert_eq!(debug_topo_active_direct_entries(), base_d + 2);
+        }
+        assert_eq!(debug_topo_active_entries(), base_a);
+        assert_eq!(debug_topo_active_direct_entries(), base_d);
+    }
+
+    #[test]
+    fn stale_inv_snapshot_insert_rejected_without_counter_change() {
+        let _guard = lock_global_state();
+        let mut store: TopoCacheStore<u32> = TopoCacheStore::new(4096);
+        let stale = current_inv_snapshot();
+        // Advance a global generation after the snapshot was taken.
+        notify_descriptor_mutated();
+        assert_ne!(current_inv_snapshot().desc_gen, stale.desc_gen);
+
+        let before_a = debug_topo_active_entries();
+        let before_d = debug_topo_active_direct_entries();
+        let k = mk_key(920, 1, 1, 1);
+        let res = store.insert_checked(k, 7, vec![0x9000], false, 1024, stale);
+        assert!(res.is_err(), "obsolete InvSnapshot must be rejected");
+        assert_eq!(store.len(), 0, "rolled-back entry must not stay active");
+        assert_eq!(store.active_bytes(), 0);
+        assert_eq!(store.total_bytes(), store.pending_bytes());
+        assert_eq!(debug_topo_active_entries(), before_a);
+        assert_eq!(debug_topo_active_direct_entries(), before_d);
+
+        // A fresh snapshot succeeds and accounts counters exactly once.
+        let id = store
+            .insert_checked(k, 7, vec![0x9000], false, 1024, current_inv_snapshot())
+            .expect("fresh snapshot must insert");
+        assert_ne!(id, 0);
+        assert_eq!(store.len(), 1);
+        assert_eq!(debug_topo_active_entries(), before_a + 1);
+        assert_eq!(debug_topo_active_direct_entries(), before_d + 1);
+    }
+
+    #[test]
+    fn fresh_insert_rollback_on_budget_rejection_restores_counters() {
+        let _guard = lock_global_state();
+        let before_a = debug_topo_active_entries();
+        let before_d = debug_topo_active_direct_entries();
+        // A fresh insert with a table-dependent residue is not counted direct.
+        {
+            let mut store: TopoCacheStore<u32> = TopoCacheStore::new(4096);
+            let (id2, active2) =
+                store.insert_or_defer_fresh(mk_key(930, 2, 1, 1), 10, vec![], true, 512);
+            assert!(active2);
+            assert_ne!(id2, 0);
+            assert_eq!(debug_topo_active_entries(), before_a + 1);
+            assert_eq!(debug_topo_active_direct_entries(), before_d);
+        }
+        assert_eq!(debug_topo_active_entries(), before_a);
+        assert_eq!(debug_topo_active_direct_entries(), before_d);
+
+        // Oversize entry cannot become active: `insert_or_defer_fresh` holds it
+        // retired for the current recording and must not alter active counters.
+        let mut store: TopoCacheStore<u32> = TopoCacheStore::new(4096);
+        let (id, inserted_active) = store.insert_or_defer_fresh(
+            mk_key(930, 1, 1, 1),
+            9,
+            vec![0x5000],
+            false,
+            8192,
+        );
+        assert_ne!(id, 0);
+        assert!(!inserted_active);
+        assert_eq!(store.len(), 0);
+        assert_eq!(store.pending_release_len(), 1);
+        assert_eq!(debug_topo_active_entries(), before_a);
+        assert_eq!(debug_topo_active_direct_entries(), before_d);
+    }
+
+    #[test]
+    fn low_hit_analysis_budget_probe_interval_and_hit_reset() {
+        let _guard = lock_global_state();
+        let mut store: TopoCacheStore<u32> = TopoCacheStore::new(4096);
+        for _ in 0..TOPO_LOW_HIT_ANALYSIS_BUDGET {
+            assert!(store.low_hit_new_analysis_allowed(false));
+            store.note_low_hit_new_analysis();
+        }
+        assert_eq!(store.low_hit_new_analyses, TOPO_LOW_HIT_ANALYSIS_BUDGET);
+        // Cached analyses are free even once the budget is exhausted.
+        assert!(store.low_hit_new_analysis_allowed(true));
+
+        // New uncached analyses are suppressed until the probe interval.
+        for _ in 0..(TOPO_LOW_HIT_REPROBE_INTERVAL - 1) {
+            assert!(!store.low_hit_new_analysis_allowed(false));
+        }
+        assert!(
+            store.low_hit_new_analysis_allowed(false),
+            "single probe must be allowed every reprobe interval"
+        );
+        assert_eq!(store.low_hit_probe_dispatches, 0, "probe resets interval");
+
+        // Suppressed-PSO probe path uses the same interval.
+        for _ in 0..(TOPO_LOW_HIT_REPROBE_INTERVAL - 1) {
+            assert!(!store.low_hit_probe_dispatch());
+        }
+        assert!(store.low_hit_probe_dispatch());
+
+        // Any real hit resets the low-hit state completely.
+        let k = mk_key(940, 1, 1, 1);
+        store.insert(k, 1, vec![], false, 256, current_inv_snapshot());
+        assert!(store.get_mut(&k).is_some());
+        assert_eq!(store.hits, 1);
+        assert_eq!(store.low_hit_new_analyses, 0);
+        assert_eq!(store.low_hit_probe_dispatches, 0);
+        assert!(store.low_hit_probe_dispatch());
+        assert!(store.low_hit_new_analysis_allowed(false));
+    }
+
+    #[test]
+    fn ms_topo_analysis_cached_once_per_unique_hash() {
+        let _guard = lock_global_state();
+        debug_reset_topo_analysis_stats();
+        let hash = 0xA11C_E5E1_5EED_0014u64;
+        let pool_before = debug_topo_ms_pool_len();
+        register_ms_dxbc_for_topo(hash, b"invalid-dxbc-payload-for-static-topo-cache-test");
+        assert_eq!(debug_topo_ms_pool_len(), pool_before + 1);
+        register_ms_dxbc_for_topo(hash, b"second-copy-must-be-deduped");
+        assert_eq!(debug_topo_ms_pool_len(), pool_before + 1);
+
+        let calls0 = debug_topo_analysis_calls();
+        let (info1, performed1) = analyze_ms_topo_for_hash(hash);
+        assert!(performed1, "first analysis must execute once");
+        assert!(info1.is_none(), "invalid DXBC caches as ineligible (None)");
+        assert_eq!(debug_topo_analysis_calls(), calls0 + 1);
+        assert!(topo_analysis_is_cached(hash));
+
+        let (info2, performed2) = analyze_ms_topo_for_hash(hash);
+        assert!(!performed2, "same ms_hash must not re-analyze");
+        assert!(info2.is_none());
+        assert_eq!(debug_topo_analysis_calls(), calls0 + 1);
+
+        // Unknown hash (no bytes registered) performs no analysis call.
+        let (info3, performed3) = analyze_ms_topo_for_hash(0xA11C_E5E1_5EED_0015u64);
+        assert!(info3.is_none());
+        assert!(!performed3);
+        assert_eq!(debug_topo_analysis_calls(), calls0 + 1);
+    }
+
+    #[test]
+    fn dynamic_cooldown_retires_active_entries_for_pso() {
+        let _guard = lock_global_state();
+        let base_a = debug_topo_active_entries();
+        let base_d = debug_topo_active_direct_entries();
+        let mut store: TopoCacheStore<u32> = TopoCacheStore::new(8192);
+        let k = mk_key(777, 1, 1, 0x42);
+        let id = store.insert(k, 1, vec![0x9000], false, 1024, current_inv_snapshot());
+        assert_ne!(id, 0);
+        assert_eq!(debug_topo_active_entries(), base_a + 1);
+        assert_eq!(debug_topo_active_direct_entries(), base_d + 1);
+        let sig = dyn_sig(0x42);
+        store.topo_dynamic_record_all_miss(777, sig);
+        assert!(store.contains_active(&k), "one miss must not evict yet");
+        store.topo_dynamic_record_all_miss(777, sig);
+        assert!(
+            !store.contains_active(&k),
+            "entering cooldown must retire PSO active entries"
+        );
+        assert_eq!(store.pending_release_len(), 1);
+        assert_eq!(store.invalidations, 1);
+        assert_eq!(debug_topo_active_entries(), base_a);
+        assert_eq!(debug_topo_active_direct_entries(), base_d);
+    }
+
+    #[test]
+    fn table_only_entries_invalidate_without_direct_queue_work() {
+        let _guard = lock_global_state();
+        let base_a = debug_topo_active_entries();
+        let base_d = debug_topo_active_direct_entries();
+        let mut store: TopoCacheStore<u32> = TopoCacheStore::new(8192);
+        let k = mk_key(950, 1, 1, 1);
+        store.insert(k, 1, vec![], true, 1024, current_inv_snapshot());
+        assert_eq!(debug_topo_active_entries(), base_a + 1);
+        assert_eq!(debug_topo_active_direct_entries(), base_d);
+
+        let seq_before = GLOBAL_PENDING_SEQ.load(Ordering::Acquire);
+        let tb_before = GLOBAL_TABLE_BUF_GEN.load(Ordering::Acquire);
+        // Untracked resource mutation with table-only active entries: bumps the
+        // table generation lock-free and does not enqueue direct VA work.
+        notify_resource_mutated(0xDEAD_BEEF);
+        assert!(GLOBAL_TABLE_BUF_GEN.load(Ordering::Acquire) > tb_before);
+        assert_eq!(
+            GLOBAL_PENDING_SEQ.load(Ordering::Acquire),
+            seq_before,
+            "table-only entries must not touch the invalidation queue"
+        );
+        assert!(store.get_mut(&k).is_none());
+        assert!(store.last_lookup_invalidated_table());
+        assert_eq!(debug_topo_active_direct_entries(), base_d);
+
+        // sync_global_invalidations proactively retires stale table entries.
+        let k2 = mk_key(950, 2, 1, 1);
+        store.insert(k2, 2, vec![], true, 1024, current_inv_snapshot());
+        assert_eq!(debug_topo_active_entries(), base_a + 1);
+        notify_descriptor_mutated();
+        store.sync_global_invalidations();
+        assert_eq!(store.len(), 0);
+        assert_eq!(debug_topo_active_entries(), base_a);
+        assert_eq!(debug_topo_active_direct_entries(), base_d);
     }
 }

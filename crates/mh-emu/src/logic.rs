@@ -4031,6 +4031,191 @@ mod tests {
         .unwrap();
         assert!(!alloc.conflicts_with(&probe));
     }
+
+    #[test]
+    fn scratch_same_cl_reuse_len_ge_run_first_fit_from_cursor() {
+        let slot_count = 16u32;
+        let mut words = [0u64; SCRATCH_FAST_BITMAP_WORDS];
+        // Owned runs: (0,3), (4,1), (8,2), (12,3).
+        for &(start, len) in &[(0u32, 3u32), (4, 1), (8, 2), (12, 3)] {
+            scratch_fast_bitmap_mark(&mut words, start, len);
+        }
+        let runs = [(0u32, 3u32), (4, 1), (8, 2), (12, 3)];
+        // First fit for need=2 from cursor 0 is index 0 (len3), not len==2.
+        assert_eq!(
+            scratch_fast_reuse_run_index(&runs, 0, 2, slot_count, &words),
+            Some(0)
+        );
+        // need=1 takes the first run (index 0, len3), not the smallest len==1.
+        assert_eq!(
+            scratch_fast_reuse_run_index(&runs, 0, 1, slot_count, &words),
+            Some(0)
+        );
+        // Cursor skips earlier runs; need=2 from cursor 3 picks index 3 (len3).
+        assert_eq!(
+            scratch_fast_reuse_run_index(&runs, 3, 2, slot_count, &words),
+            Some(3)
+        );
+        // Cursor 1 need=3 skips len1/len2 and picks index 3.
+        assert_eq!(
+            scratch_fast_reuse_run_index(&runs, 1, 3, slot_count, &words),
+            Some(3)
+        );
+        // Cursor past the last matching run yields None.
+        assert_eq!(
+            scratch_fast_reuse_run_index(&runs, 3, 4, slot_count, &words),
+            None
+        );
+        // Cleared bitmap bits invalidate reuse even if run entries exist.
+        scratch_fast_bitmap_clear(&mut words, 0, 3);
+        scratch_fast_bitmap_clear(&mut words, 8, 2);
+        // idx0 and idx2 invalid; need=2 now skips to the first valid idx3.
+        assert_eq!(
+            scratch_fast_reuse_run_index(&runs, 0, 2, slot_count, &words),
+            Some(3)
+        );
+    }
+
+    #[test]
+    fn scratch_same_cl_growth_requires_free_adjacent_slots_and_bounds() {
+        let slot_count = 16u32;
+        let mut words = [0u64; SCRATCH_FAST_BITMAP_WORDS];
+        scratch_fast_bitmap_mark(&mut words, 4, 1);
+        // [5,6] free -> grow len1 -> len3.
+        assert_eq!(scratch_fast_grow_run_len(&words, slot_count, 4, 1, 3), Some(3));
+        // Occupy slot 6 -> cannot grow to 3, but can grow to 2 (slot 5 free).
+        scratch_fast_bitmap_mark(&mut words, 6, 1);
+        assert_eq!(scratch_fast_grow_run_len(&words, slot_count, 4, 1, 3), None);
+        assert_eq!(scratch_fast_grow_run_len(&words, slot_count, 4, 1, 2), Some(2));
+        // Already large enough / zero need never "grows".
+        assert_eq!(scratch_fast_grow_run_len(&words, slot_count, 4, 3, 3), None);
+        assert_eq!(scratch_fast_grow_run_len(&words, slot_count, 4, 0, 2), None);
+        // Bounds: start+need must stay inside slot_count.
+        let mut tail = [0u64; SCRATCH_FAST_BITMAP_WORDS];
+        scratch_fast_bitmap_mark(&mut tail, 15, 1);
+        assert_eq!(scratch_fast_grow_run_len(&tail, slot_count, 15, 1, 2), None);
+        // Range-free helper mirrors bitmap bits.
+        assert!(scratch_fast_bitmap_range_is_free(&tail, slot_count, 0, 15));
+        assert!(!scratch_fast_bitmap_range_is_free(&tail, slot_count, 0, 16));
+        assert!(!scratch_fast_bitmap_range_is_free(&tail, slot_count, 14, 2));
+    }
+
+    #[test]
+    fn scratch_fragmentation_and_diag_free_slots_vs_max_run() {
+        let slot_count = 20u32;
+        let mut words = [0u64; SCRATCH_FAST_BITMAP_WORDS];
+        // Used slots split free space into runs: [0,2) used, [5,7) used,
+        // [10,11) used, [15,17) used.
+        scratch_fast_bitmap_mark(&mut words, 0, 2);
+        scratch_fast_bitmap_mark(&mut words, 5, 2);
+        scratch_fast_bitmap_mark(&mut words, 10, 1);
+        scratch_fast_bitmap_mark(&mut words, 15, 2);
+        let (free_slots, max_run) = scratch_fast_bitmap_free_stats(&words, slot_count);
+        assert_eq!(free_slots, slot_count - (2 + 2 + 1 + 2));
+        // Free gaps: [2,5)=3, [7,10)=3, [11,15)=4, [17,20)=3 -> max run 4.
+        assert_eq!(max_run, 4);
+        // Total free slots (13) are enough for need=5 but no contiguous run.
+        assert!(
+            scratch_fast_bitmap_find_run(&words, slot_count, 0, 5).is_none(),
+            "fragmented bitmap has free_slots >= need but no contiguous run"
+        );
+        // Reuse/grow cannot fabricate a contiguous run either.
+        assert_eq!(scratch_fast_grow_run_len(&words, slot_count, 11, 2, 5), None);
+        // Diagnostic snapshot reports exact values.
+        let diag = ScratchAllocDiag {
+            needed_bytes: 2 * SCRATCH_FAST_SLOT_STRIDE,
+            free_slots,
+            max_run,
+        };
+        assert_eq!(diag.free_slots, 13);
+        assert_eq!(diag.max_run, 4);
+    }
+
+    #[test]
+    fn scratch_large_index_only_draw_beyond_fast_slot_count_fits_dedicated_base() {
+        // 96 MiB pool exposes 749 compact slots while K_SCRATCH_CAP admits up
+        // to 765-slot index-only requests; such a request must still find a
+        // valid dedicated base at offset 0 instead of being declared infeasible.
+        let total = scratch_pool_total_bytes(96);
+        let slot_count = scratch_pool_fast_slot_count(total);
+        assert_eq!(slot_count, 749);
+        let used = 750u64 * SCRATCH_FAST_SLOT_STRIDE; // ~49.34 MiB
+        assert!(used <= u64::from(K_SCRATCH_CAP));
+        let run = scratch_slot_run_len(used);
+        assert_eq!(run, 750);
+        assert!(run > slot_count, "request exceeds compact slot bitmap by size");
+        let base = find_free_scratch_base(
+            &[],
+            &[],
+            &[],
+            0,
+            scratch_pool_base_max(total),
+            total,
+            used,
+            used,
+            0,
+            true,
+            true,
+            0,
+        )
+        .expect("large index-only item must fit a dedicated base");
+        assert_eq!(base, 0);
+        let alloc = try_alloc_scratch_at_base(
+            &[],
+            &[],
+            0,
+            base,
+            total,
+            used,
+            used,
+            0,
+            true,
+            true,
+            0,
+        )
+        .expect("dedicated large base alloc");
+        assert_eq!(alloc.idx_lo, 0);
+        assert_eq!(alloc.idx_hi, used);
+        // The 72 MiB pool has only 366 compact slots; its large request still
+        // fits because base 0 satisfies base + SCRATCH_ITEM_MAX_REL <= total.
+        let total72 = scratch_pool_total_bytes(72);
+        assert_eq!(scratch_pool_fast_slot_count(total72), 366);
+        let used72 = 367u64 * SCRATCH_FAST_SLOT_STRIDE;
+        let run72 = scratch_slot_run_len(used72);
+        assert!(run72 > 366);
+        assert!(find_free_scratch_base(
+            &[],
+            &[],
+            &[],
+            0,
+            scratch_pool_base_max(total72),
+            total72,
+            used72,
+            used72,
+            0,
+            true,
+            true,
+            0,
+        )
+        .is_some());
+        // Hard cap: > K_SCRATCH_CAP is truly infeasible by size.
+        let too_big = u64::from(K_SCRATCH_CAP) + 256;
+        assert!(find_free_scratch_base(
+            &[],
+            &[],
+            &[],
+            0,
+            scratch_pool_base_max(total),
+            total,
+            too_big,
+            too_big,
+            0,
+            true,
+            true,
+            0,
+        )
+        .is_none());
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -4120,6 +4305,7 @@ impl ScratchSlotAlloc {
     /// True when `self` and `other` cannot coexist without corrupting live data:
     /// live-vs-live, live-vs-trash and trash-vs-live conflict; trash-vs-trash
     /// overlap is explicitly allowed (both are write-only garbage sinks).
+    #[inline]
     pub fn conflicts_with(&self, other: &ScratchSlotAlloc) -> bool {
         let a_live = self.live_ranges();
         let b_live = other.live_ranges();
@@ -4276,6 +4462,115 @@ pub fn scratch_fast_bitmap_is_set(words: &[u64], slot: u32) -> bool {
     words
         .get((slot / 64) as usize)
         .is_some_and(|w| ((w >> (slot % 64)) & 1) != 0)
+}
+
+/// Diagnostic snapshot captured on a definitive scratch allocation failure
+/// (used by the `scratch_alloc_failed` capture line).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ScratchAllocDiag {
+    pub needed_bytes: u64,
+    pub free_slots: u32,
+    pub max_run: u32,
+}
+
+/// Returns `(free_slots, max_contiguous_free_run)` over `[0, slot_count)` for
+/// a fixed bitmap. Pure helper for allocation diagnostics and tests.
+pub fn scratch_fast_bitmap_free_stats(words: &[u64], slot_count: u32) -> (u32, u32) {
+    let limit = (slot_count as usize).min(words.len().saturating_mul(64));
+    let mut free_slots = 0u32;
+    let mut run = 0u32;
+    let mut max_run = 0u32;
+    for bit in 0..limit {
+        let used = ((words[bit / 64] >> (bit % 64)) & 1) != 0;
+        if used {
+            run = 0;
+        } else {
+            free_slots = free_slots.saturating_add(1);
+            run = run.saturating_add(1);
+            if run > max_run {
+                max_run = run;
+            }
+        }
+    }
+    (free_slots, max_run)
+}
+
+/// Returns true when every slot in `[start, start+len)` is inside
+/// `[0, slot_count)` and free in the bitmap.
+#[inline]
+pub fn scratch_fast_bitmap_range_is_free(
+    words: &[u64],
+    slot_count: u32,
+    start: u32,
+    len: u32,
+) -> bool {
+    let Some(end) = start.checked_add(len) else {
+        return false;
+    };
+    if end > slot_count || end as usize > words.len().saturating_mul(64) {
+        return false;
+    }
+    (start..end).all(|bit| !scratch_fast_bitmap_is_set(words, bit))
+}
+
+/// Selects the first-fit owned slot run (`len >= need`) at or after `cursor`
+/// and returns immediately. Runs must still be marked in the device bitmap
+/// (`start` bit set) and fully inside `[0, slot_count)`. The caller validates
+/// the candidate with `try_alloc_scratch_at_base`.
+#[inline]
+pub fn scratch_fast_reuse_run_index(
+    runs: &[(u32, u32)],
+    cursor: usize,
+    need: u32,
+    slot_count: u32,
+    words: &[u64],
+) -> Option<usize> {
+    if need == 0 {
+        return None;
+    }
+    for (idx, &(start, len)) in runs.iter().enumerate().skip(cursor) {
+        if len < need {
+            continue;
+        }
+        if start.checked_add(need).is_none_or(|end| end > slot_count)
+            || start.checked_add(len).is_none_or(|end| end > slot_count)
+        {
+            continue;
+        }
+        if !scratch_fast_bitmap_is_set(words, start) {
+            continue;
+        }
+        return Some(idx);
+    }
+    None
+}
+
+/// Returns the grown run length (`need > len`) when an owned run
+/// `(start, len)` can grow in place because the adjacent bitmap slots
+/// `[start+len, start+need)` are free and inside `[0, slot_count)`.
+#[inline]
+pub fn scratch_fast_grow_run_len(
+    words: &[u64],
+    slot_count: u32,
+    start: u32,
+    len: u32,
+    need: u32,
+) -> Option<u32> {
+    if need <= len || len == 0 {
+        return None;
+    }
+    let old_end = start.checked_add(len)?;
+    let new_end = start.checked_add(need)?;
+    if new_end > slot_count {
+        return None;
+    }
+    if !scratch_fast_bitmap_is_set(words, start) {
+        return None;
+    }
+    if !scratch_fast_bitmap_range_is_free(words, slot_count, old_end, need - len) {
+        return None;
+    }
+    Some(need)
 }
 
 // ---------------------------------------------------------------------------
@@ -4811,6 +5106,7 @@ pub fn try_alloc_scratch_fallback_seq(
 
 /// Validates one item at an explicit absolute base offset against own pending
 /// allocations (`existing`) and foreign CL allocations (`foreign`).
+#[inline]
 #[allow(clippy::too_many_arguments)]
 pub fn try_alloc_scratch_at_base(
     existing: &[ScratchSlotAlloc],

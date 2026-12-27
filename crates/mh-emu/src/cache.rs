@@ -595,9 +595,39 @@ pub fn format_dispatch_mesh_capture_line(
     )
 }
 
+/// Formats one `dispatch_mesh` capture JSON line with an optional scratch
+/// allocation diagnostic. The extra fields (`needed_bytes`, `free_slots`,
+/// `max_run`) are appended ONLY when the rendered reason is
+/// `scratch_alloc_failed`; all other cases (including success and `None` diag)
+/// are byte-identical to [`format_dispatch_mesh_capture_line`].
+pub fn format_dispatch_mesh_capture_line_with_diag(
+    x: u32,
+    y: u32,
+    z: u32,
+    emulated: bool,
+    indirect: bool,
+    skip_reason: &str,
+    diag: Option<&crate::logic::ScratchAllocDiag>,
+) -> String {
+    let mut line = format_dispatch_mesh_capture_line(x, y, z, emulated, indirect, skip_reason);
+    if !emulated && skip_reason == "scratch_alloc_failed" {
+        if let Some(d) = diag {
+            // Replace the closing `}` with the optional diagnostic fields.
+            line.pop();
+            line.push_str(&format!(
+                r#","needed_bytes":{},"free_slots":{},"max_run":{}"#,
+                d.needed_bytes, d.free_slots, d.max_run
+            ));
+            line.push('}');
+        }
+    }
+    line
+}
+
 /// Extra diagnostic semantics for omission: same JSON fields as
 /// [`capture_dispatch_mesh`] plus `"skip_reason":"..."` (JSON-escaped; always
-/// `"none"` when `emulated == true`).
+/// `"none"` when `emulated == true`). On `scratch_alloc_failed` (non-emulated)
+/// the thread-local scratch allocation diagnostic is attached when present.
 pub fn capture_dispatch_mesh_reason(
     x: u32,
     y: u32,
@@ -609,13 +639,19 @@ pub fn capture_dispatch_mesh_reason(
     if !capture_enabled() {
         return;
     }
-    emit_capture_line(&format_dispatch_mesh_capture_line(
+    let diag = if !emulated && skip_reason == "scratch_alloc_failed" {
+        crate::engine::take_scratch_alloc_diag()
+    } else {
+        None
+    };
+    emit_capture_line(&format_dispatch_mesh_capture_line_with_diag(
         x,
         y,
         z,
         emulated,
         indirect,
         skip_reason,
+        diag.as_ref(),
     ));
 }
 

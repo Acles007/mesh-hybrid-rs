@@ -9,6 +9,7 @@
 //!   prefix args, multi-queue fail-safe)
 //! - `flush_emu_state_if_active`, `on_cl_reset`, `handle_execute_command_lists`
 
+use core::cell::Cell;
 use core::ffi::c_void;
 use core::ptr;
 use std::collections::HashMap;
@@ -108,16 +109,17 @@ use crate::logic::{
     indirect_norm_range, is_cacheable_pso_failure_hr, min_inflight_upload_fence,
     pack_fast_udiv_magic, plan_cs_emission_order, plan_upload_growth,
     release_reserved_upload_slot, reserve_upload_ring_existing, scratch_batch_full,
-    scratch_fast_bitmap_clear, scratch_fast_bitmap_find_run, scratch_fast_bitmap_is_set,
-    scratch_fast_bitmap_mark, scratch_owner_active, scratch_owner_should_drain,
-    scratch_owner_should_release_unsubmitted,
+    scratch_fast_bitmap_clear, scratch_fast_bitmap_find_run, scratch_fast_bitmap_free_stats,
+    scratch_fast_bitmap_mark, scratch_fast_grow_run_len, scratch_fast_reuse_run_index,
+    scratch_owner_active,
+    scratch_owner_should_drain, scratch_owner_should_release_unsubmitted,
     scratch_owner_should_seal, scratch_pool_base_max, scratch_pool_candidates_mb,
     scratch_pool_fast_slot_count, scratch_pool_total_bytes, scratch_slot_run_len,
     tier0_mode_from_env, upload_ring_has_reserved, valid_bytecode_length,
     validate_auto_fast_variant, validate_fallback_variant, validate_fast_variant,
     validate_prefix_args_against_root_params, CommandSignatureLayout, FallbackCheckInput,
     FastCheckInput, FastReject, IndirectArgDescInput, IndirectArgType, RootParamSigInfo,
-    ScratchSlotAlloc, SCRATCH_FAST_BITMAP_WORDS, SCRATCH_FAST_MAX_SLOTS,
+    ScratchAllocDiag, ScratchSlotAlloc, SCRATCH_FAST_BITMAP_WORDS, SCRATCH_FAST_MAX_SLOTS,
     SCRATCH_FAST_SLOT_STRIDE, SCRATCH_FUSION_BATCH_CAP, Tier0Mode, UploadSlotRef,
     VariantChoice,
 };
@@ -125,8 +127,9 @@ use crate::root_sig::{ensure_rs_variants, get_rs_info, RsParamLayout};
 use crate::standin::{is_supported_pso_riid, EmuStandInPso};
 use crate::stream::{inspect_stream_bytes, sanitize_gfx_pipeline_flags, AlignedStreamBuf, StreamView};
 use crate::topo_cache::{
-    build_topo_deps_key_into, current_inv_snapshot, is_upload_heap_va, note_topo_dynamic_skip,
-    notify_pso_released, plan_topo_miss, resolve_topo_deps, sanitize_resolved_index_count,
+    analyze_ms_topo_for_hash, build_topo_deps_key_into, is_upload_heap_va, note_topo_cl_bypass_skip,
+    note_topo_dynamic_skip, notify_pso_released, plan_topo_miss, register_ms_dxbc_for_topo,
+    resolve_topo_deps, sanitize_resolved_index_count, topo_analysis_is_cached,
     topo_cache_budget_bytes, topo_cache_enabled, try_promote_pending_rb, TopoCacheStore,
     TopoCompactor, TopoDeps, TopoDynamicSig, TopoGpuEntry, TopoMissPlan, TopoRbHandle,
     TopologyCacheKey, COMPACT_IB_HLSL, COMPACT_MAX_COUNT_SLOTS,
@@ -151,6 +154,11 @@ const UPLOAD_MAX_BLOCKS: usize = 32;
 /// in-flight submitted GPU work whose fence has not completed yet.
 const FENCE_WAIT_BUDGET_MS: u64 = 2000;
 const FENCE_WAIT_POLL_US: u64 = 100;
+/// Short bounded wait budget when scratch occupancy is blocked only by
+/// unsubmitted (`fence == 0`) owners. Never burns the full 2 s game-thread
+/// budget on blockers that may never obtain a device fence.
+const UNSUBMITTED_SCRATCH_WAIT_BUDGET_MS: u64 = 4;
+const UNSUBMITTED_SCRATCH_YIELD_US: u64 = 200;
 /// Generous bounded wait when pacing blocks a new submission behind an
 /// uncompleted in-flight cap slot (never hangs the game thread forever).
 const PACING_WAIT_BUDGET_MS: u64 = 5_000;
@@ -177,6 +185,31 @@ static TOPO_RESOLVED_CLAMP_LOGS: AtomicU64 = AtomicU64::new(0);
 static UPLOAD_SKIP_CHUNK_LOGS: AtomicU64 = AtomicU64::new(0);
 static SCRATCH_CLAMPED_COUNT: AtomicU64 = AtomicU64::new(0);
 
+thread_local! {
+    /// Thread-local diagnostic of the most recent definitive scratch
+    /// allocation failure; consumed by `capture_dispatch_mesh_reason` only on
+    /// `scratch_alloc_failed` (zero cost on success/other reasons).
+    static SCRATCH_ALLOC_DIAG: Cell<Option<ScratchAllocDiag>> = const { Cell::new(None) };
+}
+
+/// Takes (and clears) the diagnostic captured by a definitive scratch
+/// allocation failure on the current thread, if any.
+pub fn take_scratch_alloc_diag() -> Option<ScratchAllocDiag> {
+    SCRATCH_ALLOC_DIAG.with(|cell| cell.take())
+}
+
+fn record_scratch_alloc_diag(d: &EmuDevice, needed_bytes: u64) {
+    let (free_slots, max_run) =
+        scratch_fast_bitmap_free_stats(&d.scratch_fast_used, d.scratch_fast_slot_count);
+    SCRATCH_ALLOC_DIAG.with(|cell| {
+        cell.set(Some(ScratchAllocDiag {
+            needed_bytes,
+            free_slots,
+            max_run,
+        }))
+    });
+}
+
 /// Records an infeasible scratch allocation (never silently truncates).
 /// Increments [`debug_scratch_clamped`] and emits a CAPTURE=1 `warn` event.
 fn note_scratch_clamped(reason: &str, used_idx_bytes: u64) {
@@ -200,6 +233,7 @@ pub fn debug_scratch_clamped() -> u64 {
 /// Resets diagnostic scratch counters (clamped/allocation failures).
 pub fn debug_reset_scratch_stats() {
     SCRATCH_CLAMPED_COUNT.store(0, Ordering::Release);
+    let _ = take_scratch_alloc_diag();
 }
 
 fn log_topo_skipped_enhanced_barriers() {
@@ -867,7 +901,7 @@ struct DeferredFallback {
 struct EmuPso {
     layout_hash: u64,
     mesh_group_id: u64,
-    #[allow(dead_code)]
+    /// Unique MS DXBC hash; references the global byte pool/analysis cache.
     ms_hash64: u64,
     #[allow(dead_code)]
     root_sig_hash64: u64,
@@ -902,10 +936,13 @@ struct EmuPso {
     fallback: VariantInfo,
     deferred_fallback: Option<DeferredFallback>,
     tier0: Tier0Info,
-    /// Saved raw MS DXBC for lazy `static_topo` analysis on first `DispatchMesh`
-    /// (zero DXIL parsing during `CreatePipelineState` / `ColdStart`).
-    ms_dxbc_for_topo: Option<Vec<u8>>,
+    /// Per-PSO resolved topology dependencies (lazy on first eligible
+    /// `DispatchMesh`). The expensive DXIL analysis itself is cached globally
+    /// by `ms_hash64`; `resolve_topo_deps` per PSO is cheap.
     topo_deps: Option<TopoDeps>,
+    /// `true` when the low-hit adaptive budget suppressed analysis for this PSO
+    /// (treated as ineligible/fallback FAST until a probe or hit reset).
+    topo_analysis_suppressed: bool,
 }
 
 // SAFETY: Always accessed behind `Mutex<EmuPso>` inside process-lifetime leaked memory.
@@ -1779,6 +1816,27 @@ impl SmallRangeList {
         }
     }
 
+    /// Replaces an exact interval `(lo, old_hi)` with `(lo, new_hi)` (used to
+    /// extend a compact slot-run reservation when a same-CL run grows), or
+    /// inserts the new interval when the old one is not present.
+    fn extend_exact(&mut self, lo: u64, old_hi: u64, new_hi: u64) {
+        if new_hi <= old_hi {
+            return;
+        }
+        let n = self.inline_len as usize;
+        for r in &mut self.inline[..n] {
+            if *r == (lo, old_hi) {
+                *r = (lo, new_hi);
+                return;
+            }
+        }
+        if let Some(r) = self.spill.iter_mut().find(|r| **r == (lo, old_hi)) {
+            *r = (lo, new_hi);
+            return;
+        }
+        self.push_unique(lo, new_hi);
+    }
+
     #[inline]
     fn is_empty(&self) -> bool {
         self.inline_len == 0 && self.spill.is_empty()
@@ -1817,6 +1875,40 @@ struct ScratchOwner {
     /// Write-only trash write footprints (`[base+K_TRASH_OFFSET, +16B)`).
     /// Trash may overlap other owners' trash but never any live range.
     trash: SmallRangeList,
+}
+
+/// True when `alloc` (live or write-only trash ranges) cannot coexist with
+/// `owner` (live or alien trash): live-vs-live, live-vs-trash and trash-vs-live
+/// conflict; trash-vs-trash overlap is allowed.
+fn alloc_conflicts_owner(
+    cand_live: &[(u64, u64); 3],
+    cand_tlo: u64,
+    cand_thi: u64,
+    owner: &ScratchOwner,
+) -> bool {
+    for &(alo, ahi) in cand_live {
+        if alo >= ahi {
+            continue;
+        }
+        for (olo, ohi) in owner.ranges.iter() {
+            if alo < ohi && olo < ahi {
+                return true;
+            }
+        }
+        for (tlo, thi) in owner.trash.iter() {
+            if alo < thi && tlo < ahi {
+                return true;
+            }
+        }
+    }
+    if cand_tlo < cand_thi {
+        for (olo, ohi) in owner.ranges.iter() {
+            if cand_tlo < ohi && olo < cand_thi {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 /// Diagnostic view of one active scratch owner range (for GPU tests and
@@ -1907,6 +1999,10 @@ struct EmuDevice {
     /// Diagnostic counters for TopologyCache batch planning (tests).
     topo_plan_calls: u64,
     topo_can_admit_calls: u64,
+    /// Number of `ID3D12Fence::GetCompletedValue` queries issued for the
+    /// TopologyCache fence (diagnostic: `refresh_topo_retire` must avoid COM
+    /// queries when `pending_release` is empty).
+    topo_fence_queries: AtomicU64,
 }
 
 impl EmuDevice {
@@ -2024,26 +2120,69 @@ impl EmuDevice {
             if skip_owner_cl != u64::MAX && o.owner_cl == skip_owner_cl {
                 continue;
             }
-            for &(alo, ahi) in &cand_live {
-                if alo >= ahi {
-                    continue;
-                }
-                for (olo, ohi) in o.ranges.iter() {
-                    if alo < ohi && olo < ahi {
-                        return true;
-                    }
-                }
-                for (tlo, thi) in o.trash.iter() {
-                    if alo < thi && tlo < ahi {
-                        return true;
-                    }
+            if alloc_conflicts_owner(&cand_live, cand_tlo, cand_thi, o) {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Conflict check for a same-CL run reuse/growth candidate against foreign
+    /// owners and legacy (`slot_len == 0`) owners. Same-CL AS and own compact
+    /// slot runs are ordered by the CL's own barriers and skipped.
+    fn scratch_alloc_conflicts_legacy_or_foreign(
+        &self,
+        owner_cl: u64,
+        alloc: &ScratchSlotAlloc,
+        skip_owner_idx: usize,
+    ) -> bool {
+        let cand_live = alloc.live_ranges();
+        let (cand_tlo, cand_thi) = alloc.trash_range();
+        for (idx, o) in self.scratch_owners.iter().enumerate() {
+            if idx == skip_owner_idx {
+                continue;
+            }
+            if o.owner_cl == owner_cl
+                && (o.kind == ScratchOwnerKind::As || o.slot_len > 0)
+            {
+                continue;
+            }
+            if alloc_conflicts_owner(&cand_live, cand_tlo, cand_thi, o) {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Conflict check for extending an existing owner's reserved slot-run range
+    /// `[old_end, new_end)` against other owners (foreign + legacy).
+    fn scratch_extension_conflicts_owners(
+        &self,
+        owner_cl: u64,
+        skip_owner_idx: usize,
+        old_end: u64,
+        new_end: u64,
+    ) -> bool {
+        if old_end >= new_end {
+            return false;
+        }
+        for (idx, o) in self.scratch_owners.iter().enumerate() {
+            if idx == skip_owner_idx {
+                continue;
+            }
+            if o.owner_cl == owner_cl
+                && (o.kind == ScratchOwnerKind::As || o.slot_len > 0)
+            {
+                continue;
+            }
+            for (olo, ohi) in o.ranges.iter() {
+                if old_end < ohi && olo < new_end {
+                    return true;
                 }
             }
-            if cand_tlo < cand_thi {
-                for (olo, ohi) in o.ranges.iter() {
-                    if cand_tlo < ohi && olo < cand_thi {
-                        return true;
-                    }
+            for (tlo, thi) in o.trash.iter() {
+                if old_end < thi && tlo < new_end {
+                    return true;
                 }
             }
         }
@@ -2081,6 +2220,7 @@ impl EmuDevice {
     /// Current completed value of the dedicated TopologyCache fence (`0` when
     /// no dedicated fence exists).
     fn completed_topo_fence(&self) -> u64 {
+        self.topo_fence_queries.fetch_add(1, Ordering::Relaxed);
         self.topo_fence
             .as_ref()
             // SAFETY: Fence is live and owned by this device.
@@ -2090,11 +2230,21 @@ impl EmuDevice {
 
     /// Syncs global invalidations and drains retired `TopologyCache` entries
     /// whose per-entry last-use fence completed on the dedicated topo fence.
+    /// The COM `GetCompletedValue` query is skipped entirely when no retired
+    /// entry is awaiting release; sync still runs (lock-free atomics).
     fn refresh_topo_retire(&mut self) {
         self.topo_cache.sync_global_invalidations();
-        let completed = self.completed_topo_fence();
-        self.topo_cache.drain_released(completed);
+        if refresh_topo_retire_needs_fence(self.topo_cache.pending_release_len()) {
+            let completed = self.completed_topo_fence();
+            self.topo_cache.drain_released(completed);
+        }
     }
+}
+
+/// Pure gate for `EmuDevice::refresh_topo_retire`: the COM fence query is only
+/// needed when at least one retired entry waits for GPU completion.
+fn refresh_topo_retire_needs_fence(pending_release_len: usize) -> bool {
+    pending_release_len != 0
 }
 
 impl Drop for EmuDevice {
@@ -2306,6 +2456,7 @@ unsafe fn get_or_create_emu_device(
                     topo_tracked_vas_scratch: Vec::new(),
                     topo_plan_calls: 0,
                     topo_can_admit_calls: 0,
+                    topo_fence_queries: AtomicU64::new(0),
                 }),
             }));
             g.insert(key, leaked);
@@ -3411,10 +3562,14 @@ fn alloc_fallback_base(
     let mut obstacles_trash: Vec<(u64, u64)> = Vec::new();
     let mut forbidden_bases: Vec<u64> = Vec::new();
     for o in &d.scratch_owners {
-        // Same-CL reuse is ordered by barriers; only foreign owners and the
-        // CL's own FAST full-window reservations block a new base. Same-CL
-        // AS/FALLBACK owners are skipped so AS+non-AS interleaving works.
-        if o.owner_cl == owner_cl && o.kind != ScratchOwnerKind::Fast {
+        // Same-CL reuse is ordered by barriers; only foreign owners, the CL's
+        // own FAST full-window reservations and slot-run reservations block a
+        // new base. Same-CL AS / legacy (slot_len == 0) owners are skipped so
+        // AS+non-AS interleaving and same-CL fallback reuse keep working.
+        if o.owner_cl == owner_cl
+            && (o.kind == ScratchOwnerKind::As
+                || (o.kind == ScratchOwnerKind::Fallback && o.slot_len == 0))
+        {
             continue;
         }
         forbidden_bases.push(o.base);
@@ -3584,13 +3739,105 @@ fn fallback_base_feasible(
     .is_some()
 }
 
-/// Allocates one scratch item for `s`: FAST items use the CL's owned 4 MiB
-/// slot, tightly packed sequentially via the O(1) pure allocator
-/// [`crate::logic::try_alloc_scratch_fast_seq`] (no Vec/heap/interval sorting).
-/// Oversized index-only items (>4 MiB), window exhaustion or no free FAST slot
-/// route to a non-overlapping large/fallback base (`index_only = true`).
-/// FALLBACK items use one per-batch base from `emu_scratch_fallback_bases`
-/// (index = pending batch length) or allocate a new non-overlapping base.
+/// Allocates a dedicated large/fallback base for an index-only FAST item
+/// (`used_idx_bytes <= K_SCRATCH_CAP`) that cannot fit a compact slot run by
+/// size. Uses the obstacle-aware fallback base allocator (`index_only = true`,
+/// all active owners including complete FAST slot runs are obstacles) and
+/// registers a legacy-style `Fallback` owner (`slot_len == 0`) reserving its
+/// live/trash ranges so cleanup/drain and conflict counters stay coherent.
+///
+/// Returns `Occupied` when the request fits geometrically but active owners
+/// block every candidate base (caller drains/waits on fences), and
+/// `Infeasible` only when the item cannot fit by size/geometry.
+fn alloc_dedicated_index_only_base(
+    d: &mut EmuDevice,
+    s: &mut ClState,
+    used_idx_bytes: u64,
+    idx_region: u64,
+    compacted: bool,
+    vertex_bytes: u64,
+) -> Result<ScratchSlotAlloc, ScratchAllocError> {
+    let slot = s.pending_allocs.len() as u32;
+    let Some(base) = alloc_fallback_base(
+        d,
+        s.id,
+        s.emu_scratch_gen,
+        &s.pending_allocs,
+        used_idx_bytes,
+        idx_region,
+        0,
+        true,
+        compacted,
+        vertex_bytes,
+    ) else {
+        return Err(if fallback_base_feasible(
+            d,
+            used_idx_bytes,
+            idx_region,
+            0,
+            true,
+            compacted,
+            vertex_bytes,
+        ) {
+            ScratchAllocError::Occupied
+        } else {
+            ScratchAllocError::Infeasible
+        });
+    };
+    let Some(alloc) = crate::logic::try_alloc_scratch_at_base(
+        &s.pending_allocs,
+        &[],
+        slot,
+        base,
+        d.scratch_total_bytes,
+        used_idx_bytes,
+        idx_region,
+        0,
+        true,
+        compacted,
+        vertex_bytes,
+    ) else {
+        return Err(ScratchAllocError::Infeasible);
+    };
+    d.touch_scratch_owner(
+        s.id,
+        s.emu_scratch_gen,
+        ScratchOwnerKind::Fallback,
+        base,
+        &alloc,
+    );
+    s.emu_scratch_has_owner = true;
+    Ok(alloc)
+}
+
+/// True when `[lo, hi)` conflicts with any pending allocation's live or trash
+/// range of the current fusion batch.
+fn scratch_range_conflicts_allocs(allocs: &[ScratchSlotAlloc], lo: u64, hi: u64) -> bool {
+    if lo >= hi {
+        return false;
+    }
+    for a in allocs {
+        for (alo, ahi) in a.live_ranges() {
+            if alo < ahi && lo < ahi && alo < hi {
+                return true;
+            }
+        }
+        let (tlo, thi) = a.trash_range();
+        if tlo < thi && lo < thi && tlo < hi {
+            return true;
+        }
+    }
+    false
+}
+
+/// Allocates one scratch item for `s`: FAST items use the CL's owned compact
+/// slot runs (flexible same-CL reuse with in-place growth, see
+/// [`crate::logic::scratch_fast_reuse_run_index`] /
+/// [`crate::logic::scratch_fast_grow_run_len`]). Items whose compact run cannot
+/// fit the bitmap by size route to a dedicated fallback/large base
+/// (`index_only = true`). FALLBACK items use one per-batch base from
+/// `emu_scratch_fallback_bases` (index = pending batch length) or allocate a new
+/// non-overlapping base.
 ///
 /// Waiting/retrying for in-flight owners is handled by [`alloc_cl_scratch_item`].
 #[allow(clippy::too_many_arguments)]
@@ -3621,10 +3868,7 @@ fn alloc_cl_scratch_item_attempt(
         // larger runs, no heap allocations on the hot path.
         let run = scratch_slot_run_len(used_idx_bytes);
         let slot_count = d.scratch_fast_slot_count;
-        if run == 0
-            || run > slot_count
-            || slot_count as usize > SCRATCH_FAST_BITMAP_WORDS * 64
-        {
+        if run == 0 || slot_count as usize > SCRATCH_FAST_BITMAP_WORDS * 64 {
             return Err(ScratchAllocError::Infeasible);
         }
         // AS reserves the whole scratch exclusively across distinct CLs.
@@ -3638,18 +3882,32 @@ fn alloc_cl_scratch_item_attempt(
         {
             return Err(ScratchAllocError::Occupied);
         }
-        // Legacy non-slot owners (fallback bases) may occupy arbitrary ranges;
-        // in the common case there are none, so no owner scan/conflict check.
+        if run > slot_count {
+            // The compact slot bitmap cannot represent this run by size
+            // (e.g. 750..765 slots at 96 MiB or >366 at 72 MiB). Route to a
+            // dedicated index-only base instead of dropping the draw.
+            return alloc_dedicated_index_only_base(
+                d,
+                s,
+                used_idx_bytes,
+                idx_region,
+                compacted,
+                vertex_bytes,
+            );
+        }
+        // Legacy non-slot owners (fallback/large bases) may occupy arbitrary
+        // ranges; in the common case there are none, so no owner scan/conflict
+        // check.
         let has_legacy = d.scratch_legacy_fallback_owner_count > 0
             && d.scratch_owners.iter().any(|o| {
                 o.slot_len == 0 && o.kind != ScratchOwnerKind::As && o.owner_cl != s.id
             });
-        // Same-CL slot-run reuse (O(1) amortized, no owner scan): the CL keeps
-        // a compact list of slot runs it owns for the current recording
-        // generation and a per-fusion-batch cursor. Sequential same-CL reuse is
-        // ordered by its own barriers (matching historical window reuse), and
-        // each pending item consumes the next distinct run index. Mixed
-        // non-FAST pending allocations fall back to validating against pending.
+        // Same-CL flexible reuse (O(1) typical, first-fit from the cursor, no
+        // owner scan unless legacy owners exist): the CL keeps a compact list
+        // of slot runs it owns for the current recording generation and a
+        // per-fusion-batch cursor. Sequential same-CL reuse is ordered by its
+        // own barriers (matching historical window reuse), and each pending
+        // item consumes the next distinct run index via the cursor.
         let gen = s.emu_scratch_gen;
         if s.emu_scratch_slot_runs_gen != gen {
             s.emu_scratch_slot_runs.clear();
@@ -3663,21 +3921,23 @@ fn alloc_cl_scratch_item_attempt(
         }
         let has_nonfast_pending = s.emu_pending_has_nonfast_alloc;
         if !has_nonfast_pending && vertex_bytes <= 16 {
-            let cursor = s.emu_scratch_slot_reuse_cursor;
-            let mut chosen: Option<(usize, ScratchSlotAlloc)> = None;
-            for (idx, &(start, len)) in s
-                .emu_scratch_slot_runs
-                .iter()
-                .enumerate()
-                .skip(cursor)
-            {
-                if len != run
-                    || start.saturating_add(run) > slot_count
-                    || !scratch_fast_bitmap_is_set(&d.scratch_fast_used, start)
-                {
-                    continue;
-                }
+            let cursor0 = s.emu_scratch_slot_reuse_cursor;
+            let has_any_legacy = d.scratch_legacy_fallback_owner_count > 0;
+            let mut search = cursor0;
+            while let Some(idx) = scratch_fast_reuse_run_index(
+                &s.emu_scratch_slot_runs,
+                search,
+                run,
+                slot_count,
+                &d.scratch_fast_used,
+            ) {
+                let (start, len) = s.emu_scratch_slot_runs[idx];
                 let base = u64::from(start) * SCRATCH_FAST_SLOT_STRIDE;
+                // No pending-batch scan on the reuse fast path: `has_nonfast_pending`
+                // is false here (so every pending item is a FAST slot-run item) and
+                // owned runs are disjoint by construction (distinct bitmap slots),
+                // while the cursor guarantees each run index is consumed at most
+                // once per pending batch (O(1) reuse, matching v0.10.13).
                 let Some(alloc) = crate::logic::try_alloc_scratch_at_base(
                     &[],
                     &[],
@@ -3691,28 +3951,118 @@ fn alloc_cl_scratch_item_attempt(
                     compacted,
                     vertex_bytes,
                 ) else {
+                    search = idx + 1;
                     continue;
                 };
-                chosen = Some((idx, alloc));
-                break;
-            }
-            if let Some((idx, alloc)) = chosen {
-                let start = s.emu_scratch_slot_runs[idx].0;
+                if has_any_legacy && d.scratch_alloc_conflicts_other(s.id, &alloc) {
+                    search = idx + 1;
+                    continue;
+                }
                 s.emu_scratch_slot_reuse_cursor = idx + 1;
                 s.emu_scratch_has_owner = true;
                 s.emu_scratch_fast_slot = start;
                 s.emu_scratch_fast_owner_gen = gen;
                 if trace_slots_enabled() {
-                    let kind = if run == 1 {
+                    let kind = if len == 1 {
                         ScratchOwnerKind::Fast
                     } else {
                         ScratchOwnerKind::Fallback
                     };
-                    let base = alloc.base_offset;
-                    let run_end = base + u64::from(run) * SCRATCH_FAST_SLOT_STRIDE;
+                    let run_end = base + u64::from(len) * SCRATCH_FAST_SLOT_STRIDE;
                     trace_scratch_slot(s.id, kind, base, base, run_end);
                 }
                 return Ok(alloc);
+            }
+            // Grow an owned run in place when `len < run` and the adjacent
+            // bitmap slots `[start+len, start+run)` are free. Choose the
+            // largest growable owned run (least growth), earliest on ties.
+            // This is a rare fallback (no first-fit candidate was reusable);
+            // the owner is resolved once for the chosen run, keeping the hot
+            // reuse path free of owner scans.
+            let mut grow_choice: Option<(usize, ScratchSlotAlloc, u32, u32)> = None;
+            for idx in cursor0..s.emu_scratch_slot_runs.len() {
+                let (start, old_len) = s.emu_scratch_slot_runs[idx];
+                if old_len >= run {
+                    continue;
+                }
+                let Some(new_len) = scratch_fast_grow_run_len(
+                    &d.scratch_fast_used,
+                    slot_count,
+                    start,
+                    old_len,
+                    run,
+                ) else {
+                    continue;
+                };
+                let base = u64::from(start) * SCRATCH_FAST_SLOT_STRIDE;
+                let Some(alloc) = crate::logic::try_alloc_scratch_at_base(
+                    &s.pending_allocs,
+                    &[],
+                    start,
+                    base,
+                    d.scratch_total_bytes,
+                    used_idx_bytes,
+                    idx_region,
+                    0,
+                    true,
+                    compacted,
+                    vertex_bytes,
+                ) else {
+                    continue;
+                };
+                let old_end = base + u64::from(old_len) * SCRATCH_FAST_SLOT_STRIDE;
+                let new_end = base + u64::from(new_len) * SCRATCH_FAST_SLOT_STRIDE;
+                // The candidate owner is same-CL with `slot_len > 0`, so both
+                // conflict helpers skip it without needing its index.
+                if d.scratch_legacy_fallback_owner_count > 0
+                    && d.scratch_alloc_conflicts_legacy_or_foreign(s.id, &alloc, usize::MAX)
+                {
+                    continue;
+                }
+                if d.scratch_extension_conflicts_owners(s.id, usize::MAX, old_end, new_end) {
+                    continue;
+                }
+                if scratch_range_conflicts_allocs(&s.pending_allocs, old_end, new_end) {
+                    continue;
+                }
+                let replace = grow_choice
+                    .as_ref()
+                    .is_none_or(|(_, _, _, best_old)| old_len > *best_old);
+                if replace {
+                    grow_choice = Some((idx, alloc, new_len, old_len));
+                }
+            }
+            if let Some((idx, alloc, new_len, old_len)) = grow_choice {
+                let (start, _) = s.emu_scratch_slot_runs[idx];
+                if let Some(owner_idx) = d.scratch_owners.iter().position(|o| {
+                    scratch_owner_active(o.owner_cl, o.gen, s.id, gen)
+                        && o.slot_start == start
+                        && o.slot_len == old_len
+                }) {
+                    let base = u64::from(start) * SCRATCH_FAST_SLOT_STRIDE;
+                    let old_end = base + u64::from(old_len) * SCRATCH_FAST_SLOT_STRIDE;
+                    let new_end = base + u64::from(new_len) * SCRATCH_FAST_SLOT_STRIDE;
+                    scratch_fast_bitmap_mark(
+                        &mut d.scratch_fast_used,
+                        start + old_len,
+                        new_len - old_len,
+                    );
+                    {
+                        let o = &mut d.scratch_owners[owner_idx];
+                        o.slot_len = new_len;
+                        o.ranges.extend_exact(base, old_end, new_end);
+                    }
+                    s.emu_scratch_slot_runs[idx] = (start, new_len);
+                    s.emu_scratch_slot_reuse_cursor = idx + 1;
+                    s.emu_scratch_has_owner = true;
+                    s.emu_scratch_fast_slot = start;
+                    s.emu_scratch_fast_owner_gen = gen;
+                    if trace_slots_enabled() {
+                        let kind = d.scratch_owners[owner_idx].kind;
+                        trace_scratch_slot(s.id, kind, base, base, new_end);
+                    }
+                    return Ok(alloc);
+                }
             }
         }
         let orig_hint = d.scratch_fast_scan_hint % slot_count;
@@ -3734,14 +4084,14 @@ fn alloc_cl_scratch_item_attempt(
                 return Err(ScratchAllocError::Occupied);
             };
             let base = u64::from(start) * SCRATCH_FAST_SLOT_STRIDE;
-            // Free bitmap bits already guarantee disjointness from every other
-            // slot run (including `pending_allocs`); validate geometry against
-            // an empty obstacle set (O(1)). Only rare mixed variant batches
-            // with legacy fallback pending items need the pending scan.
-            let existing: &[ScratchSlotAlloc] = if has_nonfast_pending {
-                &s.pending_allocs
-            } else {
+            // Free bitmap bits guarantee disjointness from other compact runs;
+            // validate geometry and, when the current fusion batch has pending
+            // items (including dedicated large-base allocations), also validate
+            // against those pending live/trash ranges.
+            let existing: &[ScratchSlotAlloc] = if s.pending_allocs.is_empty() {
                 &[]
+            } else {
+                &s.pending_allocs
             };
             let Some(alloc) = crate::logic::try_alloc_scratch_at_base(
                 existing,
@@ -3756,7 +4106,7 @@ fn alloc_cl_scratch_item_attempt(
                 compacted,
                 vertex_bytes,
             ) else {
-                if has_nonfast_pending
+                if !existing.is_empty()
                     && crate::logic::try_alloc_scratch_at_base(
                         &[],
                         &[],
@@ -3932,8 +4282,18 @@ fn alloc_cl_scratch_item_attempt(
     }
 }
 
+/// Whether an `Occupied` scratch miss with no in-flight submitted owner should
+/// enter the bounded unsubmitted wait: only when the CL has no pending batch
+/// to flush (otherwise the caller flushes and retries immediately).
+fn unsubmitted_wait_applicable(pending_allocs_len: usize, min_inflight: Option<u64>) -> bool {
+    min_inflight.is_none() && pending_allocs_len == 0
+}
+
 /// Allocates one scratch item for `s`, waiting boundedly for in-flight
 /// submitted owner fences to complete when occupancy blocks the request.
+/// Unsubmitted-only blockers get a short bounded yield/recheck budget instead
+/// of hanging the game thread for the full fence budget, except when the CL has
+/// a pending batch to flush (immediate `None`, caller flushes + retries).
 ///
 /// # Safety
 /// Caller holds the device serialization lock (`inner`).
@@ -3949,6 +4309,7 @@ unsafe fn alloc_cl_scratch_item(
     vertex_bytes: u64,
 ) -> Option<ScratchSlotAlloc> {
     let deadline = Instant::now() + Duration::from_millis(FENCE_WAIT_BUDGET_MS);
+    let mut unsubmitted_deadline: Option<Instant> = None;
     loop {
         match alloc_cl_scratch_item_attempt(
             d,
@@ -3964,17 +4325,50 @@ unsafe fn alloc_cl_scratch_item(
             Err(ScratchAllocError::BatchFull) => return None,
             Err(ScratchAllocError::Infeasible) => {
                 note_scratch_clamped("infeasible", used_idx_bytes);
+                record_scratch_alloc_diag(d, used_idx_bytes);
                 return None;
             }
             Err(ScratchAllocError::Occupied) => {
                 d.drain_scratch_owners();
                 let completed = d.completed_device_fence();
                 if Instant::now() >= deadline {
+                    record_scratch_alloc_diag(d, used_idx_bytes);
                     return None;
                 }
-                let target = d.min_inflight_scratch_fence(completed)?;
-                if !wait_device_fence_at_least(d, target, deadline) {
+                let min_inflight = d.min_inflight_scratch_fence(completed);
+                if let Some(target) = min_inflight {
+                    if target > completed
+                        && !wait_device_fence_at_least(d, target, deadline)
+                    {
+                        record_scratch_alloc_diag(d, used_idx_bytes);
+                        return None;
+                    }
+                    continue;
+                }
+                // Only unsubmitted owners (fence == 0) block progress. If this
+                // CL already has a pending batch, return None immediately so
+                // the caller flushes it and retries (v0.10.13 fast path, no
+                // sleep); only the wait below helps when there is nothing to flush.
+                if !unsubmitted_wait_applicable(s.pending_allocs.len(), min_inflight) {
                     return None;
+                }
+                // Retry with a short bounded wait so another thread can submit
+                // its CL, never burning the full 2 s game-thread budget on
+                // blockers that cannot drain locally.
+                let udl = *unsubmitted_deadline.get_or_insert_with(|| {
+                    Instant::now()
+                        + Duration::from_millis(UNSUBMITTED_SCRATCH_WAIT_BUDGET_MS)
+                });
+                if Instant::now() >= udl {
+                    record_scratch_alloc_diag(d, used_idx_bytes);
+                    return None;
+                }
+                std::thread::yield_now();
+                let rem = udl.saturating_duration_since(Instant::now());
+                let slice =
+                    Duration::from_micros(UNSUBMITTED_SCRATCH_YIELD_US).min(rem);
+                if !slice.is_zero() {
+                    std::thread::sleep(slice);
                 }
             }
         }
@@ -4108,6 +4502,18 @@ pub fn debug_topo_plan_stats(dev: *mut c_void) -> (u64, u64) {
         return (0, 0);
     };
     (d.topo_plan_calls, d.topo_can_admit_calls)
+}
+
+/// Number of COM `GetCompletedValue` queries issued on the device's dedicated
+/// TopologyCache fence (diagnostic/test counter).
+pub fn debug_topo_fence_queries(dev: *mut c_void) -> u64 {
+    let Some(ds) = find_emu_device(dev as usize) else {
+        return 0;
+    };
+    let Ok(d) = ds.inner.lock() else {
+        return 0;
+    };
+    d.topo_fence_queries.load(Ordering::Relaxed)
 }
 
 // ---------------------------------------------------------------------------
@@ -5479,6 +5885,9 @@ pub unsafe fn handle_create_mesh_pipeline_state(
                                 None
                             };
 
+                            if topo_cache_enabled() {
+                                register_ms_dxbc_for_topo(entry.ms_hash64, ms_bytes);
+                            }
                             let emu = Box::leak(Box::new(Mutex::new(EmuPso {
                                 layout_hash: entry.layout_hash,
                                 mesh_group_id: entry.mesh_group_id,
@@ -5530,12 +5939,8 @@ pub unsafe fn handle_create_mesh_pipeline_state(
                                     },
                                     None => Tier0Info::default(),
                                 },
-                                ms_dxbc_for_topo: if topo_cache_enabled() {
-                                    Some(ms_bytes.to_vec())
-                                } else {
-                                    None
-                                },
                                 topo_deps: None,
+                                topo_analysis_suppressed: false,
                             })));
                             // SAFETY: `dev`/`compute_rs`/`gfx_rs` are live COM objects and
                             // `ops` holds unhooked originals; `emu` is address-stable (leaked).
@@ -6183,6 +6588,9 @@ pub unsafe fn handle_create_mesh_pipeline_state(
     let _ = entry_flags;
     let _ = MregOutputTopology::Triangle;
 
+    if topo_cache_enabled() && !has_as && !is_line {
+        register_ms_dxbc_for_topo(ms_hash64, ms_bytes);
+    }
     let emu = Box::leak(Box::new(Mutex::new(EmuPso {
         layout_hash,
         mesh_group_id: mgid,
@@ -6218,12 +6626,8 @@ pub unsafe fn handle_create_mesh_pipeline_state(
         fallback: fb_var,
         deferred_fallback,
         tier0: tier0_info,
-        ms_dxbc_for_topo: if topo_cache_enabled() && !has_as && !is_line {
-            Some(ms_bytes.to_vec())
-        } else {
-            None
-        },
         topo_deps: None,
+        topo_analysis_suppressed: false,
     })));
 
     // Select the real game-visible handle now that all variant PSOs exist.
@@ -8075,41 +8479,65 @@ pub unsafe fn handle_dispatch_mesh_reason(
     // On MISS (Frame 1): run FAST CS (+ deterministic 3-pass compactor when
     // `const_prim_count != max_prims`) into a persistent DEFAULT buffer.
     // -----------------------------------------------------------------------
-    if sel.choice == VariantChoice::Fast
+    let topo_variant_eligible = topo_cache_enabled()
+        && sel.choice == VariantChoice::Fast
         && e.fast.available
         && !e.has_as
         && !e.is_line
         && !e.fast.compacted
         && e.fast.index_r16
         && e.fast.max_groups > 0
-        && e.fast.max_prims > 0
-        && topo_cache_enabled()
-        && s.enhanced_barriers_seen
-    {
+        && e.fast.max_prims > 0;
+    if topo_variant_eligible && s.enhanced_barriers_seen {
         log_topo_skipped_enhanced_barriers();
     }
-    if sel.choice == VariantChoice::Fast
-        && e.fast.available
-        && !e.has_as
-        && !e.is_line
-        && !e.fast.compacted
-        && e.fast.index_r16
-        && e.fast.max_groups > 0
-        && e.fast.max_prims > 0
-        && topo_cache_enabled()
-        && !s.enhanced_barriers_seen
-    {
-        if e.topo_deps.is_none() {
-            let deps = if let Some(ms_bytes) = e.ms_dxbc_for_topo.take() {
-                match mh_dxil::analyze_static_topology_eligibility_from_dxbc(&ms_bytes) {
-                    Ok(info) => resolve_topo_deps(&info, &e.rs_params),
-                    Err(_) => TopoDeps::default(),
-                }
-            } else {
-                TopoDeps::default()
-            };
-            e.topo_deps = Some(deps);
+    let direct_topo_route = topo_variant_eligible && !s.enhanced_barriers_seen;
+    if direct_topo_route && s.topo_auto_bypass {
+        // Per-CL fast bypass: after repeated all-miss dispatches skip the
+        // whole TopologyCache route before DXIL analysis/build_key/plan until
+        // reset or a hit (fall through to generic FAST). If the PSO dynamic
+        // detector is also in cooldown, account the adaptive skip there first
+        // (its bounded re-probe cadence stays observable).
+        let pso_key = if e.mesh_group_id != 0 {
+            e.mesh_group_id
+        } else {
+            e.layout_hash
+        };
+        if d.topo_cache.topo_dynamic_should_skip(pso_key) {
+            note_topo_dynamic_skip();
+        } else {
+            note_topo_cl_bypass_skip();
         }
+    }
+    if direct_topo_route && !s.topo_auto_bypass {
+        let mut low_hit_blocked = false;
+        if e.topo_deps.is_none() {
+            let allow_analysis = if e.topo_analysis_suppressed {
+                d.topo_cache.low_hit_probe_dispatch()
+            } else if topo_analysis_is_cached(e.ms_hash64) {
+                true
+            } else {
+                d.topo_cache.low_hit_new_analysis_allowed(false)
+            };
+            if allow_analysis {
+                let (info, performed) = analyze_ms_topo_for_hash(e.ms_hash64);
+                if performed {
+                    d.topo_cache.note_low_hit_new_analysis();
+                }
+                let deps = match info {
+                    Some(info) => resolve_topo_deps(&info, &e.rs_params),
+                    None => TopoDeps::default(),
+                };
+                e.topo_deps = Some(deps);
+                e.topo_analysis_suppressed = false;
+            } else {
+                // Low-hit adaptive bypass: treat as ineligible/fallback FAST
+                // for this dispatch; probe/retry on interval or hit reset.
+                e.topo_analysis_suppressed = true;
+                low_hit_blocked = true;
+            }
+        }
+        if !low_hit_blocked {
         if let Some(ref deps) = e.topo_deps {
             if deps.eligible {
                 let pso_key = if e.mesh_group_id != 0 {
@@ -9022,11 +9450,13 @@ pub unsafe fn handle_dispatch_mesh_reason(
                                         s.emu_bound_off_valid = true;
                                         s.emu_bound_off = off;
 
-                                        let inv = current_inv_snapshot();
                                         let entry_bytes = alloc_bytes + 256;
                                         let tracked_vas = d.topo_tracked_vas_scratch.clone();
+                                        // Publishes active/direct counters before
+                                        // snapshotting and validates the snapshot
+                                        // after insert (rejects/rolls back stale).
                                         let (entry_id, inserted_active) =
-                                            d.topo_cache.insert_or_defer(
+                                            d.topo_cache.insert_or_defer_fresh(
                                                 key,
                                                 TopoGpuEntry {
                                                     ib_res,
@@ -9043,7 +9473,6 @@ pub unsafe fn handle_dispatch_mesh_reason(
                                                 tracked_vas,
                                                 deps.has_table_dep,
                                                 entry_bytes,
-                                                inv,
                                             );
                                         // Active insert starts with pending_uses=0 and
                                         // is marked exactly once here; a deferred
@@ -9090,9 +9519,11 @@ pub unsafe fn handle_dispatch_mesh_reason(
                         };
                         if any_hit || all_stable_hits {
                             d.topo_cache.topo_dynamic_record_hit(pso_key);
+                            s.note_topo_hit();
                         } else if emitted_any {
                             d.topo_cache
                                 .topo_dynamic_record_all_miss(pso_key, dynamic_sig);
+                            s.note_topo_all_miss();
                         }
                         if handled_all {
                             return (true, "none");
@@ -9126,10 +9557,12 @@ pub unsafe fn handle_dispatch_mesh_reason(
                                     cz,
                                 },
                             );
+                            s.note_topo_all_miss();
                         }
                     }
                 }
             }
+        }
         }
     }
 
@@ -13526,6 +13959,71 @@ mod tests {
     }
 
     #[test]
+    fn scratch_alloc_diag_thread_local_and_capture_line_contract() {
+        // Thread-local snapshot is take-once and cleared by take/reset.
+        let diag = ScratchAllocDiag {
+            needed_bytes: 151_296,
+            free_slots: 13,
+            max_run: 4,
+        };
+        SCRATCH_ALLOC_DIAG.with(|cell| cell.set(Some(diag)));
+        assert_eq!(take_scratch_alloc_diag(), Some(diag));
+        assert_eq!(take_scratch_alloc_diag(), None);
+        SCRATCH_ALLOC_DIAG.with(|cell| cell.set(Some(diag)));
+        debug_reset_scratch_stats();
+        assert_eq!(take_scratch_alloc_diag(), None);
+
+        // Base line is unchanged and byte-identical with no diag.
+        let base = crate::cache::format_dispatch_mesh_capture_line(
+            4,
+            1,
+            1,
+            false,
+            true,
+            "scratch_alloc_failed",
+        );
+        let none = crate::cache::format_dispatch_mesh_capture_line_with_diag(
+            4,
+            1,
+            1,
+            false,
+            true,
+            "scratch_alloc_failed",
+            None,
+        );
+        assert_eq!(none, base);
+        let with_diag = crate::cache::format_dispatch_mesh_capture_line_with_diag(
+            4,
+            1,
+            1,
+            false,
+            true,
+            "scratch_alloc_failed",
+            Some(&diag),
+        );
+        assert_eq!(
+            with_diag,
+            r#"{"type":"dispatch_mesh","x":4,"y":1,"z":1,"emulated":false,"indirect":true,"skip_reason":"scratch_alloc_failed","needed_bytes":151296,"free_slots":13,"max_run":4}"#
+        );
+        // Diag fields are never attached to successful or other skip reasons.
+        for (emulated, reason) in [(true, "scratch_alloc_failed"), (false, "pso_rejected")] {
+            let expected =
+                crate::cache::format_dispatch_mesh_capture_line(4, 1, 1, emulated, true, reason);
+            let got = crate::cache::format_dispatch_mesh_capture_line_with_diag(
+                4,
+                1,
+                1,
+                emulated,
+                true,
+                reason,
+                Some(&diag),
+            );
+            assert_eq!(got, expected);
+            assert!(!got.contains("needed_bytes"));
+        }
+    }
+
+    #[test]
     fn execute_indirect_reason_wrapper_not_mesh_and_skip_reason() {
         let _g = INDIRECT_TEST_LOCK
             .lock()
@@ -13589,5 +14087,27 @@ mod tests {
         unsafe {
             register_command_signature(fake_sig, ptr::null(), ptr::null_mut(), false);
         }
+    }
+
+    #[test]
+    fn unsubmitted_wait_skips_when_pending_allocs_present() {
+        // Pending batch: return None immediately so caller flushes + retries.
+        assert!(!unsubmitted_wait_applicable(1, None));
+        assert!(!unsubmitted_wait_applicable(32, None));
+        // Nothing to flush: bounded unsubmitted wait applies.
+        assert!(unsubmitted_wait_applicable(0, None));
+        // Submitted in-flight owner: handled by the fence wait path, not here.
+        assert!(!unsubmitted_wait_applicable(0, Some(7)));
+    }
+
+    #[test]
+    fn refresh_topo_retire_only_queries_fence_with_pending_release() {
+        assert!(!refresh_topo_retire_needs_fence(0));
+        assert!(refresh_topo_retire_needs_fence(1));
+        assert!(refresh_topo_retire_needs_fence(7));
+        // Empty pending queue: `drain_released` is a no-op (no COM work).
+        let mut store: TopoCacheStore<u32> = TopoCacheStore::new(4096);
+        assert_eq!(store.pending_release_len(), 0);
+        assert_eq!(store.drain_released(123), 0);
     }
 }

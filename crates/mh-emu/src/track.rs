@@ -15,7 +15,7 @@ use mh_d3d12_raw::types::{
 };
 
 use crate::logic::{ScratchSlotAlloc, UploadSlotRef};
-use crate::topo_cache::TopologyCacheKey;
+use crate::topo_cache::{TopologyCacheKey, TOPO_CL_MISS_BYPASS_THRESHOLD};
 
 pub const MAX_ROOT_PARAMS: usize = 64;
 pub const MAX_CONST_DWORDS: usize = 1024;
@@ -263,6 +263,14 @@ pub struct ClState {
     /// Legacy `ResourceBarrier` calls must not be mixed with Enhanced Barriers on the same
     /// command list, so `TopologyCache` is disabled fail-safe for such lists.
     pub enhanced_barriers_seen: bool,
+
+    /// Consecutive all-miss TopologyCache dispatches on this command list (reset
+    /// on any hit, `full_reset` and `emu_upload_reset`).
+    pub topo_miss_streak: u32,
+    /// `true` once `topo_miss_streak` reached [`TOPO_CL_MISS_BYPASS_THRESHOLD`]:
+    /// the whole TopologyCache route is skipped (before DXIL analysis/build_key/
+    /// plan) until reset or a hit.
+    pub topo_auto_bypass: bool,
 }
 
 static NEXT_CL_ID: AtomicU64 = AtomicU64::new(1);
@@ -336,6 +344,29 @@ impl ClState {
             topo_used_set: HashSet::new(),
             topo_created_set: HashSet::new(),
             enhanced_barriers_seen: false,
+            topo_miss_streak: 0,
+            topo_auto_bypass: false,
+        }
+    }
+
+    /// Records a TopologyCache hit on this command list (clears miss streak and
+    /// any per-CL bypass).
+    #[inline]
+    pub fn note_topo_hit(&mut self) {
+        self.topo_miss_streak = 0;
+        self.topo_auto_bypass = false;
+    }
+
+    /// Records an all-miss TopologyCache route dispatch, enabling the fast
+    /// per-CL bypass after [`TOPO_CL_MISS_BYPASS_THRESHOLD`] consecutive misses.
+    #[inline]
+    pub fn note_topo_all_miss(&mut self) {
+        if self.topo_auto_bypass {
+            return;
+        }
+        self.topo_miss_streak = self.topo_miss_streak.saturating_add(1);
+        if self.topo_miss_streak >= TOPO_CL_MISS_BYPASS_THRESHOLD {
+            self.topo_auto_bypass = true;
         }
     }
 
@@ -456,6 +487,8 @@ impl ClState {
         self.compute_state_dirty = false;
         self.graphics_state_dirty = false;
         self.enhanced_barriers_seen = false;
+        self.topo_miss_streak = 0;
+        self.topo_auto_bypass = false;
         self.emu_scratch_state = EMU_SCRATCH_READ;
         self.bump();
     }
@@ -485,6 +518,8 @@ impl ClState {
         self.clear_topo_keys();
         self.emu_dirty_reset();
         self.enhanced_barriers_seen = false;
+        self.topo_miss_streak = 0;
+        self.topo_auto_bypass = false;
     }
 }
 
@@ -1166,5 +1201,44 @@ mod tests {
             assert!(!s.graphics_state_dirty);
         }
         on_cmd_destroyed(cl);
+    }
+
+    #[test]
+    fn cl_topo_miss_streak_bypasses_until_hit_or_reset() {
+        let mut s = ClState::new();
+        assert!(!s.topo_auto_bypass);
+        assert_eq!(s.topo_miss_streak, 0);
+
+        for i in 1..TOPO_CL_MISS_BYPASS_THRESHOLD {
+            s.note_topo_all_miss();
+            assert_eq!(s.topo_miss_streak, i);
+            assert!(!s.topo_auto_bypass, "streak {i} must not bypass yet");
+        }
+        s.note_topo_all_miss();
+        assert_eq!(s.topo_miss_streak, TOPO_CL_MISS_BYPASS_THRESHOLD);
+        assert!(s.topo_auto_bypass, "threshold must enable per-CL bypass");
+
+        // A hit clears both streak and bypass.
+        s.note_topo_hit();
+        assert_eq!(s.topo_miss_streak, 0);
+        assert!(!s.topo_auto_bypass);
+
+        // full_reset clears the bypass state.
+        for _ in 0..TOPO_CL_MISS_BYPASS_THRESHOLD {
+            s.note_topo_all_miss();
+        }
+        assert!(s.topo_auto_bypass);
+        s.full_reset(0);
+        assert_eq!(s.topo_miss_streak, 0);
+        assert!(!s.topo_auto_bypass);
+
+        // emu_upload_reset (new recording generation) also clears it.
+        for _ in 0..TOPO_CL_MISS_BYPASS_THRESHOLD {
+            s.note_topo_all_miss();
+        }
+        assert!(s.topo_auto_bypass);
+        s.emu_upload_reset();
+        assert_eq!(s.topo_miss_streak, 0);
+        assert!(!s.topo_auto_bypass);
     }
 }

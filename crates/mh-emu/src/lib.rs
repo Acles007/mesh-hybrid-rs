@@ -51,7 +51,8 @@ pub use engine::{
     debug_indirect_skip_count, debug_inflight_wait_count, debug_max_observed_inflight,
     debug_reset_inflight_stats, debug_reset_scratch_stats, debug_scratch_clamped,
     debug_scratch_fast_slot_count, debug_scratch_fusion_batch_cap, debug_scratch_ranges,
-    debug_scratch_total_bytes, debug_topo_cache_stats, debug_topo_plan_stats, debug_upload_slots,
+    debug_scratch_total_bytes, debug_topo_cache_stats, debug_topo_fence_queries,
+    debug_topo_plan_stats, debug_upload_slots,
     flush_emu_state_if_active, flush_pending_dispatches, get_device_native16,
     handle_create_mesh_pipeline_state, handle_dispatch_mesh, handle_dispatch_mesh_reason,
     handle_execute_command_lists, handle_execute_indirect_mesh, is_emu_pso,
@@ -59,13 +60,13 @@ pub use engine::{
     on_device_destroyed, prepare_new_compute_root_signature,
     prepare_new_graphics_root_signature, register_command_signature,
     restore_host_compute_state_if_dirty, restore_host_graphics_state_if_dirty,
-    set_barrier_fusion_override, set_device_native16, try_handle_execute_indirect_mesh,
-    try_handle_execute_indirect_mesh_reason, EmuClOps, EmuDeviceOps, ExecuteIndirectOutcome,
-    PfnQueueExecuteCommandLists, ScratchDebugRange,
+    set_barrier_fusion_override, set_device_native16, take_scratch_alloc_diag,
+    try_handle_execute_indirect_mesh, try_handle_execute_indirect_mesh_reason, EmuClOps,
+    EmuDeviceOps, ExecuteIndirectOutcome, PfnQueueExecuteCommandLists, ScratchDebugRange,
 };
 pub use logic::{
     max_inflight_submissions, set_max_inflight_override, set_scratch_pool_mb_override,
-    SCRATCH_FUSION_BATCH_CAP,
+    ScratchAllocDiag, SCRATCH_FUSION_BATCH_CAP,
 };
 pub use track::{mark_emu_compute_dirty, mark_emu_graphics_dirty};
 pub use root_sig::{
@@ -75,8 +76,12 @@ pub use root_sig::{
 };
 pub use stream::{AlignedStreamBuf, StreamView};
 pub use topo_cache::{
-    debug_reset_topo_dynamic_stats, debug_topo_active_entries, debug_topo_dynamic_skips,
-    notify_descriptor_mutated, notify_pso_released, notify_resource_mutated,
+    debug_reset_topo_analysis_stats, debug_reset_topo_dynamic_stats, debug_topo_active_direct_entries,
+    debug_topo_active_entries, debug_topo_analysis_calls, debug_topo_cl_bypass_skips,
+    debug_topo_dynamic_skips, debug_topo_inv_queue_pushes, debug_topo_ms_pool_len,
+    notify_descriptor_mutated,
+    notify_pso_released, notify_resource_mutated, register_ms_dxbc_for_topo,
     register_tracked_buffer, set_topo_cache_enabled_override, topo_cache_enabled,
-    unregister_tracked_buffer,
+    unregister_tracked_buffer, TOPO_CL_MISS_BYPASS_THRESHOLD, TOPO_LOW_HIT_ANALYSIS_BUDGET,
+    TOPO_LOW_HIT_REPROBE_INTERVAL,
 };

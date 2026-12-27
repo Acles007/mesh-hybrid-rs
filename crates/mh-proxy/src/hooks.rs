@@ -2999,7 +2999,12 @@ unsafe fn track_created_buffer_if_any(
     hr: HRESULT,
     pp_res: *mut *mut c_void,
 ) {
-    if hr < 0 || pp_res.is_null() || dim != D3D12_RESOURCE_DIMENSION_BUFFER || width == 0 {
+    if !mh_emu::topo_cache_enabled()
+        || hr < 0
+        || pp_res.is_null()
+        || dim != D3D12_RESOURCE_DIMENSION_BUFFER
+        || width == 0
+    {
         return;
     }
     // SAFETY: `pp_res` points to a valid newly-created `ID3D12Resource*`.
@@ -3041,7 +3046,7 @@ unsafe extern "system" fn hk_res_release(self_: *mut IUnknown) -> u32 {
     };
     // SAFETY: Forwards the Release call to the original slot implementation.
     let r = unsafe { o(self_) };
-    if r == 0 {
+    if r == 0 && mh_emu::topo_cache_enabled() {
         mh_emu::unregister_tracked_buffer(self_ as usize);
     }
     r
@@ -4355,22 +4360,26 @@ unsafe extern "system" fn hk_cl_barrier(
     // SAFETY: Flush deferred Barrier Fusion dispatches and restore emu state before
     // an Enhanced Barrier so the GPU barrier is not reordered across emulated work.
     unsafe { maybe_flush_pending(self_ as *mut ID3D12GraphicsCommandList) };
-    // Mark this CL so TopologyCache enters fail-safe (no mixing legacy/enhanced).
-    mh_emu::track::on_cl_enhanced_barrier(self_ as usize);
+    if mh_emu::topo_cache_enabled() {
+        // Mark this CL so TopologyCache enters fail-safe (no mixing legacy/enhanced).
+        mh_emu::track::on_cl_enhanced_barrier(self_ as usize);
+    }
     if track::any_emu_active() {
         // SAFETY: `self_` is a live hooked command list.
         let ops = unsafe { make_emu_cl_ops(self_ as *mut c_void) };
         // SAFETY: Restores game state if an emulated dispatch left emu state active.
         unsafe { mh_emu::flush_emu_state_if_active(self_ as *mut ID3D12GraphicsCommandList, &ops) };
     }
-    // SAFETY: Caller passes `num_groups` readable `D3D12_BARRIER_GROUP` entries (or null).
-    unsafe {
-        scan_barrier_groups(
-            groups,
-            num_groups,
-            || mh_emu::notify_resource_mutated(0),
-            mh_emu::notify_resource_mutated,
-        );
+    if mh_emu::topo_cache_enabled() {
+        // SAFETY: Caller passes `num_groups` readable `D3D12_BARRIER_GROUP` entries (or null).
+        unsafe {
+            scan_barrier_groups(
+                groups,
+                num_groups,
+                || mh_emu::notify_resource_mutated(0),
+                mh_emu::notify_resource_mutated,
+            );
+        }
     }
     // SAFETY: `self_` is a live hooked `ID3D12GraphicsCommandList7`.
     if let Some(o) = unsafe { orig_fn::<FnClBarrier>(&T_CL_BARRIER, self_ as *mut _) } {
