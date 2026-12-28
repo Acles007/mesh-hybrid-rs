@@ -48,7 +48,8 @@ pub use cache::{
 };
 pub use engine::{
     cl_emu_active, cl_emu_compute_active, cl_emu_graphics_active, cl_stage_emu_flags,
-    debug_indirect_skip_count, debug_inflight_wait_count, debug_max_observed_inflight,
+    debug_barrier_fusion_stats, debug_indirect_skip_count, debug_inflight_wait_count,
+    debug_max_observed_inflight,
     debug_reset_inflight_stats, debug_reset_scratch_stats, debug_scratch_clamped,
     debug_scratch_fast_slot_count, debug_scratch_fusion_batch_cap, debug_scratch_ranges,
     debug_scratch_total_bytes, debug_topo_cache_stats, debug_topo_fence_queries,
@@ -71,8 +72,8 @@ pub use logic::{
 pub use track::{mark_emu_compute_dirty, mark_emu_graphics_dirty};
 pub use root_sig::{
     build_host_root_signature_blob, build_root_signature_variants,
-    canonicalize_root_signature, register_root_signature, register_root_signature_ext,
-    set_root_sig_api, RootSigRewrite,
+    build_root_signature_variants_diag, canonicalize_root_signature, register_root_signature,
+    register_root_signature_ext, set_root_sig_api, RootSigRewrite,
 };
 pub use stream::{AlignedStreamBuf, StreamView};
 pub use topo_cache::{

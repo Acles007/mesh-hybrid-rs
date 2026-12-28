@@ -136,8 +136,9 @@ use crate::topo_cache::{
 };
 use crate::track::{
     any_emu_active, any_pending_dispatches, find_cl_state, get_cl_state, set_emu_active,
-    set_has_pending_dispatches, BindState, BoundRootArg, ClState, PendingDispatch, RootArg,
-    ShrinkCbCacheEntry, EMU_SCRATCH_READ, SCRATCH_NO_SLOT,
+    set_has_pending_dispatches, BindState, BoundRootArg, ClState, IndirectPending,
+    PendingArgsKeepAlive, PendingDispatch, RootArg, ShrinkCbCacheEntry, EMU_SCRATCH_READ,
+    SCRATCH_NO_SLOT,
 };
 
 // ---------------------------------------------------------------------------
@@ -179,6 +180,11 @@ static TOPO_EB_SKIP_LOGS: AtomicU64 = AtomicU64::new(0);
 static TOPO_RESOLVED_CLAMP_LOGS: AtomicU64 = AtomicU64::new(0);
 static UPLOAD_SKIP_CHUNK_LOGS: AtomicU64 = AtomicU64::new(0);
 static SCRATCH_CLAMPED_COUNT: AtomicU64 = AtomicU64::new(0);
+/// Barrier Fusion batch diagnostics: number of emitted flush batches, largest
+/// batch seen, and total queued `ExecuteIndirect` indirect items flushed.
+static FUSION_FLUSH_COUNT: AtomicU64 = AtomicU64::new(0);
+static FUSION_MAX_BATCH: AtomicU64 = AtomicU64::new(0);
+static FUSION_INDIRECT_ITEMS: AtomicU64 = AtomicU64::new(0);
 
 thread_local! {
     /// Thread-local diagnostic of the most recent definitive scratch
@@ -223,6 +229,17 @@ fn note_scratch_clamped(reason: &str, used_idx_bytes: u64) {
 /// Total number of infeasible scratch allocations observed (`scratch_clamped`).
 pub fn debug_scratch_clamped() -> u64 {
     SCRATCH_CLAMPED_COUNT.load(Ordering::Acquire)
+}
+
+/// Barrier Fusion diagnostics `(flush_count, max_batch, indirect_items)`:
+/// number of flush batches emitted, largest batch size observed, and total
+/// queued `ExecuteIndirect(DISPATCH_MESH)` FALLBACK items flushed.
+pub fn debug_barrier_fusion_stats() -> (u64, u64, u64) {
+    (
+        FUSION_FLUSH_COUNT.load(Ordering::Acquire),
+        FUSION_MAX_BATCH.load(Ordering::Acquire),
+        FUSION_INDIRECT_ITEMS.load(Ordering::Acquire),
+    )
 }
 
 /// Resets diagnostic scratch counters (clamped/allocation failures).
@@ -922,6 +939,7 @@ struct EmuPso {
     gfx_param_map: Arc<[i32]>,
     compute_param_map: Arc<[i32]>,
     gfx_cbv_shrink: Arc<[(u32, u32)]>,
+    compute_cbv_shrink: Arc<[(u32, u32)]>,
     /// Optional real dummy compute PSO retained when no existing variant PSO
     /// pointer is safe to hand back as the game-visible pipeline state.
     #[allow(dead_code)]
@@ -2943,6 +2961,24 @@ unsafe fn upload_shrink_cb_plan(
     map: &[i32],
     shrink: &[(u32, u32)],
 ) -> Option<Vec<(u32, u64)>> {
+    // SAFETY: caller upholds the same device-lock/ops contract.
+    unsafe { upload_shrink_cb_plan_for(d, s, ops, bs, map, shrink, false) }
+}
+
+/// Variant-aware CBV-shrink uploader. `compute = true` uses the compute
+/// root-parameter map/cache namespace so gfx/compute indices never collide.
+///
+/// # Safety
+/// Caller holds the device serialization lock; `ops` are unhooked originals.
+unsafe fn upload_shrink_cb_plan_for(
+    d: &mut EmuDevice,
+    s: &mut ClState,
+    ops: &EmuClOps,
+    bs: &BindState,
+    map: &[i32],
+    shrink: &[(u32, u32)],
+    compute: bool,
+) -> Option<Vec<(u32, u64)>> {
     let payloads = shrink_const_payloads(bs, map, shrink);
     if payloads.is_empty() {
         return Some(Vec::new());
@@ -2964,11 +3000,9 @@ unsafe fn upload_shrink_cb_plan(
             Some(RootArg::Consts(v)) => v.as_slice(),
             _ => &[],
         };
-        if let Some(e) = s
-            .emu_shrink_cb_cache
-            .iter()
-            .find(|e| shrink_cache_matches(e, p.gfx_idx, p.num_dwords, vals))
-        {
+        if let Some(e) = s.emu_shrink_cb_cache.iter().find(|e| {
+            e.compute == compute && shrink_cache_matches(e, p.gfx_idx, p.num_dwords, vals)
+        }) {
             vas.push((p.gfx_idx, e.va));
         } else {
             vas.push((p.gfx_idx, 0));
@@ -3012,6 +3046,7 @@ unsafe fn upload_shrink_cb_plan(
         }
         vas[pi].1 = slot_va;
         new_entries.push(ShrinkCbCacheEntry {
+            compute,
             gfx_idx: p.gfx_idx,
             num_dwords: p.num_dwords,
             vals: padded,
@@ -3021,7 +3056,8 @@ unsafe fn upload_shrink_cb_plan(
         });
     }
     for ne in new_entries {
-        s.emu_shrink_cb_cache.retain(|e| e.gfx_idx != ne.gfx_idx);
+        s.emu_shrink_cb_cache
+            .retain(|e| e.compute != ne.compute || e.gfx_idx != ne.gfx_idx);
         s.emu_shrink_cb_cache.push(ne);
     }
     Some(vas)
@@ -3050,9 +3086,8 @@ unsafe fn bind_root_args_impl(
             },
             None => i as u32,
         };
-        let is_shrunk = graphics
-            && !shrink.is_empty()
-            && shrink.iter().any(|&(o, _)| o as usize == i);
+        let is_shrunk =
+            !shrink.is_empty() && shrink.iter().any(|&(o, _)| o as usize == i);
         let shrink_va = if is_shrunk {
             match arg {
                 RootArg::Consts(_) => shrink_vas
@@ -3099,13 +3134,21 @@ unsafe fn bind_root_args_impl(
                     match arg {
                         RootArg::Consts(_) => {
                             if let Some(va) = shrink_va {
-                                if let Some(f) = ops.set_graphics_cbv {
+                                if graphics {
+                                    if let Some(f) = ops.set_graphics_cbv {
+                                        f(cl, idx, va);
+                                    }
+                                } else if let Some(f) = ops.set_compute_cbv {
                                     f(cl, idx, va);
                                 }
                             }
                         }
                         RootArg::Cbv(va) => {
-                            if let Some(f) = ops.set_graphics_cbv {
+                            if graphics {
+                                if let Some(f) = ops.set_graphics_cbv {
+                                    f(cl, idx, *va);
+                                }
+                            } else if let Some(f) = ops.set_compute_cbv {
                                 f(cl, idx, *va);
                             }
                         }
@@ -3189,19 +3232,6 @@ unsafe fn bind_root_args(
     unsafe { bind_root_args_impl(cl, ops, bs, graphics, map, &[], &[], None) };
 }
 
-// SAFETY: Caller guarantees `cl` is live and every `ops` function pointer is an unhooked original.
-unsafe fn bind_root_args_tracked(
-    cl: *mut ID3D12GraphicsCommandList,
-    ops: &EmuClOps,
-    bs: &BindState,
-    graphics: bool,
-    map: Option<&[i32]>,
-    last: &mut Vec<BoundRootArg>,
-) {
-    // SAFETY: caller upholds the same contract.
-    unsafe { bind_root_args_impl(cl, ops, bs, graphics, map, &[], &[], Some(last)) };
-}
-
 // SAFETY: Caller guarantees `cl` is live, `shrink_vas` values are live GPU VAs and
 // every `ops` function pointer is an unhooked original.
 unsafe fn bind_gfx_root_args_shrink(
@@ -3229,6 +3259,35 @@ unsafe fn bind_gfx_root_args_shrink_tracked(
 ) {
     // SAFETY: caller upholds the same contract.
     unsafe { bind_root_args_impl(cl, ops, bs, true, Some(map), shrink, shrink_vas, Some(last)) };
+}
+
+// SAFETY: Caller guarantees `cl` is live, `shrink_vas` values are live GPU VAs and
+// every `ops` function pointer is an unhooked original.
+unsafe fn bind_cmp_root_args_shrink(
+    cl: *mut ID3D12GraphicsCommandList,
+    ops: &EmuClOps,
+    bs: &BindState,
+    map: &[i32],
+    shrink: &[(u32, u32)],
+    shrink_vas: &[(u32, u64)],
+) {
+    // SAFETY: caller upholds the same contract.
+    unsafe { bind_root_args_impl(cl, ops, bs, false, Some(map), shrink, shrink_vas, None) };
+}
+
+// SAFETY: Caller guarantees `cl` is live, `shrink_vas` values are live GPU VAs and
+// every `ops` function pointer is an unhooked original.
+unsafe fn bind_cmp_root_args_shrink_tracked(
+    cl: *mut ID3D12GraphicsCommandList,
+    ops: &EmuClOps,
+    bs: &BindState,
+    map: &[i32],
+    shrink: &[(u32, u32)],
+    shrink_vas: &[(u32, u64)],
+    last: &mut Vec<BoundRootArg>,
+) {
+    // SAFETY: caller upholds the same contract.
+    unsafe { bind_root_args_impl(cl, ops, bs, false, Some(map), shrink, shrink_vas, Some(last)) };
 }
 
 // SAFETY: Caller guarantees `cl` is live and `ops` function pointers are unhooked originals.
@@ -5324,6 +5383,7 @@ pub unsafe fn handle_create_mesh_pipeline_state(
         gfx_param_map,
         compute_param_map,
         gfx_cbv_shrink,
+        compute_cbv_shrink,
         rs_params,
         rs_param_sig_info,
         orig_rs_flags,
@@ -5358,6 +5418,7 @@ pub unsafe fn handle_create_mesh_pipeline_state(
                 Arc::clone(&info.gfx_param_map),
                 Arc::clone(&info.compute_param_map),
                 Arc::clone(&info.gfx_cbv_shrink),
+                Arc::clone(&info.compute_cbv_shrink),
                 Arc::clone(&info.params),
                 Arc::clone(&info.param_sig_info),
                 info.orig_flags,
@@ -5380,6 +5441,7 @@ pub unsafe fn handle_create_mesh_pipeline_state(
                 Arc::from(&[][..]),
                 Arc::from(&[][..]),
                 Arc::from(&[][..]),
+                Arc::from(&[][..]),
                 0,
                 0,
             )
@@ -5396,6 +5458,7 @@ pub unsafe fn handle_create_mesh_pipeline_state(
             -1,
             -1,
             false,
+            Arc::from(&[][..]),
             Arc::from(&[][..]),
             Arc::from(&[][..]),
             Arc::from(&[][..]),
@@ -5953,6 +6016,7 @@ pub unsafe fn handle_create_mesh_pipeline_state(
                                 gfx_param_map,
                                 compute_param_map,
                                 gfx_cbv_shrink,
+                                compute_cbv_shrink,
                                 extra_stand_pso: None,
                                 as_cs_pso: None,
                                 fast: VariantInfo {
@@ -6658,6 +6722,7 @@ pub unsafe fn handle_create_mesh_pipeline_state(
         gfx_param_map,
         compute_param_map,
         gfx_cbv_shrink,
+        compute_cbv_shrink,
         extra_stand_pso: None,
         as_cs_pso,
         fast: fast_var,
@@ -6844,6 +6909,9 @@ unsafe fn flush_pending_dispatches_locked(
 
     // Take ownership of the queue (preserving Vec capacity across flushes).
     let mut batch = core::mem::take(&mut s.pending_dispatches);
+    // Keep argument-buffer COM keepalives alive through the whole encode
+    // (dropped on every return path, including fail-safe batch discards).
+    let _keepalive = core::mem::take(&mut s.pending_args_keepalive);
     s.pending_allocs.clear();
     s.pending_last_state_ver = 0;
     s.emu_scratch_slot_reuse_cursor = 0;
@@ -6862,6 +6930,41 @@ unsafe fn flush_pending_dispatches_locked(
         batch.clear();
         s.pending_dispatches = batch;
         return;
+    }
+    if batch.iter().any(|it| !it.compute_cbv_shrink.is_empty())
+        && ops.set_compute_cbv.is_none()
+    {
+        batch.clear();
+        s.pending_dispatches = batch;
+        return;
+    }
+    let has_indirect = batch.iter().any(|it| it.indirect.is_some());
+    let copy_buf_fn = if has_indirect && ops.copy_buffer_region.is_none() {
+        batch.clear();
+        s.pending_dispatches = batch;
+        return;
+    } else if has_indirect {
+        ops.copy_buffer_region
+    } else {
+        None
+    };
+    let indirect_zero_res = if has_indirect {
+        match d.zero_blob.as_ref().map(|r| r.as_ptr() as *mut c_void) {
+            Some(p) => p,
+            None => {
+                batch.clear();
+                s.pending_dispatches = batch;
+                return;
+            }
+        }
+    } else {
+        ptr::null_mut()
+    };
+    FUSION_FLUSH_COUNT.fetch_add(1, Ordering::Relaxed);
+    FUSION_MAX_BATCH.fetch_max(batch.len() as u64, Ordering::Relaxed);
+    let indirect_items = batch.iter().filter(|it| it.indirect.is_some()).count() as u64;
+    if indirect_items != 0 {
+        FUSION_INDIRECT_ITEMS.fetch_add(indirect_items, Ordering::Relaxed);
     }
 
     // Emulation is about to mutate both compute and graphics driver state.
@@ -6922,9 +7025,36 @@ unsafe fn flush_pending_dispatches_locked(
 
     // SAFETY: `cl` is live; `ops` are unhooked originals; all scratch slots are provably disjoint.
     unsafe {
-        // 1. Single barrier into UNORDERED_ACCESS before the entire compute batch.
+        // 1. COPY/UAV barrier sequence before the entire compute batch.
         // Every emulated sequence starts from the per-CL K_SCRATCH_READ state.
         let mut scratch_state = s.emu_scratch_state;
+        if has_indirect {
+            // Indirect FALLBACK records need a zeroed draw-args index count in
+            // scratch before their CS runs (`K_DRAW_ARGS_OFFSET`, 4 B each).
+            if scratch_state != D3D12_RESOURCE_STATE_COPY_DEST {
+                let tb = make_transition(
+                    scratch_res,
+                    scratch_state,
+                    D3D12_RESOURCE_STATE_COPY_DEST,
+                );
+                resource_barrier(cl, 1, &tb);
+                scratch_state = D3D12_RESOURCE_STATE_COPY_DEST;
+            }
+            if let Some(copy_buf) = copy_buf_fn {
+                for it in &batch {
+                    if it.indirect.is_some() {
+                        copy_buf(
+                            cl,
+                            scratch_res,
+                            it.slot_alloc.base_offset + u64::from(K_DRAW_ARGS_OFFSET),
+                            indirect_zero_res,
+                            0,
+                            4,
+                        );
+                    }
+                }
+            }
+        }
         if scratch_state != D3D12_RESOURCE_STATE_UNORDERED_ACCESS {
             let tb = make_transition(
                 scratch_res,
@@ -7003,12 +7133,13 @@ unsafe fn flush_pending_dispatches_locked(
             if bound_cmp_args_ver != it.state_ver {
                 let bs_idx = if uniform_bs { 0 } else { active_bs[idx] };
                 if let Some(ref bs) = batch[bs_idx].gfx_args_override {
-                    bind_root_args_tracked(
+                    bind_cmp_root_args_shrink_tracked(
                         cl,
                         ops,
                         bs,
-                        false,
-                        Some(&*it.compute_param_map),
+                        &it.compute_param_map,
+                        &it.compute_cbv_shrink,
+                        &batch[bs_idx].compute_shrink_cb_vas,
                         &mut last_cmp_args,
                     );
                     bound_cmp_args_ver = it.state_ver;
@@ -7028,7 +7159,14 @@ unsafe fn flush_pending_dispatches_locked(
                 set_cmp_srv(cl, it.emu_args_compute, it.dims_va);
                 bound_cmp_srv = srv_bind;
             }
-            let off = [it.ox, it.oy, it.oz, it.nx, it.ny, it.nz];
+            // Indirect FALLBACK binds the zero offset payload (root constants
+            // `[0;6]` / zero CBV) exactly like the immediate ExecuteIndirect
+            // path: dword 3 == 0 disables the FAST magic-divide path.
+            let off = if it.indirect.is_some() {
+                [0u32; 6]
+            } else {
+                [it.ox, it.oy, it.oz, it.nx, it.ny, it.nz]
+            };
             if !bound_cmp_off_valid || bound_cmp_off != off {
                 let _ = bind_compute_off(
                     cl,
@@ -7041,7 +7179,19 @@ unsafe fn flush_pending_dispatches_locked(
                 bound_cmp_off_valid = true;
                 bound_cmp_off = off;
             }
-            dispatch(cl, it.nx, it.ny, it.nz);
+            if let Some(ref ind) = it.indirect {
+                exec_indirect(
+                    cl,
+                    ind.cs_sig as *mut c_void,
+                    1,
+                    ind.src_res as *mut c_void,
+                    ind.src_off,
+                    ptr::null_mut(),
+                    0,
+                );
+            } else {
+                dispatch(cl, it.nx, it.ny, it.nz);
+            }
         }
         s.emu_bound_compute_rs = bound_cmp_rs;
 
@@ -7148,7 +7298,11 @@ unsafe fn flush_pending_dispatches_locked(
                 set_gfx_srv(cl, it.emu_args_gfx, it.dims_va);
                 bound_gfx_args_srv = args_srv_bind;
             }
-            let off = [it.ox, it.oy, it.oz, it.nx, it.ny, it.nz];
+            let off = if it.indirect.is_some() {
+                [0u32; 6]
+            } else {
+                [it.ox, it.oy, it.oz, it.nx, it.ny, it.nz]
+            };
             if !bound_gfx_off_valid || bound_gfx_off != off {
                 let _ = bind_graphics_off(
                     cl,
@@ -7162,7 +7316,17 @@ unsafe fn flush_pending_dispatches_locked(
                 bound_gfx_off = off;
             }
             let groups = u64::from(it.nx) * u64::from(it.ny) * u64::from(it.nz);
-            if it.compacted && !draw_sig_ptr.is_null() {
+            if let Some(ref ind) = it.indirect {
+                exec_indirect(
+                    cl,
+                    ind.draw_sig as *mut c_void,
+                    1,
+                    scratch_res,
+                    it.slot_alloc.base_offset + u64::from(K_DRAW_ARGS_OFFSET),
+                    ind.src_res as *mut c_void,
+                    ind.src_off + u64::from(ind.mesh_offset),
+                );
+            } else if it.compacted && !draw_sig_ptr.is_null() {
                 exec_indirect(
                     cl,
                     draw_sig_ptr,
@@ -7211,8 +7375,9 @@ unsafe fn flush_pending_dispatches_locked(
         capture_log(
             "info",
             &format!(
-                "emu: barrier_fusion flush batch={} barriers=1",
-                batch.len()
+                "emu: barrier_fusion flush batch={} barriers={}",
+                batch.len(),
+                if has_indirect { 3 } else { 1 }
             ),
         );
     }
@@ -8285,6 +8450,9 @@ pub unsafe fn handle_dispatch_mesh_reason(
     if !e.gfx_cbv_shrink.is_empty() && ops.set_graphics_cbv.is_none() {
         return (false, "cbv_setters_missing");
     }
+    if !e.compute_cbv_shrink.is_empty() && ops.set_compute_cbv.is_none() {
+        return (false, "compute_cbv_shrink sin setter CBV");
+    }
 
     let mut sel = evaluate_variant_selection(&s, &e);
     if (sel.choice != VariantChoice::Fast || !e.fast.available)
@@ -9232,6 +9400,30 @@ pub unsafe fn handle_dispatch_mesh_reason(
                                         } else {
                                             Vec::new()
                                         };
+                                        let compute_shrink_vas_miss =
+                                            if !e.compute_cbv_shrink.is_empty() {
+                                                let snap = s.gfx.clone();
+                                                // SAFETY: device locks are held and `ops` are unhooked originals.
+                                                match unsafe {
+                                                    upload_shrink_cb_plan_for(
+                                                        &mut d,
+                                                        &mut s,
+                                                        ops,
+                                                        &snap,
+                                                        &e.compute_param_map,
+                                                        &e.compute_cbv_shrink,
+                                                        true,
+                                                    )
+                                                } {
+                                                    Some(v) => v,
+                                                    None => {
+                                                        handled_all = false;
+                                                        break 'topo_outer;
+                                                    }
+                                                }
+                                            } else {
+                                                Vec::new()
+                                            };
                                         set_emu_active(&mut s, true);
                                         s.compute_state_dirty = true;
                                         s.graphics_state_dirty = true;
@@ -9248,12 +9440,13 @@ pub unsafe fn handle_dispatch_mesh_reason(
                                             resource_barrier(cl, 1, &tb_ib_init);
                                             set_cmp_rs(cl, e.compute_rs as *mut c_void);
                                             trace_rs_event(cl, "emu_cs_rs", false, e.compute_rs as *mut c_void);
-                                            bind_root_args(
+                                            bind_cmp_root_args_shrink(
                                                 cl,
                                                 ops,
                                                 &s.gfx,
-                                                false,
-                                                Some(&*e.compute_param_map),
+                                                &e.compute_param_map,
+                                                &e.compute_cbv_shrink,
+                                                &compute_shrink_vas_miss,
                                             );
                                             set_pso(cl, v_cs_ptr as *mut c_void);
                                             set_cmp_srv(cl, e.emu_args_compute as u32, dims_va);
@@ -9792,32 +9985,51 @@ pub unsafe fn handle_dispatch_mesh_reason(
             let slot_va = upload_slot_va(&d, slot_id);
             let dims_va = slot_va + UPLOAD_DIMS_OFFSET;
             let off_va = slot_va;
-            let (gfx_args_override, shrink_cb_vas) = if s.pending_dispatches.is_empty()
-                || s.pending_last_state_ver != s.state_ver
-            {
-                let snap = s.gfx.clone();
-                // SAFETY: device locks are held and `ops` are unhooked originals.
-                let vas = if e.gfx_cbv_shrink.is_empty() {
-                    Vec::new()
+            let (gfx_args_override, shrink_cb_vas, compute_shrink_cb_vas) =
+                if s.pending_dispatches.is_empty()
+                    || s.pending_last_state_ver != s.state_ver
+                {
+                    let snap = s.gfx.clone();
+                    // SAFETY: device locks are held and `ops` are unhooked originals.
+                    let vas = if e.gfx_cbv_shrink.is_empty() {
+                        Vec::new()
+                    } else {
+                        match unsafe {
+                            upload_shrink_cb_plan(
+                                &mut d,
+                                &mut s,
+                                ops,
+                                &snap,
+                                &e.gfx_param_map,
+                                &e.gfx_cbv_shrink,
+                            )
+                        } {
+                            Some(v) => v,
+                            None => break,
+                        }
+                    };
+                    let cvas = if e.compute_cbv_shrink.is_empty() {
+                        Vec::new()
+                    } else {
+                        match unsafe {
+                            upload_shrink_cb_plan_for(
+                                &mut d,
+                                &mut s,
+                                ops,
+                                &snap,
+                                &e.compute_param_map,
+                                &e.compute_cbv_shrink,
+                                true,
+                            )
+                        } {
+                            Some(v) => v,
+                            None => break,
+                        }
+                    };
+                    (Some(snap), vas, cvas)
                 } else {
-                    match unsafe {
-                        upload_shrink_cb_plan(
-                            &mut d,
-                            &mut s,
-                            ops,
-                            &snap,
-                            &e.gfx_param_map,
-                            &e.gfx_cbv_shrink,
-                        )
-                    } {
-                        Some(v) => v,
-                        None => break,
-                    }
+                    (None, Vec::new(), Vec::new())
                 };
-                (Some(snap), vas)
-            } else {
-                (None, Vec::new())
-            };
             let cur_state_ver = s.state_ver;
             s.pending_last_state_ver = cur_state_ver;
             s.pending_allocs.push(slot_alloc);
@@ -9842,7 +10054,9 @@ pub unsafe fn handle_dispatch_mesh_reason(
                 gfx_param_map: Arc::clone(&e.gfx_param_map),
                 compute_param_map: Arc::clone(&e.compute_param_map),
                 gfx_cbv_shrink: Arc::clone(&e.gfx_cbv_shrink),
+                compute_cbv_shrink: Arc::clone(&e.compute_cbv_shrink),
                 shrink_cb_vas,
+                compute_shrink_cb_vas,
                 is_line: e.is_line,
                 compacted: v.compacted,
                 index_only: is_fast,
@@ -9862,6 +10076,7 @@ pub unsafe fn handle_dispatch_mesh_reason(
                 state_ver: cur_state_ver,
                 has_game_uav,
                 is_fast,
+                indirect: None,
             });
             set_emu_active(&mut s, true);
             s.compute_state_dirty = true;
@@ -9970,6 +10185,26 @@ pub unsafe fn handle_dispatch_mesh_reason(
     } else {
         Vec::new()
     };
+    let compute_shrink_vas = if need_rs_or_args && !e.compute_cbv_shrink.is_empty() {
+        let snap = s.gfx.clone();
+        // SAFETY: device locks are held and `ops` are unhooked originals.
+        match unsafe {
+            upload_shrink_cb_plan_for(
+                &mut d,
+                &mut s,
+                ops,
+                &snap,
+                &e.compute_param_map,
+                &e.compute_cbv_shrink,
+                true,
+            )
+        } {
+            Some(v) => v,
+            None => return (false, "compute_cbv_shrink_failed"),
+        }
+    } else {
+        Vec::new()
+    };
 
     set_emu_active(&mut s, true);
     s.compute_state_dirty = true;
@@ -9986,12 +10221,13 @@ pub unsafe fn handle_dispatch_mesh_reason(
             last_cmp_args.clear();
         }
         if need_rs_or_args {
-            bind_root_args_tracked(
+            bind_cmp_root_args_shrink_tracked(
                 cl,
                 ops,
                 &s.gfx,
-                false,
-                Some(&*e.compute_param_map),
+                &e.compute_param_map,
+                &e.compute_cbv_shrink,
+                &compute_shrink_vas,
                 &mut last_cmp_args,
             );
         }
@@ -10904,6 +11140,42 @@ fn validate_indirect_layout(
 /// Returns false if the PSO degraded to a dummy/null-VS stand-in or has no
 /// usable emulated variant.
 #[allow(clippy::too_many_arguments)]
+fn indirect_pso_ready_reason(
+    rejected: bool,
+    cl_gfx_rs: usize,
+    pso_game_rs: usize,
+    compute_rs: usize,
+    gfx_rs: usize,
+    emu_indices: [i32; 6],
+    has_fast: bool,
+    has_fallback: bool,
+) -> Result<(), &'static str> {
+    if rejected {
+        return Err("pso rechazado");
+    }
+    if pso_game_rs == 0 {
+        return Err("pso_game_rs==0");
+    }
+    if cl_gfx_rs != pso_game_rs {
+        return Err("cl_gfx_rs!=pso_game_rs");
+    }
+    if compute_rs == 0 {
+        return Err("compute_rs==0");
+    }
+    if gfx_rs == 0 {
+        return Err("gfx_rs==0");
+    }
+    if emu_indices.iter().any(|&v| v < 0) {
+        return Err("indices emu<0");
+    }
+    if !has_fast && !has_fallback {
+        return Err("sin variante FAST/FALLBACK");
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
 fn indirect_pso_ready(
     rejected: bool,
     cl_gfx_rs: usize,
@@ -10914,19 +11186,17 @@ fn indirect_pso_ready(
     has_fast: bool,
     has_fallback: bool,
 ) -> bool {
-    if rejected || pso_game_rs == 0 || cl_gfx_rs != pso_game_rs {
-        return false;
-    }
-    if compute_rs == 0 || gfx_rs == 0 {
-        return false;
-    }
-    if emu_indices.iter().any(|&v| v < 0) {
-        return false;
-    }
-    if !has_fast && !has_fallback {
-        return false;
-    }
-    true
+    indirect_pso_ready_reason(
+        rejected,
+        cl_gfx_rs,
+        pso_game_rs,
+        compute_rs,
+        gfx_rs,
+        emu_indices,
+        has_fast,
+        has_fallback,
+    )
+    .is_ok()
 }
 
 static INDIRECT_SKIP_LOGS: AtomicU64 = AtomicU64::new(0);
@@ -11406,14 +11676,10 @@ unsafe fn handle_execute_indirect_mesh_inner(
     if d.multi_queue_disabled.load(Ordering::Acquire) {
         return indirect_skip("multi_queue_disabled");
     }
-    if !s.pending_dispatches.is_empty() {
-        // SAFETY: `self_` is live and device locks are held; preserve strict order before ExecuteIndirect.
-        unsafe { flush_pending_dispatches_locked(self_.cast::<ID3D12GraphicsCommandList>(), &mut s, &mut d, ops) };
-    }
     let Ok(mut e) = pso_cell.lock() else {
         return indirect_skip("EmuPso lock fallo");
     };
-    if !indirect_pso_ready(
+    if let Err(reason) = indirect_pso_ready_reason(
         e.rejected,
         s.gfx.rs,
         e.game_rs,
@@ -11430,13 +11696,16 @@ unsafe fn handle_execute_indirect_mesh_inner(
         e.fast.available,
         e.fallback.available,
     ) {
-        return indirect_skip("PSO degradado/sin variante o root signature no coincide");
+        return indirect_skip(reason);
     }
     if e.off_is_cbv && (ops.set_compute_cbv.is_none() || ops.set_graphics_cbv.is_none()) {
         return indirect_skip("off_is_cbv sin setters CBV");
     }
     if !e.gfx_cbv_shrink.is_empty() && ops.set_graphics_cbv.is_none() {
         return indirect_skip("gfx_cbv_shrink sin setter CBV");
+    }
+    if !e.compute_cbv_shrink.is_empty() && ops.set_compute_cbv.is_none() {
+        return indirect_skip("compute_cbv_shrink sin setter CBV");
     }
     if sig_info.root_sig != 0 && sig_info.root_sig != e.game_rs {
         return indirect_skip("root signature de firma no coincide con el PSO");
@@ -11525,6 +11794,262 @@ unsafe fn handle_execute_indirect_mesh_inner(
         }
     }
 
+    let cl = self_;
+    let scratch_root_va = d.scratch_va;
+    let zero_va = d.zero_va;
+    let stride = u64::from(layout.byte_stride);
+    let mesh_off = u64::from(layout.mesh_offset);
+
+    // ---- Barrier Fusion path: enqueue FALLBACK non-prefix UPLOAD records ----
+    // Eligible only for the plain FALLBACK (non-compacted, R32) variant with
+    // no prefixes, no count buffer, UPLOAD argument heap and no AS stage.
+    // Anything else keeps the immediate route below.
+    let can_fuse = barrier_fusion_enabled()
+        && d.scratch_ring_slots > 1
+        && !e.has_as
+        && sel.choice == VariantChoice::Fallback
+        && !v.compacted
+        && !v.index_r16
+        && !has_prefix
+        && count_buf.is_null()
+        && args_heap == D3D12_HEAP_TYPE_UPLOAD
+        && d.zero_blob.is_some()
+        && (e.gfx_cbv_shrink.is_empty() || ops.set_graphics_cbv.is_some())
+        && (e.compute_cbv_shrink.is_empty() || ops.set_compute_cbv.is_some())
+        && ops.dispatch.is_some()
+        && ops.draw_indexed_instanced.is_some();
+    let mut immediate_start = 0u32;
+    if can_fuse {
+        s.emu_device = d.key;
+        let v_cs_ptr = v.cs.as_ref().map(|p| p.as_ptr() as usize).unwrap_or(0);
+        let v_gfx_ptr = v.gfx.as_ref().map(|p| p.as_ptr() as usize).unwrap_or(0);
+        let disp_sig_ptr = d.dispatch_sig.as_ref().map(|p| p.as_ptr() as usize).unwrap_or(0);
+        let draw_sig_ptr = d.draw_indexed_sig.as_ref().map(|p| p.as_ptr() as usize).unwrap_or(0);
+        let mut mapped: *mut c_void = ptr::null_mut();
+        let read_range = D3D12Range {
+            begin: 0,
+            end: args_desc.width as usize,
+        };
+        // SAFETY: `args` is a live UPLOAD-heap resource; the read range spans it.
+        let map_hr = unsafe { ((*(*args).vtbl).map)(args, 0, &read_range, &mut mapped) };
+        if map_hr >= 0 && !mapped.is_null() {
+            let width = args_desc.width;
+            let max_groups = u64::from(v.max_groups);
+            let max_verts = u64::from(v.max_verts);
+            let vertex_bytes = u64::from(v.vertex_bytes);
+            let idx_region = v.idx_region;
+            let has_game_uav = s.gfx.args.iter().any(|a| matches!(a, RootArg::Uav(_)));
+            let mut k = 0u32;
+            while k < max_count {
+                let offk = args_off + u64::from(k) * stride;
+                let read_off = offk + mesh_off;
+                if read_off.checked_add(12).is_none_or(|end| end > width) {
+                    break;
+                }
+                // SAFETY: `mapped` covers `width` bytes and `read_off + 12 <= width`.
+                let (gx, gy, gz) = unsafe {
+                    let p = (mapped as *const u8).add(read_off as usize) as *const u32;
+                    (
+                        ptr::read_unaligned(p),
+                        ptr::read_unaligned(p.add(1)),
+                        ptr::read_unaligned(p.add(2)),
+                    )
+                };
+                let groups = u64::from(gx)
+                    .saturating_mul(u64::from(gy))
+                    .saturating_mul(u64::from(gz))
+                    .min(max_groups);
+                if groups == 0 {
+                    k += 1;
+                    continue;
+                }
+                let used_idx_bytes = (groups
+                    .saturating_mul(u64::from(v.max_prims))
+                    .saturating_mul(3)
+                    .saturating_mul(4)
+                    .saturating_add(255))
+                    & !255;
+                let used_vtx_bytes = if max_verts > 0 && vertex_bytes > 0 {
+                    groups
+                        .saturating_mul(max_verts)
+                        .saturating_mul(vertex_bytes)
+                } else {
+                    u64::from(idx_region).min(SCRATCH_FALLBACK_VTX_CAP)
+                };
+                // Keep `args` alive until the deferred batch is flushed.
+                // SAFETY: `args` is a live ID3D12Resource pointer.
+                let Some(keepalive) =
+                    (unsafe { PendingArgsKeepAlive::add_ref_from_raw(args as *mut c_void) })
+                else {
+                    break;
+                };
+                // SAFETY: device locks are held; `keepalive` keeps `args` alive.
+                let mut alloc = unsafe {
+                    alloc_cl_scratch_item(
+                        &mut d,
+                        &mut s,
+                        false,
+                        used_idx_bytes,
+                        u64::from(idx_region),
+                        used_vtx_bytes,
+                        false,
+                        vertex_bytes,
+                    )
+                };
+                if alloc.is_none() && !s.pending_dispatches.is_empty() {
+                    // SAFETY: `cl` is live and device locks are held.
+                    unsafe { flush_pending_dispatches_locked(cl, &mut s, &mut d, ops) };
+                    // SAFETY: device locks are held.
+                    alloc = unsafe {
+                        alloc_cl_scratch_item(
+                            &mut d,
+                            &mut s,
+                            false,
+                            used_idx_bytes,
+                            u64::from(idx_region),
+                            used_vtx_bytes,
+                            false,
+                            vertex_bytes,
+                        )
+                    };
+                }
+                let Some(slot_alloc) = alloc else {
+                    drop(keepalive);
+                    break;
+                };
+                let (gfx_args_override, shrink_cb_vas, compute_shrink_cb_vas) =
+                    if s.pending_dispatches.is_empty()
+                        || s.pending_last_state_ver != s.state_ver
+                    {
+                        let snap = s.gfx.clone();
+                        // SAFETY: device locks are held and `ops` are unhooked originals.
+                        let vas = if e.gfx_cbv_shrink.is_empty() {
+                            Vec::new()
+                        } else {
+                            match unsafe {
+                                upload_shrink_cb_plan(
+                                    &mut d,
+                                    &mut s,
+                                    ops,
+                                    &snap,
+                                    &e.gfx_param_map,
+                                    &e.gfx_cbv_shrink,
+                                )
+                            } {
+                                Some(v) => v,
+                                None => break,
+                            }
+                        };
+                        let cvas = if e.compute_cbv_shrink.is_empty() {
+                            Vec::new()
+                        } else {
+                            match unsafe {
+                                upload_shrink_cb_plan_for(
+                                    &mut d,
+                                    &mut s,
+                                    ops,
+                                    &snap,
+                                    &e.compute_param_map,
+                                    &e.compute_cbv_shrink,
+                                    true,
+                                )
+                            } {
+                                Some(v) => v,
+                                None => break,
+                            }
+                        };
+                        (Some(snap), vas, cvas)
+                    } else {
+                        (None, Vec::new(), Vec::new())
+                    };
+                let cur_state_ver = s.state_ver;
+                s.pending_last_state_ver = cur_state_ver;
+                s.pending_allocs.push(slot_alloc);
+                s.emu_pending_has_nonfast_alloc = true;
+                let dims_va = args_va0 + offk + mesh_off;
+                let scratch_slot_va = scratch_root_va + slot_alloc.base_offset;
+                s.pending_dispatches.push(PendingDispatch {
+                    mesh_group_id: e.mesh_group_id,
+                    layout_hash: e.layout_hash,
+                    compute_rs: e.compute_rs as usize,
+                    gfx_rs: e.gfx_rs as usize,
+                    cs_pso: v_cs_ptr,
+                    gfx_pso: v_gfx_ptr,
+                    emu_uav: e.emu_uav as u32,
+                    emu_srv: e.emu_srv as u32,
+                    emu_args_gfx: e.emu_args_gfx as u32,
+                    emu_args_compute: e.emu_args_compute as u32,
+                    emu_off_gfx: e.emu_off_gfx as u32,
+                    emu_off_compute: e.emu_off_compute as u32,
+                    off_is_cbv: e.off_is_cbv,
+                    off_va: zero_va,
+                    gfx_param_map: Arc::clone(&e.gfx_param_map),
+                    compute_param_map: Arc::clone(&e.compute_param_map),
+                    gfx_cbv_shrink: Arc::clone(&e.gfx_cbv_shrink),
+                    compute_cbv_shrink: Arc::clone(&e.compute_cbv_shrink),
+                    shrink_cb_vas,
+                    compute_shrink_cb_vas,
+                    is_line: e.is_line,
+                    compacted: false,
+                    index_only: false,
+                    ib_fmt: DXGI_FORMAT_R32_UINT,
+                    idx_region,
+                    max_prims: v.max_prims,
+                    nx: 1,
+                    ny: 1,
+                    nz: 1,
+                    ox: 0,
+                    oy: 0,
+                    oz: 0,
+                    dims_va,
+                    slot_alloc,
+                    scratch_slot_va,
+                    gfx_args_override,
+                    state_ver: cur_state_ver,
+                    has_game_uav,
+                    is_fast: false,
+                    indirect: Some(IndirectPending {
+                        src_res: args as usize,
+                        src_off: offk,
+                        mesh_offset: layout.mesh_offset,
+                        cs_sig: disp_sig_ptr,
+                        draw_sig: draw_sig_ptr,
+                    }),
+                });
+                s.pending_args_keepalive.push(keepalive);
+                set_emu_active(&mut s, true);
+                s.compute_state_dirty = true;
+                s.graphics_state_dirty = true;
+                set_has_pending_dispatches(&mut s, true);
+                k += 1;
+            }
+            let empty = D3D12Range { begin: 0, end: 0 };
+            // SAFETY: `args` is live and was mapped above.
+            unsafe { ((*(*args).vtbl).unmap)(args, 0, &empty) };
+            immediate_start = k;
+        }
+        // All records consumed (queued, or skipped due to groups==0): keep the
+        // batch pending for the next call/Close/state flush (no flush here).
+        if immediate_start == max_count {
+            if capture_enabled() {
+                capture_log(
+                    "info",
+                    &format!(
+                        "DispatchMesh emulado variant=FALLBACK indirect=1 has_as=false is_line={} fused=1",
+                        e.is_line
+                    ),
+                );
+            }
+            return (true, "none");
+        }
+    }
+
+    // ---- Immediate (non-fused) route ----
+    if !s.pending_dispatches.is_empty() {
+        // SAFETY: `cl` is live and device locks are held; preserve strict order.
+        unsafe { flush_pending_dispatches_locked(cl, &mut s, &mut d, ops) };
+    }
+
     let cs_sig = if has_prefix {
         // SAFETY: `d` is locked and `ops` are unhooked originals.
         let p = unsafe {
@@ -11575,7 +12100,6 @@ unsafe fn handle_execute_indirect_mesh_inner(
     }
     s.emu_device = d.key;
 
-    let cl = self_;
     // GPU-side count normalization pre-pass
     if !count_buf.is_null() {
         set_emu_active(&mut s, true);
@@ -11696,7 +12220,6 @@ unsafe fn handle_execute_indirect_mesh_inner(
     };
 
     let scratch_res = d.scratch.as_ref().unwrap().as_ptr() as *mut c_void;
-    let scratch_root_va = d.scratch_va;
     let zero_res = d.zero_blob.as_ref().unwrap().as_ptr() as *mut c_void;
     let draw_sig = d.draw_indexed_sig.as_ref().unwrap().as_ptr() as *mut c_void;
     let disp_sig = d.dispatch_sig.as_ref().unwrap().as_ptr() as *mut c_void;
@@ -11783,6 +12306,26 @@ unsafe fn handle_execute_indirect_mesh_inner(
     } else {
         Vec::new()
     };
+    let compute_shrink_vas = if need_rs_or_args && !e.compute_cbv_shrink.is_empty() {
+        let snap = s.gfx.clone();
+        // SAFETY: device locks are held and `ops` are unhooked originals.
+        match unsafe {
+            upload_shrink_cb_plan_for(
+                &mut d,
+                &mut s,
+                ops,
+                &snap,
+                &e.compute_param_map,
+                &e.compute_cbv_shrink,
+                true,
+            )
+        } {
+            Some(v) => v,
+            None => return indirect_skip("upload ring sin slot para compute CBV shrink"),
+        }
+    } else {
+        Vec::new()
+    };
 
     if let Some(st) = args_read_state {
         let tb = make_transition(
@@ -11809,12 +12352,13 @@ unsafe fn handle_execute_indirect_mesh_inner(
             last_cmp_args.clear();
         }
         if need_rs_or_args {
-            bind_root_args_tracked(
+            bind_cmp_root_args_shrink_tracked(
                 cl,
                 ops,
                 &s.gfx,
-                false,
-                Some(&*e.compute_param_map),
+                &e.compute_param_map,
+                &e.compute_cbv_shrink,
+                &compute_shrink_vas,
                 &mut last_cmp_args,
             );
         }
@@ -11867,12 +12411,11 @@ unsafe fn handle_execute_indirect_mesh_inner(
     s.emu_bound_cmp_args = last_cmp_args;
     s.emu_bound_gfx_args = last_gfx_args;
 
-    let zero_va = d.zero_va;
     let marker_va = d.indirect_marker_va;
     let v_cs = v.cs.as_ref().unwrap().as_ptr() as *mut c_void;
     let v_gfx = v.gfx.as_ref().unwrap().as_ptr() as *mut c_void;
 
-    for k in 0..max_count {
+    for k in immediate_start..max_count {
         let offk = src_base + u64::from(k) * u64::from(layout.byte_stride);
         let mesh_vak = src_va + offk + u64::from(layout.mesh_offset);
         let bind = indirect_fast_binding(
@@ -13451,6 +13994,7 @@ mod tests {
             }];
             s.emu_bound_cmp_args = vec![BoundRootArg::default()];
             s.emu_shrink_cb_cache = vec![ShrinkCbCacheEntry {
+                compute: false,
                 gfx_idx: 0,
                 num_dwords: 4,
                 vals: vec![1, 2, 3, 4],
@@ -13592,6 +14136,7 @@ mod tests {
     #[test]
     fn shrink_cache_matches_zero_padded_payloads() {
         let entry = ShrinkCbCacheEntry {
+            compute: false,
             gfx_idx: 3,
             num_dwords: 6,
             vals: vec![7, 0, 0, 0, 0, 9],

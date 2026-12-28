@@ -4,10 +4,13 @@
 //! process-lifetime leaked singletons (zero COM `Release()` during process
 //! detach/CRT teardown).
 
+use core::ffi::c_void;
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
+use mh_d3d12_raw::vtables::{ID3D12Resource, IUnknownVtbl};
+use mh_d3d12_raw::ComPtr;
 use mh_d3d12_raw::types::{
     D3D12IndexBufferView, D3D12PrimitiveTopology, D3D12ResourceStates, D3D12VertexBufferView,
     D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_INDEX_BUFFER,
@@ -59,6 +62,9 @@ pub struct BoundRootArg {
 /// commands and only reused while still `UPLOAD_SLOT_RESERVED` for this CL.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ShrinkCbCacheEntry {
+    /// `false` = graphics/GFX variant CBV shrink cache, `true` = compute
+    /// variant CBV shrink cache (prevents index collisions).
+    pub compute: bool,
     pub gfx_idx: u32,
     pub num_dwords: u32,
     /// Effective written dwords (zero-padded, length = min(num_dwords, 64)).
@@ -92,6 +98,86 @@ impl BindState {
     }
 }
 
+/// Queued `ExecuteIndirect(DISPATCH_MESH)` FALLBACK record deferred for Barrier
+/// Fusion (`CS_1..CS_N -> 1 barrier -> VS_1..VS_N`).
+#[derive(Clone, Debug)]
+pub struct IndirectPending {
+    /// Raw `ID3D12Resource*` of the argument buffer (kept alive by
+    /// `ClState::pending_args_keepalive` until the batch is flushed).
+    pub src_res: usize,
+    /// Byte offset of this record inside `src_res` (`args_off + k * stride`).
+    pub src_off: u64,
+    /// Byte offset of the 3-u32 mesh group counts inside the record.
+    pub mesh_offset: u32,
+    /// Internal `DISPATCH` command signature used for the compute phase.
+    pub cs_sig: usize,
+    /// Internal `DRAW_INDEXED` command signature used for the graphics phase.
+    pub draw_sig: usize,
+}
+
+/// Owned COM keepalive for an `ExecuteIndirect` argument buffer referenced by
+/// queued indirect items. Adds one reference on creation and releases it on
+/// drop through [`ComPtr`], so a deferred batch stays valid even if the game
+/// drops the resource between consecutive `ExecuteIndirect` calls and the flush.
+pub struct PendingArgsKeepAlive {
+    ptr: usize,
+}
+
+impl PendingArgsKeepAlive {
+    /// Takes one owning COM reference on `res` (`None` when null).
+    ///
+    /// # Safety
+    /// `res` must be null or a live `ID3D12Resource*` whose vtable starts with
+    /// the three `IUnknown` slots (`QueryInterface`, `AddRef`, `Release`).
+    pub unsafe fn add_ref_from_raw(res: *mut c_void) -> Option<Self> {
+        if res.is_null() {
+            return None;
+        }
+        // SAFETY: `res` is a live COM interface; vtable slot 1 is `AddRef`.
+        unsafe {
+            let vtbl = *(res as *const *const IUnknownVtbl);
+            ((*vtbl).add_ref)(res as *mut _);
+        }
+        Some(Self { ptr: res as usize })
+    }
+
+    /// Raw COM pointer address kept alive (never `0`).
+    #[inline]
+    pub fn as_ptr(&self) -> usize {
+        self.ptr
+    }
+}
+
+impl Clone for PendingArgsKeepAlive {
+    fn clone(&self) -> Self {
+        // SAFETY: `self.ptr` holds an owning reference to a live COM object.
+        unsafe {
+            let res = self.ptr as *mut c_void;
+            let vtbl = *(res as *const *const IUnknownVtbl);
+            ((*vtbl).add_ref)(res as *mut _);
+        }
+        Self { ptr: self.ptr }
+    }
+}
+
+impl core::fmt::Debug for PendingArgsKeepAlive {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_tuple("PendingArgsKeepAlive")
+            .field(&self.ptr)
+            .finish()
+    }
+}
+
+impl Drop for PendingArgsKeepAlive {
+    fn drop(&mut self) {
+        // SAFETY: `self.ptr` holds one owning reference taken in
+        // `add_ref_from_raw`/`clone`; wrapping it in `ComPtr` releases it once.
+        unsafe {
+            drop(ComPtr::from_raw(self.ptr as *mut ID3D12Resource));
+        }
+    }
+}
+
 /// One queued `DispatchMesh` chunk deferred for Barrier Fusion (`CS_1..CS_N -> 1 barrier -> VS_1..VS_N`).
 #[derive(Clone, Debug)]
 pub struct PendingDispatch {
@@ -114,9 +200,14 @@ pub struct PendingDispatch {
     /// `(original_param_idx, num_dwords)` of `32BIT_CONSTANTS` params converted
     /// to root CBVs in the GFX variant.
     pub gfx_cbv_shrink: Arc<[(u32, u32)]>,
+    /// `(original_param_idx, num_dwords)` of `32BIT_CONSTANTS` params converted
+    /// to root CBVs in the compute variant.
+    pub compute_cbv_shrink: Arc<[(u32, u32)]>,
     /// GFX root param index -> CBV VA for shrunk params bound from `Consts`
     /// (upload-ring slots owned by this item until its fence completes).
     pub shrink_cb_vas: Vec<(u32, u64)>,
+    /// Compute root param index -> CBV VA for shrunk params bound from `Consts`.
+    pub compute_shrink_cb_vas: Vec<(u32, u64)>,
     pub is_line: bool,
     pub compacted: bool,
     pub index_only: bool,
@@ -137,6 +228,11 @@ pub struct PendingDispatch {
     pub state_ver: u64,
     pub has_game_uav: bool,
     pub is_fast: bool,
+    /// `Some` when this queued item came from `ExecuteIndirect(DISPATCH_MESH)`
+    /// FALLBACK (compute phase = `cs_sig` ExecuteIndirect at `src_res/src_off`;
+    /// graphics phase = `draw_sig` ExecuteIndirect from the scratch draw args
+    /// with the record at `src_res/src_off + mesh_offset` as count buffer).
+    pub indirect: Option<IndirectPending>,
 }
 
 #[derive(Clone, Debug)]
@@ -236,6 +332,10 @@ pub struct ClState {
 
     // Deferred Barrier Fusion batch queue (Hito 5A Fase 2)
     pub pending_dispatches: Vec<PendingDispatch>,
+    /// Owning COM keepalives for argument buffers referenced by queued
+    /// `PendingDispatch::indirect` items. Released when the batch is flushed or
+    /// discarded (`clear_pending_dispatches`/reset/destroy).
+    pub pending_args_keepalive: Vec<PendingArgsKeepAlive>,
     pub pending_allocs: Vec<ScratchSlotAlloc>,
     pub pending_last_state_ver: u64,
     pub has_pending_dispatches: bool,
@@ -336,6 +436,7 @@ impl ClState {
             emu_pso_cell: 0,
             emu_pso_gen: 0,
             pending_dispatches: Vec::new(),
+            pending_args_keepalive: Vec::new(),
             pending_allocs: Vec::new(),
             pending_last_state_ver: 0,
             has_pending_dispatches: false,
@@ -427,6 +528,7 @@ impl ClState {
 
     pub fn clear_pending_dispatches(&mut self) {
         self.pending_dispatches.clear();
+        self.pending_args_keepalive.clear();
         self.pending_allocs.clear();
         self.pending_last_state_ver = 0;
         self.emu_scratch_slot_reuse_cursor = 0;

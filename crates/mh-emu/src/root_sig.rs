@@ -6,6 +6,7 @@
 use core::ffi::c_void;
 use core::ptr;
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
 use mh_abi::sha256_u64;
@@ -42,7 +43,7 @@ use mh_d3d12_raw::vtables::{
 };
 use mh_d3d12_raw::ComPtr;
 
-use crate::cache::{get_pso_cache_state, queue_rs_sidecar};
+use crate::cache::{capture_log, get_pso_cache_state, queue_rs_sidecar};
 use crate::engine::EmuDeviceOps;
 use crate::logic::RootParamSigInfo;
 use crate::EMU_SCRATCH_SPACE;
@@ -54,6 +55,18 @@ const ROOT_SIG_BUDGET: u32 = 64;
 const OVERHEAD_FULL: u32 = 3 * 2 + EMU_OFF_DWORDS;
 /// Compact auxiliary parameters: `u0` (2) + `t0` (2) + `t1` (2) + `b0` CBV (2).
 const OVERHEAD_COMPACT: u32 = 3 * 2 + 2;
+
+const RS_WARN_LOG_CAP: u64 = 64;
+static RS_REGISTER_WARN_LOGS: AtomicU64 = AtomicU64::new(0);
+static RS_ENSURE_WARN_LOGS: AtomicU64 = AtomicU64::new(0);
+
+#[inline]
+fn rs_warn_limited(counter: &AtomicU64, msg: impl FnOnce() -> String) {
+    let n = counter.fetch_add(1, Ordering::Relaxed);
+    if n < RS_WARN_LOG_CAP {
+        capture_log("warn", &msg());
+    }
+}
 
 /// Every `DENY_*_SHADER_ROOT_ACCESS` flag: the converted GFX/compute host
 /// root signatures must not deny access to any shader stage (the original
@@ -124,6 +137,10 @@ pub struct RootSigRewrite {
     /// were converted to root CBVs in the GFX variant to fit the 64-DWORD
     /// budget. Empty unless the GFX variant overflowed. Not a binary format.
     pub gfx_cbv_shrink: Vec<(u32, u32)>,
+    /// `(original_param_idx, num_dwords)` of `32BIT_CONSTANTS` parameters that
+    /// were converted to root CBVs in the compute variant to fit the 64-DWORD
+    /// budget. Empty unless the compute variant overflowed. Not a binary format.
+    pub compute_cbv_shrink: Vec<(u32, u32)>,
     /// Original (untrimmed) parameter layouts, indexed by game root args.
     pub params: Vec<RsParamLayout>,
 }
@@ -150,6 +167,9 @@ pub struct RsEmuInfo {
     /// converted to root CBVs in the GFX variant. Propagated to `EmuPso` and
     /// `PendingDispatch` just like `gfx_param_map`.
     pub gfx_cbv_shrink: Arc<[(u32, u32)]>,
+    /// `(original_param_idx, num_dwords)` of `32BIT_CONSTANTS` parameters
+    /// converted to root CBVs in the compute variant.
+    pub compute_cbv_shrink: Arc<[(u32, u32)]>,
     pub params: Arc<[RsParamLayout]>,
     pub param_sig_info: Arc<[RootParamSigInfo]>,
     pub mesh: bool,
@@ -309,11 +329,84 @@ fn make_gfx_variant_attempt(
     (out_params, map, cost, out_samplers)
 }
 
-/// Shrinks oversized `32BIT_CONSTANTS` parameters of the GFX attempt into
-/// root CBVs (same register/space/visibility, flags NONE) ordered by savings
-/// descending (tie: original parameter index ascending) until the compute+GFX
-/// pair fits the 64-DWORD budget in full or compact mode. Records each
-/// conversion in `gfx_cbv_shrink` as `(original_param_idx, num_dwords)`.
+fn const_shrink_candidates(
+    orig_params: &[D3D12RootParameter1],
+    param_map: &[i32],
+    target_len: usize,
+) -> Vec<(u32, usize, usize, u32)> {
+    let mut cands: Vec<(u32, usize, usize, u32)> = Vec::new(); // (orig_idx, target_idx, num_dwords, saving)
+    for (i, p) in orig_params.iter().enumerate() {
+        let ti = param_map.get(i).copied().unwrap_or(-1);
+        if ti < 0 || (ti as usize) >= target_len {
+            continue;
+        }
+        if p.parameter_type == D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS {
+            // SAFETY: Union field selected by `parameter_type`.
+            let n = unsafe { p.data.constants.num_32bit_values };
+            if n > 2 {
+                cands.push((i as u32, ti as usize, n as usize, n - 2));
+            }
+        }
+    }
+    cands.sort_by(|a, b| b.3.cmp(&a.3).then(a.0.cmp(&b.0)));
+    cands
+}
+
+fn const_param_to_root_cbv(p: &D3D12RootParameter1) -> D3D12RootParameter1 {
+    // SAFETY: Union field selected by `parameter_type`.
+    let (reg, space) = unsafe {
+        (
+            p.data.constants.shader_register,
+            p.data.constants.register_space,
+        )
+    };
+    D3D12RootParameter1 {
+        parameter_type: D3D12_ROOT_PARAMETER_TYPE_CBV,
+        data: D3D12RootParameter1Union {
+            descriptor: D3D12RootDescriptor1 {
+                shader_register: reg,
+                register_space: space,
+                flags: D3D12_ROOT_DESCRIPTOR_FLAG_NONE,
+            },
+        },
+        shader_visibility: p.shader_visibility,
+    }
+}
+
+/// Shrinks oversized `32BIT_CONSTANTS` parameters of a variant into root CBVs
+/// (same register/space/visibility, flags NONE) ordered by savings descending
+/// (tie: original parameter index ascending) until the compute+GFX pair fits
+/// the 64-DWORD budget in full or compact mode. Records each conversion in
+/// `cbv_shrink` as `(original_param_idx, num_dwords)`.
+fn shrink_variant_consts_to_cbv(
+    orig_params: &[D3D12RootParameter1],
+    target_params: &mut [D3D12RootParameter1],
+    param_map: &[i32],
+    target_cost: &mut u32,
+    other_cost: u32,
+    cbv_shrink: &mut Vec<(u32, u32)>,
+) -> Option<bool> {
+    if other_cost.saturating_add(OVERHEAD_COMPACT) > ROOT_SIG_BUDGET {
+        return None;
+    }
+    let cands = const_shrink_candidates(orig_params, param_map, target_params.len());
+    for (orig_idx, ti, num, saving) in cands {
+        if target_params[ti].parameter_type != D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS {
+            continue;
+        }
+        let q = const_param_to_root_cbv(&target_params[ti]);
+        target_params[ti] = q;
+        *target_cost = target_cost.saturating_sub(saving);
+        cbv_shrink.push((orig_idx, num as u32));
+        if let Some(mode) = choose_aux_mode(other_cost, *target_cost) {
+            return Some(mode);
+        }
+    }
+    None
+}
+
+/// Shrinks oversized GFX `32BIT_CONSTANTS` into root CBVs until compute+GFX
+/// fits the budget.
 fn shrink_gfx_consts_to_cbv(
     orig_params: &[D3D12RootParameter1],
     gfx_params: &mut [D3D12RootParameter1],
@@ -322,50 +415,43 @@ fn shrink_gfx_consts_to_cbv(
     compute_cost: u32,
     gfx_cbv_shrink: &mut Vec<(u32, u32)>,
 ) -> Option<bool> {
+    shrink_variant_consts_to_cbv(
+        orig_params,
+        gfx_params,
+        gfx_param_map,
+        gfx_cost,
+        compute_cost,
+        gfx_cbv_shrink,
+    )
+}
+
+/// Shrinks oversized compute `32BIT_CONSTANTS` into root CBVs until the
+/// compute variant fits compact mode (`compute_cost + OVERHEAD_COMPACT <= 64`),
+/// then returns the aux mode if both variants fit now.
+fn shrink_compute_consts_to_cbv_fit(
+    orig_params: &[D3D12RootParameter1],
+    compute_params: &mut [D3D12RootParameter1],
+    compute_param_map: &[i32],
+    compute_cost: &mut u32,
+    gfx_cost: u32,
+    compute_cbv_shrink: &mut Vec<(u32, u32)>,
+) -> Option<bool> {
     if compute_cost.saturating_add(OVERHEAD_COMPACT) > ROOT_SIG_BUDGET {
-        return None;
-    }
-    let mut cands: Vec<(u32, usize, usize, u32)> = Vec::new(); // (orig_idx, gfx_idx, num_dwords, saving)
-    for (i, p) in orig_params.iter().enumerate() {
-        let gi = gfx_param_map.get(i).copied().unwrap_or(-1);
-        if gi < 0 || (gi as usize) >= gfx_params.len() {
-            continue;
-        }
-        if p.parameter_type == D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS {
-            // SAFETY: Union field selected by `parameter_type`.
-            let n = unsafe { p.data.constants.num_32bit_values };
-            if n > 2 {
-                cands.push((i as u32, gi as usize, n as usize, n - 2));
+        let cands = const_shrink_candidates(orig_params, compute_param_map, compute_params.len());
+        for (orig_idx, ti, num, saving) in cands {
+            if compute_params[ti].parameter_type != D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS {
+                continue;
+            }
+            let q = const_param_to_root_cbv(&compute_params[ti]);
+            compute_params[ti] = q;
+            *compute_cost = compute_cost.saturating_sub(saving);
+            compute_cbv_shrink.push((orig_idx, num as u32));
+            if compute_cost.saturating_add(OVERHEAD_COMPACT) <= ROOT_SIG_BUDGET {
+                break;
             }
         }
     }
-    cands.sort_by(|a, b| b.3.cmp(&a.3).then(a.0.cmp(&b.0)));
-    for (orig_idx, gi, num, saving) in cands {
-        if gfx_params[gi].parameter_type != D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS {
-            continue;
-        }
-        let p = &gfx_params[gi];
-        // SAFETY: Union field selected by `parameter_type`.
-        let (reg, space) = unsafe { (p.data.constants.shader_register, p.data.constants.register_space) };
-        let q = D3D12RootParameter1 {
-            parameter_type: D3D12_ROOT_PARAMETER_TYPE_CBV,
-            data: D3D12RootParameter1Union {
-                descriptor: D3D12RootDescriptor1 {
-                    shader_register: reg,
-                    register_space: space,
-                    flags: D3D12_ROOT_DESCRIPTOR_FLAG_NONE,
-                },
-            },
-            shader_visibility: p.shader_visibility,
-        };
-        gfx_params[gi] = q;
-        *gfx_cost = gfx_cost.saturating_sub(saving);
-        gfx_cbv_shrink.push((orig_idx, num as u32));
-        if let Some(mode) = choose_aux_mode(compute_cost, *gfx_cost) {
-            return Some(mode);
-        }
-    }
-    None
+    choose_aux_mode(*compute_cost, gfx_cost)
 }
 
 /// Returns `Some(off_is_cbv)` if the compute/gfx costs fit in full (`false`)
@@ -531,16 +617,35 @@ pub fn build_host_root_signature_blob(blob: &[u8]) -> Option<Vec<u8>> {
 }
 
 /// Builds `gfx` and `compute` root signature variants appending `space 999`
-/// (`u0`, `t0`, `t1`, `b0[6]`).
+/// (`u0`, `t0`, `t1`, `b0[6]`). Returns `None` on any failure; see
+/// [`build_root_signature_variants_diag`] for the failure reason.
 pub fn build_root_signature_variants(
     blob: &[u8],
     require_mesh_visibility: bool,
 ) -> Option<RootSigRewrite> {
+    build_root_signature_variants_diag(blob, require_mesh_visibility).ok()
+}
+
+/// Same as [`build_root_signature_variants`] but returns the exact failure
+/// reason for diagnostics/logging.
+pub fn build_root_signature_variants_diag(
+    blob: &[u8],
+    require_mesh_visibility: bool,
+) -> Result<RootSigRewrite, String> {
     if blob.len() < 16 {
-        return None;
+        return Err(format!("blob corto: {} < 16", blob.len()));
     }
     let api = get_api();
-    let (serialize, create_deser) = (api.serialize_vrs?, api.create_deser?);
+    let (serialize, create_deser) = match (api.serialize_vrs, api.create_deser) {
+        (Some(s), Some(d)) => (s, d),
+        (s, d) => {
+            return Err(format!(
+                "API root signature no disponible (serialize={}, deserialize={})",
+                s.is_some(),
+                d.is_some()
+            ))
+        }
+    };
     let mut des_raw: *mut c_void = ptr::null_mut();
     // SAFETY: `blob` is readable for `blob.len()` bytes.
     let hr = unsafe {
@@ -552,10 +657,17 @@ pub fn build_root_signature_variants(
         )
     };
     if hr < 0 || des_raw.is_null() {
-        return None;
+        return Err(format!(
+            "deserialize root signature falló hr=0x{:08x}",
+            hr as u32
+        ));
     }
     // SAFETY: `create_deser` succeeded.
-    let des = unsafe { ComPtr::from_raw(des_raw as *mut ID3D12VersionedRootSignatureDeserializer) }?;
+    let Some(des) =
+        (unsafe { ComPtr::from_raw(des_raw as *mut ID3D12VersionedRootSignatureDeserializer) })
+    else {
+        return Err("deserialize root signature devolvió null".to_string());
+    };
     let mut vd_ptr: *const D3D12VersionedRootSignatureDesc = ptr::null();
     // SAFETY: `des` is valid; `vd_ptr` stays owned by `des`.
     let hr = unsafe {
@@ -566,19 +678,39 @@ pub fn build_root_signature_variants(
         )
     };
     if hr < 0 || vd_ptr.is_null() {
-        return None;
+        return Err(format!(
+            "get root signature desc 1.1 falló hr=0x{:08x}",
+            hr as u32
+        ));
     }
     // SAFETY: `D3D_ROOT_SIGNATURE_VERSION_1_1` was requested, so `desc_1_1` is active.
     let d = unsafe { &(*vd_ptr).desc.desc_1_1 };
     if (d.flags & D3D12_ROOT_SIGNATURE_FLAG_LOCAL_ROOT_SIGNATURE) != 0 {
-        return None;
+        return Err("LOCAL_ROOT_SIGNATURE no soportado".to_string());
     }
-    if d.num_parameters > 64
-        || (d.num_parameters > 0 && d.p_parameters.is_null())
-        || d.num_static_samplers > 64
-        || (d.num_static_samplers > 0 && d.p_static_samplers.is_null())
-    {
-        return None;
+    if d.num_parameters > 64 {
+        return Err(format!(
+            "num_params={} > 64 (presupuesto estructural D3D12)",
+            d.num_parameters
+        ));
+    }
+    if d.num_parameters > 0 && d.p_parameters.is_null() {
+        return Err(format!(
+            "num_params={} con p_parameters nulo",
+            d.num_parameters
+        ));
+    }
+    if d.num_static_samplers > 64 {
+        return Err(format!(
+            "num_static_samplers={} > 64 (presupuesto estructural D3D12)",
+            d.num_static_samplers
+        ));
+    }
+    if d.num_static_samplers > 0 && d.p_static_samplers.is_null() {
+        return Err(format!(
+            "num_static_samplers={} con p_static_samplers nulo",
+            d.num_static_samplers
+        ));
     }
 
     let params: Vec<D3D12RootParameter1> = if d.num_parameters > 0 {
@@ -605,7 +737,9 @@ pub fn build_root_signature_variants(
             || s.shader_visibility == D3D12_SHADER_VISIBILITY_AMPLIFICATION
     });
     if require_mesh_visibility && !has_mesh_vis {
-        return None;
+        return Err(
+            "require_mesh_visibility=true sin visibilidad MESH/AMPLIFICATION".to_string(),
+        );
     }
 
     let orig_layouts: Vec<RsParamLayout> = params
@@ -691,22 +825,35 @@ pub fn build_root_signature_variants(
     let (mut gfx_params, mut gfx_param_map, mut gfx_cost_with_mesh, mut gfx_samplers) =
         make_gfx_variant_attempt(&params, &samplers, true);
     let mut gfx_cbv_shrink: Vec<(u32, u32)> = Vec::new();
-    let off_is_cbv = if let Some(mode) = choose_aux_mode(compute_cost, gfx_cost_with_mesh) {
-        mode
-    } else if let Some(mode) = shrink_gfx_consts_to_cbv(
-        &params,
-        &mut gfx_params,
-        &gfx_param_map,
-        &mut gfx_cost_with_mesh,
-        compute_cost,
-        &mut gfx_cbv_shrink,
-    ) {
-        mode
-    } else {
+    let mut compute_cbv_shrink: Vec<(u32, u32)> = Vec::new();
+    let mut off_is_cbv_opt = choose_aux_mode(compute_cost, gfx_cost_with_mesh);
+    if off_is_cbv_opt.is_none()
+        && compute_cost.saturating_add(OVERHEAD_COMPACT) > ROOT_SIG_BUDGET
+    {
+        off_is_cbv_opt = shrink_compute_consts_to_cbv_fit(
+            &params,
+            &mut compute_params,
+            &compute_param_map,
+            &mut compute_cost,
+            gfx_cost_with_mesh,
+            &mut compute_cbv_shrink,
+        );
+    }
+    if off_is_cbv_opt.is_none() {
+        off_is_cbv_opt = shrink_gfx_consts_to_cbv(
+            &params,
+            &mut gfx_params,
+            &gfx_param_map,
+            &mut gfx_cost_with_mesh,
+            compute_cost,
+            &mut gfx_cbv_shrink,
+        );
+    }
+    if off_is_cbv_opt.is_none() {
         let (mut params2, map2, mut cost2, samplers2) =
             make_gfx_variant_attempt(&params, &samplers, false);
         gfx_cbv_shrink.clear();
-        let mode = choose_aux_mode(compute_cost, cost2).or_else(|| {
+        off_is_cbv_opt = choose_aux_mode(compute_cost, cost2).or_else(|| {
             shrink_gfx_consts_to_cbv(
                 &params,
                 &mut params2,
@@ -715,11 +862,26 @@ pub fn build_root_signature_variants(
                 compute_cost,
                 &mut gfx_cbv_shrink,
             )
-        })?;
-        gfx_params = params2;
-        gfx_param_map = map2;
-        gfx_samplers = samplers2;
-        mode
+        });
+        gfx_cost_with_mesh = cost2;
+        if off_is_cbv_opt.is_some() {
+            gfx_params = params2;
+            gfx_param_map = map2;
+            gfx_samplers = samplers2;
+        }
+    }
+    let Some(off_is_cbv) = off_is_cbv_opt else {
+        let final_gfx_cost = gfx_cost_with_mesh;
+        if compute_cost.saturating_add(OVERHEAD_COMPACT) > ROOT_SIG_BUDGET {
+            return Err(format!(
+                "presupuesto compute excedido: compute_cost={} + overhead_compact={} > budget={} (gfx_cost={})",
+                compute_cost, OVERHEAD_COMPACT, ROOT_SIG_BUDGET, final_gfx_cost
+            ));
+        }
+        return Err(format!(
+            "presupuesto gfx excedido: compute_cost={} gfx_cost={} (+overhead_compact={} > budget={}, overhead_full={})",
+            compute_cost, final_gfx_cost, OVERHEAD_COMPACT, ROOT_SIG_BUDGET, OVERHEAD_FULL
+        ));
     };
 
     let uav = D3D12RootParameter1 {
@@ -808,7 +970,8 @@ pub fn build_root_signature_variants(
         },
         flags: cflags,
     };
-    let compute_blob = serialize_desc1(serialize, &cd)?;
+    let compute_blob = serialize_desc1(serialize, &cd)
+        .ok_or_else(|| "serialize compute falló".to_string())?;
 
     let gflags = gfx_root_signature_flags(d.flags);
     let gd = D3D12RootSignatureDesc1 {
@@ -822,9 +985,10 @@ pub fn build_root_signature_variants(
         },
         flags: gflags,
     };
-    let gfx_blob = serialize_desc1(serialize, &gd)?;
+    let gfx_blob =
+        serialize_desc1(serialize, &gd).ok_or_else(|| "serialize gfx falló".to_string())?;
 
-    Some(RootSigRewrite {
+    Ok(RootSigRewrite {
         rewrite_gfx: true,
         gfx_blob,
         compute_blob,
@@ -843,6 +1007,7 @@ pub fn build_root_signature_variants(
         gfx_param_map,
         compute_param_map,
         gfx_cbv_shrink,
+        compute_cbv_shrink,
         params: orig_layouts,
     })
 }
@@ -894,6 +1059,7 @@ fn make_rs_info(
     let gfx_param_map: Arc<[i32]> = Arc::from(rw.gfx_param_map.as_slice());
     let compute_param_map: Arc<[i32]> = Arc::from(rw.compute_param_map.as_slice());
     let gfx_cbv_shrink: Arc<[(u32, u32)]> = Arc::from(rw.gfx_cbv_shrink.as_slice());
+    let compute_cbv_shrink: Arc<[(u32, u32)]> = Arc::from(rw.compute_cbv_shrink.as_slice());
     Box::leak(Box::new(Mutex::new(RsEmuInfo {
         original_hash64: hash64,
         original_blob: blob_copy,
@@ -911,6 +1077,7 @@ fn make_rs_info(
         gfx_param_map,
         compute_param_map,
         gfx_cbv_shrink,
+        compute_cbv_shrink,
         params: params_arc,
         param_sig_info,
         mesh,
@@ -1013,6 +1180,35 @@ pub unsafe fn register_root_signature_ext(
         && rw.emu_off_compute >= 0
         && gfx_com.is_some()
         && comp_com.is_some();
+    if !aux_ok {
+        let mut missing: Vec<String> = Vec::new();
+        if !rw.rewrite_gfx {
+            missing.push("rewrite_gfx=false".to_string());
+        }
+        for (name, v) in [
+            ("emu_uav", rw.emu_uav),
+            ("emu_srv", rw.emu_srv),
+            ("emu_args_gfx", rw.emu_args_gfx),
+            ("emu_args_compute", rw.emu_args_compute),
+            ("emu_off_gfx", rw.emu_off_gfx),
+            ("emu_off_compute", rw.emu_off_compute),
+        ] {
+            if v < 0 {
+                missing.push(format!("{name}={v}"));
+            }
+        }
+        missing.push(format!("gfx_aux={}", if gfx_com.is_some() { "present" } else { "null" }));
+        missing.push(format!(
+            "compute_aux={}",
+            if comp_com.is_some() { "present" } else { "null" }
+        ));
+        rs_warn_limited(&RS_REGISTER_WARN_LOGS, || {
+            format!(
+                "emu: register_rs aux deshabilitado hash={hash64:016x} motivo={}",
+                missing.join(",")
+            )
+        });
+    }
     let (gfx_variant_rs, compute_rs, variants_built, mesh, variants_disabled) = if aux_ok {
         (gfx_com.take(), comp_com.take(), true, true, false)
     } else {
@@ -1056,6 +1252,12 @@ pub unsafe fn ensure_rs_variants(
         return false;
     };
     if info.variants_disabled {
+        let h = info.original_hash64;
+        rs_warn_limited(&RS_ENSURE_WARN_LOGS, || {
+            format!(
+                "emu: ensure_rs_variants omitido hash={h:016x} motivo=variants_disabled"
+            )
+        });
         return false;
     }
     if info.variants_built
@@ -1076,8 +1278,15 @@ pub unsafe fn ensure_rs_variants(
     let Some(create_rs) = ops.create_root_signature else {
         return false;
     };
-    let Some(rw) = build_root_signature_variants(&info.original_blob, false) else {
-        return false;
+    let rw = match build_root_signature_variants_diag(&info.original_blob, false) {
+        Ok(rw) => rw,
+        Err(reason) => {
+            let h = info.original_hash64;
+            rs_warn_limited(&RS_ENSURE_WARN_LOGS, || {
+                format!("emu: ensure_rs_variants falló hash={h:016x} motivo={reason}")
+            });
+            return false;
+        }
     };
     if !rw.rewrite_gfx
         || rw.gfx_blob.is_empty()
@@ -1089,6 +1298,21 @@ pub unsafe fn ensure_rs_variants(
         || rw.emu_off_gfx < 0
         || rw.emu_off_compute < 0
     {
+        let h = info.original_hash64;
+        rs_warn_limited(&RS_ENSURE_WARN_LOGS, || {
+            format!(
+                "emu: ensure_rs_variants incompleto hash={h:016x} motivo=rewrite_gfx/indices/blobs invalidos rewrite_gfx={} gfx_blob={} compute_blob={} uav={} srv={} args_gfx={} args_compute={} off_gfx={} off_compute={}",
+                rw.rewrite_gfx,
+                rw.gfx_blob.len(),
+                rw.compute_blob.len(),
+                rw.emu_uav,
+                rw.emu_srv,
+                rw.emu_args_gfx,
+                rw.emu_args_compute,
+                rw.emu_off_gfx,
+                rw.emu_off_compute
+            )
+        });
         return false;
     }
 
@@ -1201,6 +1425,7 @@ pub unsafe fn ensure_rs_variants(
     info.gfx_param_map = Arc::from(rw.gfx_param_map.as_slice());
     info.compute_param_map = Arc::from(rw.compute_param_map.as_slice());
     info.gfx_cbv_shrink = Arc::from(rw.gfx_cbv_shrink.as_slice());
+    info.compute_cbv_shrink = Arc::from(rw.compute_cbv_shrink.as_slice());
     info.param_sig_info = Arc::from(
         rw.params
             .iter()
@@ -1704,19 +1929,114 @@ mod tests {
     }
 
     #[test]
-    fn build_64_dwords_all_all_returns_none_cleanly() {
+    fn build_60_dwords_unshrinkable_all_all_returns_none_cleanly() {
         let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let (ser, _deser) = init_cpu_rs_api();
-        let params = [
-            const_param(0, 32, D3D12_SHADER_VISIBILITY_ALL),
-            const_param(1, 32, D3D12_SHADER_VISIBILITY_ALL),
-        ];
+        // 30 params x 2 DWORDs (cannot shrink below 2): 60 DW > 56 compact.
+        let params: Vec<D3D12RootParameter1> = (0..30u32)
+            .map(|r| const_param(r, 2, D3D12_SHADER_VISIBILITY_ALL))
+            .collect();
         let samplers = [sampler(0, D3D12_SHADER_VISIBILITY_MESH)];
         let blob = serialize_test_rs(ser, &params, &samplers);
         assert!(
             build_root_signature_variants(&blob, false).is_none(),
-            "64 DW all-ALL cannot fit even with compact 8 DW overhead"
+            "60 DW unshrinkable all-ALL cannot fit even with compact 8 DW overhead"
         );
+    }
+
+    #[test]
+    fn build_22_params_flags_0x10_compute_shrink_fits() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let (ser, deser) = init_cpu_rs_api();
+        let mut params: Vec<D3D12RootParameter1> = Vec::with_capacity(22);
+        // Large ALL 22-DW constant forces compute compaction (compute cost 62;
+        // original GFX cost 64 fits D3D12, but both variants overflow compact).
+        params.push(const_param(0, 22, D3D12_SHADER_VISIBILITY_ALL));
+        for r in 1..=10u32 {
+            params.push(const_param(r, 2, D3D12_SHADER_VISIBILITY_MESH));
+        }
+        for r in 11..=20u32 {
+            params.push(const_param(r, 2, D3D12_SHADER_VISIBILITY_ALL));
+        }
+        params.push(const_param(21, 2, D3D12_SHADER_VISIBILITY_PIXEL));
+        assert_eq!(params.len(), 22);
+        let samplers = [
+            sampler(0, D3D12_SHADER_VISIBILITY_MESH),
+            sampler(1, D3D12_SHADER_VISIBILITY_PIXEL),
+            sampler(2, D3D12_SHADER_VISIBILITY_ALL),
+        ];
+        // 0x10 = DENY_GEOMETRY_SHADER_ROOT_ACCESS (must not reject the RS).
+        let blob = serialize_test_rs_flags(ser, &params, &samplers, 0x10);
+        let rw = build_root_signature_variants_diag(&blob, false)
+            .expect("22-param flags=0x10 root signature must compact compute and gfx");
+        assert_eq!(rw.orig_flags, 0x10);
+        assert_eq!(rw.gfx_flags, 0x1, "DENY bits cleared + ALLOW_IA");
+        assert_eq!(rw.compute_flags, 0, "compute keeps only heap-direct bits (none)");
+        assert!(!rw.off_is_cbv, "both variants fit full mode after shrinking");
+        assert_eq!(rw.gfx_param_map, (0..22).collect::<Vec<i32>>());
+        let mut exp_compute: Vec<i32> = (0..21).collect();
+        exp_compute.push(-1);
+        assert_eq!(rw.compute_param_map, exp_compute);
+        assert_eq!(rw.compute_cbv_shrink, vec![(0, 22)]);
+        assert_eq!(rw.gfx_cbv_shrink, vec![(0, 22)]);
+        assert!(
+            build_root_signature_variants_diag(&blob, true).is_ok(),
+            "MESH visibility is present for require_mesh_visibility"
+        );
+
+        let g = inspect_rs_blob(deser, &rw.gfx_blob);
+        assert_eq!(g.cost, 44 + 12);
+        assert!(g.cost <= 64);
+        assert_eq!(g.flags, 0x1);
+        assert_ne!(
+            g.flags & D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT,
+            0
+        );
+        assert_eq!(g.flags & FLAG_DENY_ANY_SHADER_ROOT_ACCESS, 0);
+        assert_eq!(g.param_regs[..22], (0..22).collect::<Vec<u32>>()[..]);
+        assert_eq!(g.param_types[0], D3D12_ROOT_PARAMETER_TYPE_CBV);
+        assert_eq!(g.param_vis[0], D3D12_SHADER_VISIBILITY_ALL);
+        assert!(g.param_vis[1..=10]
+            .iter()
+            .all(|&v| v == D3D12_SHADER_VISIBILITY_VERTEX));
+        assert!(g.param_vis[11..=20]
+            .iter()
+            .all(|&v| v == D3D12_SHADER_VISIBILITY_ALL));
+        assert_eq!(g.param_vis[21], D3D12_SHADER_VISIBILITY_PIXEL);
+        assert_eq!(g.sampler_regs, vec![0, 1, 2]);
+        assert_eq!(
+            g.sampler_vis,
+            vec![
+                D3D12_SHADER_VISIBILITY_VERTEX,
+                D3D12_SHADER_VISIBILITY_PIXEL,
+                D3D12_SHADER_VISIBILITY_ALL
+            ]
+        );
+
+        let c = inspect_rs_blob(deser, &rw.compute_blob);
+        assert_eq!(c.cost, 42 + 12);
+        assert!(c.cost <= 64);
+        assert_eq!(c.flags, 0);
+        assert_eq!(c.param_regs[..21], (0..21).collect::<Vec<u32>>()[..]);
+        assert_eq!(c.param_types[0], D3D12_ROOT_PARAMETER_TYPE_CBV);
+        assert!(c.param_vis[..21]
+            .iter()
+            .all(|&v| v == D3D12_SHADER_VISIBILITY_ALL));
+        assert_eq!(c.sampler_regs, vec![0, 2]);
+        assert!(c.sampler_vis
+            .iter()
+            .all(|&v| v == D3D12_SHADER_VISIBILITY_ALL));
+
+        // Diagnostic error case: unshrinkable oversize compute variant.
+        let too_big: Vec<D3D12RootParameter1> = (0..30u32)
+            .map(|r| const_param(r, 2, D3D12_SHADER_VISIBILITY_ALL))
+            .collect();
+        let blob2 = serialize_test_rs(ser, &too_big, &[]);
+        let err = build_root_signature_variants_diag(&blob2, false)
+            .expect_err("60-DW unshrinkable all-ALL must fail");
+        assert!(err.contains("presupuesto"), "diag err motivo: {err}");
+        assert!(err.contains("compute_cost=60"), "diag err costes: {err}");
+        assert!(build_root_signature_variants(&blob2, false).is_none());
     }
 
     #[test]

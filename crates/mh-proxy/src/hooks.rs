@@ -2754,6 +2754,31 @@ fn should_retry_with_host_blob(orig_hr: HRESULT, slice_len: usize) -> bool {
     orig_hr < 0 && slice_len > 0
 }
 
+/// Maximum number of deduplicated diagnostic warn lines emitted per category
+/// by `hk_dev_create_root_signature` (keeps capture logs from flooding).
+const RS_DIAG_LOG_CAP: u64 = 64;
+
+/// Dedup counters for `create_rs` diagnostic warn lines.
+static RS_VARIANTS_FAIL_LOGS: AtomicU64 = AtomicU64::new(0);
+static RS_AUX_GFX_FAIL_LOGS: AtomicU64 = AtomicU64::new(0);
+static RS_AUX_COMPUTE_FAIL_LOGS: AtomicU64 = AtomicU64::new(0);
+
+/// Pure gate for deduplicated diagnostics: returns `true` while fewer than
+/// `RS_DIAG_LOG_CAP` lines were granted in `counter`, atomically reserving one.
+#[inline]
+fn diag_log_allowed(counter: &AtomicU64) -> bool {
+    let mut cur = counter.load(Ordering::Relaxed);
+    loop {
+        if cur >= RS_DIAG_LOG_CAP {
+            return false;
+        }
+        match counter.compare_exchange_weak(cur, cur + 1, Ordering::Relaxed, Ordering::Relaxed) {
+            Ok(_) => return true,
+            Err(actual) => cur = actual,
+        }
+    }
+}
+
 unsafe extern "system" fn hk_dev_create_root_signature(
     self_: *mut ID3D12Device,
     node_mask: u32,
@@ -2831,13 +2856,36 @@ unsafe extern "system" fn hk_dev_create_root_signature(
 
     let mut rw: Option<RootSigRewrite> = None;
     if !slice.is_empty() {
-        if let Ok(built) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            mh_emu::build_root_signature_variants(slice, false)
-        })) {
-            rw = built;
+        let built = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            mh_emu::build_root_signature_variants_diag(slice, false)
+        }));
+        let fail_reason: Option<String> = match built {
+            Ok(Ok(r)) => {
+                rw = Some(r);
+                None
+            }
+            Ok(Err(reason)) => Some(reason),
+            Err(_) => Some(String::from("panic")),
+        };
+        if let Some(reason) = fail_reason {
+            if diag_log_allowed(&RS_VARIANTS_FAIL_LOGS) {
+                mh_emu::cache::capture_log(
+                    "warn",
+                    &format!(
+                        "create_rs: variantes no construidas motivo={reason} slice={} orig_hr=0x{:08x}",
+                        slice.len(),
+                        orig_hr as u32
+                    ),
+                );
+            }
         }
     }
 
+    // Diagnostic policy: if `rw` is `None` the failure was already logged by the
+    // `build_root_signature_variants_diag` step above (or `slice` was empty, in
+    // which case no noisy log is emitted). If `rw` is `Some` but `plan.gfx` is
+    // `false` (e.g. `rewrite_gfx == false` or empty gfx blob) no aux creation is
+    // attempted, so there is nothing to log either.
     let plan = aux_variant_plan(rw.as_ref());
     let default_rw = RootSigRewrite::default();
     let rw_used: &RootSigRewrite = if plan.gfx {
@@ -2853,7 +2901,7 @@ unsafe extern "system" fn hk_dev_create_root_signature(
         if plan.gfx {
             // Aux variants must be created with IID_ID3D12_ROOT_SIGNATURE (never the
             // caller's `riid`), and never touch `*pp_rs`. `rw_used` blobs already come
-            // from the original `slice` via `build_root_signature_variants`.
+            // from the original `slice` via `build_root_signature_variants_diag`.
             // SAFETY: `rw_used.gfx_blob` is valid across the call; `gfx_aux` is writable.
             let ghr = unsafe {
                 o(
@@ -2866,6 +2914,19 @@ unsafe extern "system" fn hk_dev_create_root_signature(
                 )
             };
             if ghr < 0 || gfx_aux.is_null() {
+                if diag_log_allowed(&RS_AUX_GFX_FAIL_LOGS) {
+                    mh_emu::cache::capture_log(
+                        "warn",
+                        &format!(
+                            "create_rs: gfx_aux no creada tipo=gfx ghr=0x{:08x} node_mask=0x{:08x} blob_len={} aux_null={} orig_hr=0x{:08x}",
+                            ghr as u32,
+                            node_mask,
+                            rw_used.gfx_blob.len(),
+                            gfx_aux.is_null(),
+                            orig_hr as u32
+                        ),
+                    );
+                }
                 gfx_aux = ptr::null_mut();
             }
             if plan.compute {
@@ -2881,6 +2942,19 @@ unsafe extern "system" fn hk_dev_create_root_signature(
                     )
                 };
                 if chr < 0 || compute_aux.is_null() {
+                    if diag_log_allowed(&RS_AUX_COMPUTE_FAIL_LOGS) {
+                        mh_emu::cache::capture_log(
+                            "warn",
+                            &format!(
+                                "create_rs: compute_aux no creada tipo=compute chr=0x{:08x} node_mask=0x{:08x} blob_len={} aux_null={} orig_hr=0x{:08x}",
+                                chr as u32,
+                                node_mask,
+                                rw_used.compute_blob.len(),
+                                compute_aux.is_null(),
+                                orig_hr as u32
+                            ),
+                        );
+                    }
                     compute_aux = ptr::null_mut();
                 }
             }
@@ -4852,15 +4926,20 @@ unsafe extern "system" fn hk_cl_execute_indirect(
     cnt_buf: *mut c_void,
     cnt_off: u64,
 ) {
-    // SAFETY: Flush pending Barrier Fusion dispatches before ExecuteIndirect.
-    unsafe { maybe_flush_pending(self_) };
     if sig.is_null() {
+        // SAFETY: Flush pending Barrier Fusion dispatches before fail-safe return.
+        unsafe { maybe_flush_pending(self_) };
         // Fail-safe: never forward a null command signature to native
         // `ExecuteIndirect` (NV driver dereferences it and crashes on `rcx=-1`).
         mh_emu::cache::capture_log("warn", "emu: ExecuteIndirect(sig=null) omitido (fail-safe)");
         return;
     }
     let is_mesh_sig = mh_emu::is_mesh_command_signature(sig);
+    if !is_mesh_sig {
+        // SAFETY: Flush pending Barrier Fusion dispatches before native ExecuteIndirect.
+        // Mesh signatures are left to the engine so consecutive fallback calls can fuse.
+        unsafe { maybe_flush_pending(self_) };
+    }
     // Default to `Failed` for mesh signatures so a panic inside the emulator
     // can never fall through to native `ExecuteIndirect` with a mesh signature.
     let mut outcome = if is_mesh_sig {

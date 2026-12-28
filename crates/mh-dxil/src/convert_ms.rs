@@ -4845,4 +4845,232 @@ join:\n\
             Err(DxilError::InvalidIr(_))
         ));
     }
+
+    // MS writing SV_Position (id 0), NORMAL (id 1, 3 comps) and TEXCOORD
+    // (id 2, 2 comps). Distinct attribute values let tests prove that dropped
+    // outputs never reach the generated CS stores.
+    const MS_MULTI_ATTR: &str = "\
+define void @main() {\n\
+  %tid = call i32 @dx.op.threadIdInGroup.i32(i32 95, i32 0)\n\
+  call void @dx.op.setMeshOutputCounts(i32 168, i32 64, i32 126)\n\
+  call void @dx.op.storeVertexOutput.f32(i32 171, i32 0, i32 0, i8 0, float 1.0, i32 %tid)\n\
+  call void @dx.op.storeVertexOutput.f32(i32 171, i32 0, i32 0, i8 1, float 2.0, i32 %tid)\n\
+  call void @dx.op.storeVertexOutput.f32(i32 171, i32 0, i32 0, i8 2, float 3.0, i32 %tid)\n\
+  call void @dx.op.storeVertexOutput.f32(i32 171, i32 0, i32 0, i8 3, float 1.0, i32 %tid)\n\
+  call void @dx.op.storeVertexOutput.f32(i32 171, i32 1, i32 0, i8 0, float 3.25, i32 %tid)\n\
+  call void @dx.op.storeVertexOutput.f32(i32 171, i32 1, i32 0, i8 1, float 5.25, i32 %tid)\n\
+  call void @dx.op.storeVertexOutput.f32(i32 171, i32 1, i32 0, i8 2, float 7.25, i32 %tid)\n\
+  call void @dx.op.storeVertexOutput.f32(i32 171, i32 2, i32 0, i8 0, float 1234.5, i32 %tid)\n\
+  call void @dx.op.storeVertexOutput.f32(i32 171, i32 2, i32 0, i8 1, float 6789.5, i32 %tid)\n\
+  call void @dx.op.emitIndices(i32 169, i32 0, i32 0, i32 1, i32 2)\n\
+  ret void\n\
+}\n\
+declare i32 @dx.op.threadIdInGroup.i32(i32, i32)\n\
+declare void @dx.op.setMeshOutputCounts(i32, i32, i32)\n\
+declare void @dx.op.storeVertexOutput.f32(i32, i32, i32, i8, float, i32)\n\
+declare void @dx.op.emitIndices(i32, i32, i32, i32, i32)\n\
+!dx.shaderModel = !{!3}\n\
+!dx.entryPoints = !{!5}\n\
+!3 = !{!\"ms\", i32 6, i32 5}\n\
+!5 = !{void ()* @main, !\"main\", !6, null, !13}\n\
+!6 = !{null, !7, null}\n\
+!7 = !{!8, !16, !17}\n\
+!8 = !{i32 0, !\"SV_Position\", i8 9, i8 3, !9, i8 4, i32 1, i8 4, i32 0, i8 0, !10}\n\
+!9 = !{i32 0}\n\
+!10 = !{i32 3, i32 15}\n\
+!16 = !{i32 1, !\"NORMAL\", i8 9, i8 0, !9, i8 2, i32 1, i8 3, i32 1, i8 0, !10}\n\
+!17 = !{i32 2, !\"TEXCOORD\", i8 9, i8 0, !9, i8 2, i32 1, i8 2, i32 2, i8 0, !10}\n\
+!13 = !{i32 0, i64 0, i32 9, !14}\n\
+!14 = !{!15, i32 64, i32 126, i32 2, i32 0}\n\
+!15 = !{i32 128, i32 1, i32 1}\n";
+
+    #[test]
+    fn fallback_prunes_outputs_not_consumed_by_ps() {
+        // PS consumes only NORMAL (id 1); TEXCOORD (id 2) is dead.
+        let ps = [se(0, "NORMAL", 9, 2, 1, 3, 0)];
+        let res = convert_ms(
+            MS_MULTI_ATTR,
+            Some(&ps),
+            &ConvertMsOptions::fallback(false, 0),
+        )
+        .unwrap();
+
+        // kept_outputs / plan_layout / plan_layout_packed exclude id 2.
+        let kept: Vec<i64> = kept_outputs(&res.outputs, Some(&ps))
+            .iter()
+            .map(|e| e.id)
+            .collect();
+        assert_eq!(kept, vec![0, 1]);
+        let (normal_layout, normal_stride) = plan_layout(&res.outputs, Some(&ps));
+        let (packed_layout, packed_stride) = plan_layout_packed(&res.outputs, Some(&ps));
+        assert!(!normal_layout.contains_key(&2));
+        assert!(!packed_layout.contains_key(&2));
+        assert_eq!(res.meta.layout, normal_layout);
+        // SV_Position (16 B f32) + NORMAL (12 B f32) -> 32 B stride.
+        assert_eq!(normal_stride, 32);
+        // SV_Position (16 B) + NORMAL (3 x f16 = 6 B) -> 24 B stride.
+        assert_eq!(packed_stride, 24);
+        assert_eq!(res.meta.vertex_bytes, 32);
+        assert_eq!(res.meta.index_size, 4);
+
+        // CS emits no store (rawBufferStore) or value for the excluded output.
+        assert!(!res.ll.contains("storeVertexOutput"));
+        assert!(!res.ll.contains("1234.5"));
+        assert!(!res.ll.contains("6789.5"));
+        assert!(res.ll.contains("3.25"));
+        assert!(res.ll.contains("7.25"));
+
+        // gen_vs declares/reads only NORMAL (from PS) + SV_Position.
+        let vs = gen_vs(&res.meta, &res.outputs, Some(&ps)).unwrap();
+        assert!(vs.contains(": NORMAL0;"));
+        assert!(vs.contains(": SV_Position;"));
+        assert!(!vs.contains("TEXCOORD"));
+        assert_eq!(
+            vs.lines()
+                .filter(|l| l.trim_start().starts_with("o.f"))
+                .count(),
+            2
+        );
+    }
+
+    #[test]
+    fn fallback_zprepass_prunes_all_non_position_outputs() {
+        // Z-prepass: ps_opt is None -> ps_inputs = None.
+        let res = convert_ms(MS_MULTI_ATTR, None, &ConvertMsOptions::fallback(false, 0)).unwrap();
+
+        let kept: Vec<i64> = kept_outputs(&res.outputs, None)
+            .iter()
+            .map(|e| e.id)
+            .collect();
+        assert_eq!(kept, vec![0]);
+        assert_eq!(res.meta.layout.len(), 1);
+        assert!(res.meta.layout.contains_key(&0));
+        assert!(!res.meta.layout.contains_key(&1));
+        assert!(!res.meta.layout.contains_key(&2));
+        assert_eq!(res.meta.vertex_bytes, 16);
+
+        // CS emits no stores for NORMAL or TEXCOORD values.
+        assert!(!res.ll.contains("storeVertexOutput"));
+        assert!(!res.ll.contains("3.25"));
+        assert!(!res.ll.contains("7.25"));
+        assert!(!res.ll.contains("1234.5"));
+        assert!(!res.ll.contains("6789.5"));
+
+        // VS HLSL declares only SV_Position and reads only its 4 components.
+        let vs = gen_vs(&res.meta, &res.outputs, None).unwrap();
+        assert!(vs.contains(": SV_Position;"));
+        assert!(!vs.contains("NORMAL"));
+        assert!(!vs.contains("TEXCOORD"));
+        assert_eq!(
+            vs.lines()
+                .filter(|l| l.trim_start().starts_with("o.f"))
+                .count(),
+            1
+        );
+    }
+
+    const MS_CLIP_CULL: &str = "\
+define void @main() {\n\
+  %tid = call i32 @dx.op.threadIdInGroup.i32(i32 95, i32 0)\n\
+  call void @dx.op.setMeshOutputCounts(i32 168, i32 64, i32 126)\n\
+  call void @dx.op.storeVertexOutput.f32(i32 171, i32 0, i32 0, i8 0, float 1.0, i32 %tid)\n\
+  call void @dx.op.storeVertexOutput.f32(i32 171, i32 0, i32 0, i8 1, float 2.0, i32 %tid)\n\
+  call void @dx.op.storeVertexOutput.f32(i32 171, i32 0, i32 0, i8 2, float 3.0, i32 %tid)\n\
+  call void @dx.op.storeVertexOutput.f32(i32 171, i32 0, i32 0, i8 3, float 1.0, i32 %tid)\n\
+  call void @dx.op.storeVertexOutput.f32(i32 171, i32 1, i32 0, i8 0, float 8.125, i32 %tid)\n\
+  call void @dx.op.storeVertexOutput.f32(i32 171, i32 2, i32 0, i8 0, float 9.375, i32 %tid)\n\
+  call void @dx.op.storeVertexOutput.f32(i32 171, i32 3, i32 0, i8 0, float 55.25, i32 %tid)\n\
+  call void @dx.op.storeVertexOutput.f32(i32 171, i32 3, i32 0, i8 1, float 66.25, i32 %tid)\n\
+  call void @dx.op.storeVertexOutput.f32(i32 171, i32 3, i32 0, i8 2, float 77.25, i32 %tid)\n\
+  call void @dx.op.emitIndices(i32 169, i32 0, i32 0, i32 1, i32 2)\n\
+  ret void\n\
+}\n\
+declare i32 @dx.op.threadIdInGroup.i32(i32, i32)\n\
+declare void @dx.op.setMeshOutputCounts(i32, i32, i32)\n\
+declare void @dx.op.storeVertexOutput.f32(i32, i32, i32, i8, float, i32)\n\
+declare void @dx.op.emitIndices(i32, i32, i32, i32, i32)\n\
+!dx.shaderModel = !{!3}\n\
+!dx.entryPoints = !{!5}\n\
+!3 = !{!\"ms\", i32 6, i32 5}\n\
+!5 = !{void ()* @main, !\"main\", !6, null, !13}\n\
+!6 = !{null, !7, null}\n\
+!7 = !{!8, !16, !17, !18}\n\
+!8 = !{i32 0, !\"SV_Position\", i8 9, i8 3, !9, i8 4, i32 1, i8 4, i32 0, i8 0, !10}\n\
+!9 = !{i32 0}\n\
+!10 = !{i32 3, i32 15}\n\
+!16 = !{i32 1, !\"SV_ClipDistance\", i8 9, i8 5, !9, i8 2, i32 1, i8 1, i32 1, i8 0, !10}\n\
+!17 = !{i32 2, !\"SV_CullDistance\", i8 9, i8 5, !9, i8 2, i32 1, i8 1, i32 2, i8 0, !10}\n\
+!18 = !{i32 3, !\"NORMAL\", i8 9, i8 0, !9, i8 2, i32 1, i8 3, i32 3, i8 0, !10}\n\
+!13 = !{i32 0, i64 0, i32 9, !14}\n\
+!14 = !{!15, i32 64, i32 126, i32 2, i32 0}\n\
+!15 = !{i32 128, i32 1, i32 1}\n";
+
+    #[test]
+    fn fallback_keeps_clip_and_cull_distances_without_ps() {
+        // Even with PS == None (z-prepass), SV_ClipDistance / SV_CullDistance
+        // are preserved because rasterization clipping still needs them. The
+        // non-system NORMAL output is pruned.
+        let res = convert_ms(
+            MS_CLIP_CULL,
+            None,
+            &ConvertMsOptions::fallback(false, 0),
+        )
+        .unwrap();
+        let kept: Vec<i64> = kept_outputs(&res.outputs, None)
+            .iter()
+            .map(|e| e.id)
+            .collect();
+        assert_eq!(kept, vec![0, 1, 2]);
+        assert!(res.meta.layout.contains_key(&0));
+        assert!(res.meta.layout.contains_key(&1));
+        assert!(res.meta.layout.contains_key(&2));
+        assert!(!res.meta.layout.contains_key(&3));
+        // 16 B SV_Position + 4 B clip + 4 B cull -> 24 B stride.
+        assert_eq!(res.meta.vertex_bytes, 24);
+
+        assert!(!res.ll.contains("storeVertexOutput"));
+        assert!(res.ll.contains("8.125"));
+        assert!(res.ll.contains("9.375"));
+        assert!(!res.ll.contains("55.25"));
+
+        let vs = gen_vs(&res.meta, &res.outputs, None).unwrap();
+        assert!(vs.contains(": SV_Position;"));
+        assert!(vs.contains(": SV_ClipDistance;"));
+        assert!(vs.contains(": SV_CullDistance;"));
+        assert!(!vs.contains("NORMAL"));
+        assert_eq!(
+            vs.lines()
+                .filter(|l| l.trim_start().starts_with("o.f"))
+                .count(),
+            3
+        );
+    }
+
+    #[test]
+    fn fallback_size_report_unpacked_vs_packed_all_attrs_consumed() {
+        // Audit/report helper: with every MS output consumed by the PS,
+        // FALLBACK writes 4-byte indices (12 B/triangle) and either f32
+        // (unpacked) or f16 (packed, compressible float attrs) vertex data.
+        let ps = [
+            se(0, "SV_Position", 9, 2, 1, 4, 0),
+            se(1, "NORMAL", 9, 2, 1, 3, 0),
+            se(2, "TEXCOORD", 9, 2, 1, 2, 0),
+        ];
+        let res = convert_ms(
+            MS_MULTI_ATTR,
+            Some(&ps),
+            &ConvertMsOptions::fallback(false, 0),
+        )
+        .unwrap();
+        assert_eq!(res.meta.index_size, 4);
+        // Unpacked: 16 B SV_Position + 12 B NORMAL + 8 B TEXCOORD = 36 -> 40.
+        let (unpacked_layout, unpacked_stride) = plan_layout(&res.outputs, Some(&ps));
+        assert_eq!(unpacked_layout.len(), 3);
+        assert_eq!(unpacked_stride, 40);
+        assert_eq!(res.meta.vertex_bytes, 40);
+        // Packed: 16 B SV_Position + 6 B NORMAL + 4 B TEXCOORD = 26 -> 28.
+        let (packed_layout, packed_stride) = plan_layout_packed(&res.outputs, Some(&ps));
+        assert_eq!(packed_layout.len(), 3);
+        assert_eq!(packed_stride, 28);
+    }
 }
