@@ -264,9 +264,23 @@ fn convert_and_write_bundle(
     let fallback_cs = dxc
         .assemble_and_validate(&fb_res.ll)
         .map_err(|e| format!("fb_cs_assemble_failed: {e}"))?;
-    let fallback_vs = dxc
+    let mut fallback_vs = dxc
         .compile_hlsl(&fb_vs_ll, "vs_6_0", "main")
         .map_err(|e| format!("fb_vs_compile_failed: {e}"))?;
+    // DXC may pack the FALLBACK VS outputs into registers different from the
+    // PS input signature (ISG1); realign the VS signature metadata and
+    // reassemble so PSO creation does not fail linkage (D3D12 id=660).
+    if let Some(psi) = ps_inputs.as_deref() {
+        let vs_ll = disassemble_dxbc_to_ll(&fallback_vs)
+            .map_err(|e| format!("fb_vs_disasm_failed: {e}"))?;
+        if let Some(aligned) = mh_dxil::align_vs_output_signature(&vs_ll, psi)
+            .map_err(|e| format!("fb_vs_align_failed: {e}"))?
+        {
+            fallback_vs = dxc
+                .assemble_and_validate(&aligned)
+                .map_err(|e| format!("fb_vs_align_assemble_failed: {e}"))?;
+        }
+    }
 
     let mut meta = MetaFile {
         magic: K_META_MAGIC,

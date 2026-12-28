@@ -154,11 +154,6 @@ const UPLOAD_MAX_BLOCKS: usize = 32;
 /// in-flight submitted GPU work whose fence has not completed yet.
 const FENCE_WAIT_BUDGET_MS: u64 = 2000;
 const FENCE_WAIT_POLL_US: u64 = 100;
-/// Short bounded wait budget when scratch occupancy is blocked only by
-/// unsubmitted (`fence == 0`) owners. Never burns the full 2 s game-thread
-/// budget on blockers that may never obtain a device fence.
-const UNSUBMITTED_SCRATCH_WAIT_BUDGET_MS: u64 = 4;
-const UNSUBMITTED_SCRATCH_YIELD_US: u64 = 200;
 /// Generous bounded wait when pacing blocks a new submission behind an
 /// uncompleted in-flight cap slot (never hangs the game thread forever).
 const PACING_WAIT_BUDGET_MS: u64 = 5_000;
@@ -2110,6 +2105,38 @@ impl EmuDevice {
         self.scratch_alloc_conflicts_owners(owner_cl, alloc)
     }
 
+    /// True when any foreign owner still honored by the FAST conflict checks
+    /// exists (AS reservations or compact slot runs with `slot_len > 0`).
+    /// Legacy fallback owners (`slot_len == 0 && kind == Fallback`) are ordered
+    /// by the shared scratch read -> UAV -> read barriers and ignored.
+    fn has_foreign_fast_conflict_owner(&self, owner_cl: u64) -> bool {
+        self.scratch_owners.iter().any(|o| {
+            o.owner_cl != owner_cl
+                && (o.kind == ScratchOwnerKind::As || o.slot_len > 0)
+        })
+    }
+
+    /// Conflict check for a fallback base against foreign exclusive AS owners
+    /// only. Fast/fallback overlaps across CLs are ordered by the single-queue
+    /// barriers (every sequence starts/ends at `K_SCRATCH_READ`).
+    fn scratch_alloc_conflicts_foreign_as(
+        &self,
+        owner_cl: u64,
+        alloc: &ScratchSlotAlloc,
+    ) -> bool {
+        let cand_live = alloc.live_ranges();
+        let (cand_tlo, cand_thi) = alloc.trash_range();
+        for o in &self.scratch_owners {
+            if o.kind != ScratchOwnerKind::As || o.owner_cl == owner_cl {
+                continue;
+            }
+            if alloc_conflicts_owner(&cand_live, cand_tlo, cand_thi, o) {
+                return true;
+            }
+        }
+        false
+    }
+
     fn scratch_alloc_conflicts_owners(&self, skip_owner_cl: u64, alloc: &ScratchSlotAlloc) -> bool {
         let cand_live = alloc.live_ranges();
         let (cand_tlo, cand_thi) = alloc.trash_range();
@@ -2120,6 +2147,11 @@ impl EmuDevice {
             if skip_owner_cl != u64::MAX && o.owner_cl == skip_owner_cl {
                 continue;
             }
+            // Legacy fallback owners (`slot_len == 0`) overlap other CLs'
+            // scratch only in submission order, already ordered by barriers.
+            if o.slot_len == 0 && o.kind == ScratchOwnerKind::Fallback {
+                continue;
+            }
             if alloc_conflicts_owner(&cand_live, cand_tlo, cand_thi, o) {
                 return true;
             }
@@ -2128,8 +2160,9 @@ impl EmuDevice {
     }
 
     /// Conflict check for a same-CL run reuse/growth candidate against foreign
-    /// owners and legacy (`slot_len == 0`) owners. Same-CL AS and own compact
-    /// slot runs are ordered by the CL's own barriers and skipped.
+    /// FAST/AS owners. Same-CL AS and own compact slot runs are ordered by the
+    /// CL's own barriers and skipped; legacy fallback owners (`slot_len == 0`)
+    /// are cross-CL barrier-ordered and ignored.
     fn scratch_alloc_conflicts_legacy_or_foreign(
         &self,
         owner_cl: u64,
@@ -2140,6 +2173,9 @@ impl EmuDevice {
         let (cand_tlo, cand_thi) = alloc.trash_range();
         for (idx, o) in self.scratch_owners.iter().enumerate() {
             if idx == skip_owner_idx {
+                continue;
+            }
+            if o.slot_len == 0 && o.kind == ScratchOwnerKind::Fallback {
                 continue;
             }
             if o.owner_cl == owner_cl
@@ -2155,7 +2191,8 @@ impl EmuDevice {
     }
 
     /// Conflict check for extending an existing owner's reserved slot-run range
-    /// `[old_end, new_end)` against other owners (foreign + legacy).
+    /// `[old_end, new_end)` against other owners (foreign FAST/AS; legacy
+    /// fallback owners are barrier-ordered cross-CL and ignored).
     fn scratch_extension_conflicts_owners(
         &self,
         owner_cl: u64,
@@ -2168,6 +2205,9 @@ impl EmuDevice {
         }
         for (idx, o) in self.scratch_owners.iter().enumerate() {
             if idx == skip_owner_idx {
+                continue;
+            }
+            if o.slot_len == 0 && o.kind == ScratchOwnerKind::Fallback {
                 continue;
             }
             if o.owner_cl == owner_cl
@@ -2202,6 +2242,26 @@ impl EmuDevice {
                 && o.kind == kind
                 && o.base == base
         }) {
+            if kind == ScratchOwnerKind::Fallback && o.slot_len == 0 {
+                // Reused legacy fallback base: replace the recorded footprint
+                // with the current draw's live/trash ranges instead of
+                // accumulating history across thousands of draws.
+                o.ranges = SmallRangeList::default();
+                for &(lo, hi) in &alloc.live_ranges() {
+                    if lo < hi {
+                        o.ranges.push_unique(lo, hi);
+                        if trace_slots_enabled() {
+                            trace_scratch_slot(owner_cl, kind, base, lo, hi);
+                        }
+                    }
+                }
+                o.trash = SmallRangeList::default();
+                let (tlo, thi) = alloc.trash_range();
+                if tlo < thi {
+                    o.trash.push_unique(tlo, thi);
+                }
+                return;
+            }
             for &(lo, hi) in &alloc.live_ranges() {
                 if lo < hi && !o.ranges.contains((lo, hi)) {
                     o.ranges.push_unique(lo, hi);
@@ -3531,12 +3591,18 @@ fn trace_scratch_slot(cl: u64, kind: ScratchOwnerKind, base: u64, lo: u64, hi: u
 }
 
 /// Searches `[scratch_fallback_start, scratch_base_max]` for the first
-/// 256-byte-aligned base whose live ranges do not overlap any active owner /
-/// pending live or trash range and whose trash never overlaps foreign or
+/// 256-byte-aligned base whose live ranges do not overlap pending batch live
+/// ranges or foreign exclusive AS reservations and whose trash never overlaps
 /// pending live ranges (trash-vs-trash overlap is allowed). Used for legacy
-/// FALLBACK variants (`is_fast = false`). All owners' ranges (including FAST
-/// slot-run reservations) are treated as obstacles so a fallback base can
-/// never collide with an owned slot run.
+/// FALLBACK variants (`is_fast = false`) and dedicated large/index-only bases.
+///
+/// Cross-CL reuse of Fast/Fallback scratch is safe: in the single command queue
+/// (fail-safe `multi_queue_disabled`) every emulated sequence starts/ends at
+/// `K_SCRATCH_READ` with explicit `K_SCRATCH_READ -> UAV/COPY_DEST` barriers
+/// before writes and `UAV -> K_SCRATCH_READ` before reads, so the submission
+/// order serializes scratch reuse across CLs. Only the pending items of the
+/// current fusion batch must be disjoint from each other, plus foreign AS
+/// reservations which remain exclusive across CLs.
 #[allow(clippy::too_many_arguments)]
 fn alloc_fallback_base(
     d: &mut EmuDevice,
@@ -3556,30 +3622,23 @@ fn alloc_fallback_base(
     if start > max {
         return None;
     }
-    // Obstacles from all active owners' live/trash ranges (including FAST
-    // owners that reserve their complete window) + exact bases.
     let mut obstacles_live: Vec<(u64, u64)> = Vec::new();
     let mut obstacles_trash: Vec<(u64, u64)> = Vec::new();
     let mut forbidden_bases: Vec<u64> = Vec::new();
     for o in &d.scratch_owners {
-        // Same-CL reuse is ordered by barriers; only foreign owners, the CL's
-        // own FAST full-window reservations and slot-run reservations block a
-        // new base. Same-CL AS / legacy (slot_len == 0) owners are skipped so
-        // AS+non-AS interleaving and same-CL fallback reuse keep working.
-        if o.owner_cl == owner_cl
-            && (o.kind == ScratchOwnerKind::As
-                || (o.kind == ScratchOwnerKind::Fallback && o.slot_len == 0))
-        {
-            continue;
+        // Only foreign exclusive AS reservations are obstacles; own AS and
+        // Fast/Fallback owners (own or foreign) are ordered by barriers.
+        if o.kind == ScratchOwnerKind::As && o.owner_cl != owner_cl {
+            forbidden_bases.push(o.base);
+            obstacles_live.extend(o.ranges.iter());
+            obstacles_trash.extend(o.trash.iter());
         }
-        forbidden_bases.push(o.base);
-        obstacles_live.extend(o.ranges.iter());
-        obstacles_trash.extend(o.trash.iter());
     }
     // Pending allocations of the current batch (own items) are also disjoint:
-    // their live ranges forbid candidate live+trash; their trash only forbids
-    // candidate live.
+    // their base and live ranges forbid candidate live+trash; their trash only
+    // forbids candidate live.
     for a in existing {
+        forbidden_bases.push(a.base_offset);
         for &(lo, hi) in &a.live_ranges() {
             if lo < hi {
                 obstacles_live.push((lo, hi));
@@ -3895,13 +3954,10 @@ fn alloc_cl_scratch_item_attempt(
                 vertex_bytes,
             );
         }
-        // Legacy non-slot owners (fallback/large bases) may occupy arbitrary
-        // ranges; in the common case there are none, so no owner scan/conflict
-        // check.
-        let has_legacy = d.scratch_legacy_fallback_owner_count > 0
-            && d.scratch_owners.iter().any(|o| {
-                o.slot_len == 0 && o.kind != ScratchOwnerKind::As && o.owner_cl != s.id
-            });
+        // Only foreign FAST slot runs (`slot_len > 0`) / AS reservations are
+        // still honored by the conflict helper; legacy fallback owners are
+        // barrier-ordered across CLs and ignored, so they never trigger a scan.
+        let has_foreign_fast = d.has_foreign_fast_conflict_owner(s.id);
         // Same-CL flexible reuse (O(1) typical, first-fit from the cursor, no
         // owner scan unless legacy owners exist): the CL keeps a compact list
         // of slot runs it owns for the current recording generation and a
@@ -3922,7 +3978,7 @@ fn alloc_cl_scratch_item_attempt(
         let has_nonfast_pending = s.emu_pending_has_nonfast_alloc;
         if !has_nonfast_pending && vertex_bytes <= 16 {
             let cursor0 = s.emu_scratch_slot_reuse_cursor;
-            let has_any_legacy = d.scratch_legacy_fallback_owner_count > 0;
+            let has_any_foreign_fast = d.has_foreign_fast_conflict_owner(s.id);
             let mut search = cursor0;
             while let Some(idx) = scratch_fast_reuse_run_index(
                 &s.emu_scratch_slot_runs,
@@ -3954,7 +4010,7 @@ fn alloc_cl_scratch_item_attempt(
                     search = idx + 1;
                     continue;
                 };
-                if has_any_legacy && d.scratch_alloc_conflicts_other(s.id, &alloc) {
+                if has_any_foreign_fast && d.scratch_alloc_conflicts_other(s.id, &alloc) {
                     search = idx + 1;
                     continue;
                 }
@@ -4014,7 +4070,7 @@ fn alloc_cl_scratch_item_attempt(
                 let new_end = base + u64::from(new_len) * SCRATCH_FAST_SLOT_STRIDE;
                 // The candidate owner is same-CL with `slot_len > 0`, so both
                 // conflict helpers skip it without needing its index.
-                if d.scratch_legacy_fallback_owner_count > 0
+                if d.has_foreign_fast_conflict_owner(s.id)
                     && d.scratch_alloc_conflicts_legacy_or_foreign(s.id, &alloc, usize::MAX)
                 {
                     continue;
@@ -4135,7 +4191,7 @@ fn alloc_cl_scratch_item_attempt(
                 }
                 return Err(ScratchAllocError::Infeasible);
             };
-            if has_legacy && d.scratch_alloc_conflicts_other(s.id, &alloc) {
+            if has_foreign_fast && d.scratch_alloc_conflicts_other(s.id, &alloc) {
                 // Bitset slot is free but overlaps a legacy owner: advance.
                 hint = start + 1;
                 if hint >= slot_count {
@@ -4197,6 +4253,10 @@ fn alloc_cl_scratch_item_attempt(
         d.drain_scratch_owners();
         let base_idx = s.pending_allocs.len();
         // Reuse a fallback base already owned by this CL at this batch index.
+        // The per-CL `emu_scratch_fallback_bases` cache plus the single-item
+        // immediate path (one alloc per dispatch covering all its chunks) give
+        // within-CL reuse; cross-CL base reuse is ordered by the submission
+        // barriers and only foreign AS reservations conflict.
         if let Some(&base) = s.emu_scratch_fallback_bases.get(base_idx) {
             if let Some(alloc) = crate::logic::try_alloc_scratch_at_base(
                 &s.pending_allocs,
@@ -4211,7 +4271,7 @@ fn alloc_cl_scratch_item_attempt(
                 compacted,
                 vertex_bytes,
             ) {
-                if !d.scratch_alloc_conflicts_other(s.id, &alloc) {
+                if !d.scratch_alloc_conflicts_foreign_as(s.id, &alloc) {
                     d.touch_scratch_owner(
                         s.id,
                         s.emu_scratch_gen,
@@ -4282,18 +4342,18 @@ fn alloc_cl_scratch_item_attempt(
     }
 }
 
-/// Whether an `Occupied` scratch miss with no in-flight submitted owner should
-/// enter the bounded unsubmitted wait: only when the CL has no pending batch
-/// to flush (otherwise the caller flushes and retries immediately).
-fn unsubmitted_wait_applicable(pending_allocs_len: usize, min_inflight: Option<u64>) -> bool {
-    min_inflight.is_none() && pending_allocs_len == 0
+/// Fence target for an `Occupied` scratch miss: only in-flight submitted
+/// owners (`fence != 0 && fence > completed`) can be waited on. `None` when
+/// only unsubmitted (`fence == 0`) owners block progress: no device wait can
+/// free them, so the allocator fails fast without sleeping.
+fn scratch_occupied_wait_target(min_inflight: Option<u64>, completed: u64) -> Option<u64> {
+    min_inflight.filter(|&target| target > completed)
 }
 
 /// Allocates one scratch item for `s`, waiting boundedly for in-flight
 /// submitted owner fences to complete when occupancy blocks the request.
-/// Unsubmitted-only blockers get a short bounded yield/recheck budget instead
-/// of hanging the game thread for the full fence budget, except when the CL has
-/// a pending batch to flush (immediate `None`, caller flushes + retries).
+/// Unsubmitted-only blockers fail fast (`None`) without any sleep; callers
+/// flush a pending batch or report `scratch_alloc_failed`.
 ///
 /// # Safety
 /// Caller holds the device serialization lock (`inner`).
@@ -4309,7 +4369,6 @@ unsafe fn alloc_cl_scratch_item(
     vertex_bytes: u64,
 ) -> Option<ScratchSlotAlloc> {
     let deadline = Instant::now() + Duration::from_millis(FENCE_WAIT_BUDGET_MS);
-    let mut unsubmitted_deadline: Option<Instant> = None;
     loop {
         match alloc_cl_scratch_item_attempt(
             d,
@@ -4335,40 +4394,19 @@ unsafe fn alloc_cl_scratch_item(
                     record_scratch_alloc_diag(d, used_idx_bytes);
                     return None;
                 }
-                let min_inflight = d.min_inflight_scratch_fence(completed);
-                if let Some(target) = min_inflight {
-                    if target > completed
-                        && !wait_device_fence_at_least(d, target, deadline)
-                    {
-                        record_scratch_alloc_diag(d, used_idx_bytes);
-                        return None;
-                    }
-                    continue;
-                }
-                // Only unsubmitted owners (fence == 0) block progress. If this
-                // CL already has a pending batch, return None immediately so
-                // the caller flushes it and retries (v0.10.13 fast path, no
-                // sleep); only the wait below helps when there is nothing to flush.
-                if !unsubmitted_wait_applicable(s.pending_allocs.len(), min_inflight) {
-                    return None;
-                }
-                // Retry with a short bounded wait so another thread can submit
-                // its CL, never burning the full 2 s game-thread budget on
-                // blockers that cannot drain locally.
-                let udl = *unsubmitted_deadline.get_or_insert_with(|| {
-                    Instant::now()
-                        + Duration::from_millis(UNSUBMITTED_SCRATCH_WAIT_BUDGET_MS)
-                });
-                if Instant::now() >= udl {
+                let Some(target) = scratch_occupied_wait_target(
+                    d.min_inflight_scratch_fence(completed),
+                    completed,
+                ) else {
+                    // Only unsubmitted owners block progress: no fence wait
+                    // can free them. Fail fast without sleeping while holding
+                    // the global device locks.
                     record_scratch_alloc_diag(d, used_idx_bytes);
                     return None;
-                }
-                std::thread::yield_now();
-                let rem = udl.saturating_duration_since(Instant::now());
-                let slice =
-                    Duration::from_micros(UNSUBMITTED_SCRATCH_YIELD_US).min(rem);
-                if !slice.is_zero() {
-                    std::thread::sleep(slice);
+                };
+                if !wait_device_fence_at_least(d, target, deadline) {
+                    record_scratch_alloc_diag(d, used_idx_bytes);
+                    return None;
                 }
             }
         }
@@ -13765,11 +13803,12 @@ mod tests {
                 | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE
         );
         // Shared scratch state used at every emulated sequence start/end must
-        // cover IB reads, VS/PS SRV reads and ExecuteIndirect argument reads.
+        // cover IB reads, VS/CS/AS + PS SRV reads and ExecuteIndirect args.
         assert_eq!(K_SCRATCH_READ, EMU_SCRATCH_READ);
         assert_eq!(
             K_SCRATCH_READ,
             D3D12_RESOURCE_STATE_INDEX_BUFFER
+                | mh_d3d12_raw::types::D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE
                 | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE
                 | D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT
                 | D3D12_RESOURCE_STATE_COPY_SOURCE
@@ -14090,14 +14129,277 @@ mod tests {
     }
 
     #[test]
-    fn unsubmitted_wait_skips_when_pending_allocs_present() {
-        // Pending batch: return None immediately so caller flushes + retries.
-        assert!(!unsubmitted_wait_applicable(1, None));
-        assert!(!unsubmitted_wait_applicable(32, None));
-        // Nothing to flush: bounded unsubmitted wait applies.
-        assert!(unsubmitted_wait_applicable(0, None));
-        // Submitted in-flight owner: handled by the fence wait path, not here.
-        assert!(!unsubmitted_wait_applicable(0, Some(7)));
+    fn occupied_with_only_unsubmitted_owners_does_not_wait() {
+        // Only unsubmitted owners (fence == 0) -> min_inflight None: fail
+        // fast, never enter a sleep/yield wait.
+        assert_eq!(scratch_occupied_wait_target(None, 0), None);
+        assert_eq!(scratch_occupied_wait_target(None, 42), None);
+        // In-flight submitted owner -> bounded wait on its fence.
+        assert_eq!(scratch_occupied_wait_target(Some(7), 0), Some(7));
+        assert_eq!(scratch_occupied_wait_target(Some(7), 6), Some(7));
+        // Already completed owner -> no wait.
+        assert_eq!(scratch_occupied_wait_target(Some(7), 7), None);
+    }
+
+    fn test_fake_device_ptr() -> *mut ID3D12Device {
+        use mh_d3d12_raw::vtables::{ID3D12DeviceVtbl, IUnknown, IUnknownVtbl};
+        // SAFETY: test-only fake COM object; ComPtr only ever reads the
+        // IUnknown base slots (`release` on Drop), which are valid function
+        // pointers. The object/vtable are leaked for the test process.
+        unsafe extern "system" fn qi(
+            _this: *mut IUnknown,
+            _riid: *const GUID,
+            _ppv: *mut *mut c_void,
+        ) -> HRESULT {
+            mh_d3d12_raw::types::E_NOINTERFACE
+        }
+        // SAFETY: fake COM refcount methods for the test object.
+        unsafe extern "system" fn add_ref(_this: *mut IUnknown) -> u32 {
+            1
+        }
+        // SAFETY: fake COM refcount methods for the test object.
+        unsafe extern "system" fn release(_this: *mut IUnknown) -> u32 {
+            0
+        }
+        static VTABLE: OnceLock<usize> = OnceLock::new();
+        let vtbl = *VTABLE.get_or_init(|| {
+            let v = Box::leak(Box::new(IUnknownVtbl {
+                query_interface: qi,
+                add_ref,
+                release,
+            }));
+            v as *const IUnknownVtbl as usize
+        });
+        let obj = Box::leak(Box::new(ID3D12Device {
+            vtbl: vtbl as *const ID3D12DeviceVtbl,
+        }));
+        obj as *mut ID3D12Device
+    }
+
+    fn test_emu_device(total_bytes: u64) -> EmuDevice {
+        let base_max = scratch_pool_base_max(total_bytes);
+        let fast_slots = scratch_pool_fast_slot_count(total_bytes);
+        // SAFETY: `test_fake_device_ptr` returns a non-null owning fake COM
+        // pointer whose release is a no-op; leaked object stays alive.
+        let dev = unsafe { ComPtr::from_raw(test_fake_device_ptr()) }.expect("fake device");
+        EmuDevice {
+            key: 0xDEAD_BEEF,
+            dev,
+            tried: false,
+            ok: true,
+            scratch: None,
+            scratch_va: 0,
+            scratch_ring_slots: SCRATCH_FUSION_BATCH_CAP,
+            scratch_total_bytes: total_bytes,
+            scratch_submitted_owners: 0,
+            scratch_owners: Vec::new(),
+            scratch_fast_used: [0u64; SCRATCH_FAST_BITMAP_WORDS],
+            scratch_fast_scan_hint: 0,
+            scratch_as_owner_count: 0,
+            scratch_legacy_fallback_owner_count: 0,
+            scratch_base_max: base_max,
+            scratch_fallback_start: 0,
+            scratch_fast_slot_count: fast_slots,
+            zero_va: 0,
+            indirect_marker_va: 0,
+            fence: None,
+            pacing_event: None,
+            topo_fence: None,
+            topo_fence_next: AtomicU64::new(0),
+            dispatch_sig: None,
+            draw_indexed_sig: None,
+            zero_blob: None,
+            as_dispatch_arg_buf: None,
+            as_dispatch_arg_state: D3D12_RESOURCE_STATE_COMMON,
+            norm_buf: None,
+            norm_va: 0,
+            norm_state: D3D12_RESOURCE_STATE_COMMON,
+            committed_norm_state: D3D12_RESOURCE_STATE_COMMON,
+            draw_rec_buf: None,
+            draw_rec_state: D3D12_RESOURCE_STATE_COMMON,
+            committed_draw_rec_state: D3D12_RESOURCE_STATE_COMMON,
+            count_prep_rs: None,
+            count_prep_pso: None,
+            internal_sigs: HashMap::new(),
+            upload_ring: UploadRingState {
+                cursor: 0,
+                reserva_id_next: 0,
+                fence_next: 0,
+                slot_pending: Vec::new(),
+                slot_reserva_id: Vec::new(),
+                blocks: Vec::new(),
+            },
+            first_queue: AtomicUsize::new(0),
+            multi_queue_disabled: AtomicBool::new(false),
+            profiler: GpuProfiler::default(),
+            topo_cache: TopoCacheStore::new(1024),
+            topo_compactor: TopoCompactor::default(),
+            topo_tracked_vas_scratch: Vec::new(),
+            topo_plan_calls: 0,
+            topo_can_admit_calls: 0,
+            topo_fence_queries: AtomicU64::new(0),
+        }
+    }
+
+    fn test_owner(
+        cl: u64,
+        kind: ScratchOwnerKind,
+        base: u64,
+        slot_len: u32,
+        ranges: &[(u64, u64)],
+    ) -> ScratchOwner {
+        let mut rl = SmallRangeList::default();
+        for &(lo, hi) in ranges {
+            rl.push_unique(lo, hi);
+        }
+        ScratchOwner {
+            owner_cl: cl,
+            gen: 1,
+            kind,
+            base,
+            fence: 0,
+            slot_start: 0,
+            slot_len,
+            ranges: rl,
+            trash: SmallRangeList::default(),
+        }
+    }
+
+    #[test]
+    fn alloc_cl_scratch_item_fails_fast_for_unsubmitted_only_occupancy() {
+        let mut d = test_emu_device(scratch_pool_total_bytes(96));
+        let mut s = ClState::new();
+        s.id = 0x1111;
+        let total = d.scratch_total_bytes;
+        let owner = test_owner(0x2222, ScratchOwnerKind::As, 0, 0, &[(0, total)]);
+        d.push_scratch_owner(owner);
+        let started = Instant::now();
+        // SAFETY: caller owns the test device state; fence is None so no COM
+        // calls are issued on this path.
+        let out = unsafe {
+            alloc_cl_scratch_item(&mut d, &mut s, false, 21_570_048, 21_570_048, 0, false, 32)
+        };
+        assert!(
+            out.is_none(),
+            "foreign unsubmitted AS owner must produce None"
+        );
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < Duration::from_millis(3),
+            "unsubmitted-only occupancy must not sleep (took {elapsed:?})"
+        );
+        assert!(take_scratch_alloc_diag().is_some());
+    }
+
+    #[test]
+    fn fallback_base_reuses_across_cls_and_replaces_owner_footprint() {
+        let mut d = test_emu_device(scratch_pool_total_bytes(96));
+        let mut s1 = ClState::new();
+        s1.id = 10;
+        let mut s2 = ClState::new();
+        s2.id = 20;
+        // SAFETY: test-local device state; fence is None so COM is not called.
+        let a1 = unsafe {
+            alloc_cl_scratch_item(&mut d, &mut s1, false, 21_570_048, 21_570_048, 0, false, 32)
+        }
+        .expect("cl1 fallback allocation");
+        assert_eq!(a1.base_offset, 0);
+        // CL2 reuses the same fallback base: cross-CL scratch reuse is ordered
+        // by K_SCRATCH_READ -> UAV -> K_SCRATCH_READ submission barriers.
+        // SAFETY: same as above.
+        let a2 = unsafe {
+            alloc_cl_scratch_item(&mut d, &mut s2, false, 21_570_048, 21_570_048, 0, false, 32)
+        }
+        .expect("cl2 fallback reuses base 0");
+        assert_eq!(a2.base_offset, 0);
+        // A second pending item of CL2's same fusion batch must be disjoint.
+        s2.pending_allocs.push(a2);
+        // SAFETY: same as above.
+        let a2b = unsafe {
+            alloc_cl_scratch_item(&mut d, &mut s2, false, 21_570_048, 21_570_048, 0, false, 32)
+        }
+        .expect("cl2 second pending fallback item");
+        assert_ne!(a2b.base_offset, 0);
+        assert!(!a2.conflicts_with(&a2b));
+        // Repeated sequential reuse of CL1's base replaces the recorded owner
+        // footprint instead of accumulating every historical range.
+        for k in 0..8u64 {
+            // SAFETY: test-local device state; fence is None.
+            let a = unsafe {
+                alloc_cl_scratch_item(
+                    &mut d,
+                    &mut s1,
+                    false,
+                    1_048_576 + k * 4096,
+                    1_048_576 + k * 4096,
+                    0,
+                    false,
+                    32,
+                )
+            }
+            .expect("cl1 sequential fallback reuse");
+            assert_eq!(a.base_offset, 0);
+        }
+        let owner = d
+            .scratch_owners
+            .iter()
+            .find(|o| o.owner_cl == s1.id && o.kind == ScratchOwnerKind::Fallback)
+            .expect("cl1 fallback owner");
+        assert!(
+            owner.ranges.iter().count() <= 2,
+            "fallback owner ranges must be replaced, not accumulated: {:?}",
+            owner.ranges.iter().collect::<Vec<_>>()
+        );
+        assert!(!owner.ranges.is_empty());
+    }
+
+    #[test]
+    fn fast_conflict_helpers_ignore_legacy_fallback_but_keep_fast_and_as() {
+        let total = scratch_pool_total_bytes(96);
+        let mut d = test_emu_device(total);
+        let alloc = crate::logic::try_alloc_scratch_at_base(
+            &[],
+            &[],
+            0,
+            0,
+            total,
+            4096,
+            4096,
+            0,
+            true,
+            false,
+            0,
+        )
+        .expect("test alloc");
+        // Foreign legacy fallback owner overlapping the candidate is ignored
+        // (cross-CL overlap is barrier-ordered).
+        d.push_scratch_owner(test_owner(
+            77,
+            ScratchOwnerKind::Fallback,
+            0,
+            0,
+            &[(0, 65_536)],
+        ));
+        assert!(!d.scratch_alloc_conflicts_other(11, &alloc));
+        assert!(!d.scratch_alloc_conflicts_foreign_as(11, &alloc));
+        assert!(!d.has_foreign_fast_conflict_owner(11));
+        assert!(!d.scratch_alloc_conflicts_legacy_or_foreign(11, &alloc, usize::MAX));
+        assert!(!d.scratch_extension_conflicts_owners(11, usize::MAX, 0, 65_536));
+        // Foreign FAST compact slot run (slot_len > 0) still conflicts.
+        let fast_owner = test_owner(88, ScratchOwnerKind::Fast, 0, 1, &[(0, 65_792)]);
+        d.push_scratch_owner(fast_owner);
+        assert!(d.has_foreign_fast_conflict_owner(11));
+        assert!(d.scratch_alloc_conflicts_other(11, &alloc));
+        assert!(!d.scratch_alloc_conflicts_foreign_as(11, &alloc));
+        // Foreign AS reservation conflicts with the fallback check too.
+        let as_owner = test_owner(99, ScratchOwnerKind::As, 0, 0, &[(0, total)]);
+        d.push_scratch_owner(as_owner);
+        assert!(d.scratch_alloc_conflicts_foreign_as(11, &alloc));
+        // Own AS reservation is ordered by the CL's own barriers.
+        d.remove_scratch_owners_where(|o| o.owner_cl == 99);
+        let own_as = test_owner(11, ScratchOwnerKind::As, 0, 0, &[(0, total)]);
+        d.push_scratch_owner(own_as);
+        assert!(!d.scratch_alloc_conflicts_foreign_as(11, &alloc));
     }
 
     #[test]

@@ -5474,6 +5474,231 @@ pub fn check_linkage(vs_ll_raw: &str, ps_ll_raw: &str) -> Result<Vec<String>, Dx
     Ok(problems)
 }
 
+const MAX_SIG_REG_ROWS: usize = 64;
+const MAX_SIG_REG_COLS: i64 = 32;
+
+/// Returns the component bitmask for `cols` components starting at `start_col`.
+fn sig_col_mask(start_col: i64, cols: i64) -> u32 {
+    if cols <= 0 || start_col < 0 || start_col + cols > MAX_SIG_REG_COLS {
+        return 0;
+    }
+    let width = cols as u32;
+    let low = if width >= 32 {
+        u32::MAX
+    } else {
+        (1u32 << width) - 1
+    };
+    low.wrapping_shl(start_col as u32)
+}
+
+/// Replaces the trailing integer token of a metadata field with `value`,
+/// preserving the existing type prefix (e.g. `"i32 4"` -> `"i32 6"`). When no
+/// prefix is present, builds `"<fallback_ty> <value>"`.
+fn replace_trailing_int(field: &str, value: i64, fallback_ty: &str) -> String {
+    let t = field.trim();
+    let bytes = t.as_bytes();
+    let mut i = bytes.len();
+    while i > 0 && !bytes[i - 1].is_ascii_whitespace() {
+        i -= 1;
+    }
+    let tok = &t[i..];
+    if i > 0 && is_integer_literal(tok) {
+        format!("{}{value}", &t[..i])
+    } else {
+        format!("{fallback_ty} {value}")
+    }
+}
+
+/// Aligns a VS output signature with the real PS input signature registers.
+///
+/// HLSL+DXC generated FALLBACK vertex shaders can pack their output signature
+/// registers differently from the PS input signature (ISG1). This rewrites the
+/// `start_row`/`start_col` metadata fields of the VS output signature elements
+/// so matched elements occupy the exact PS input registers, and relocates
+/// extra outputs (e.g. `SV_ClipDistance`/`SV_CullDistance`) that would collide
+/// with any PS input mask to the first free register row after the PS inputs.
+///
+/// Only metadata lines of the VS output signature elements are modified; the
+/// rest of the LL text (including trailing `\r` on CRLF lines) is preserved
+/// byte-for-byte. Returns `Ok(None)` when no element needs to move.
+pub fn align_vs_output_signature(
+    vs_ll_raw: &str,
+    ps_inputs: &[SigElem],
+) -> Result<Option<String>, DxilError> {
+    let m = IrModule::parse(vs_ll_raw);
+    let ei = entry_info_of(&m)?;
+    let Some(out_list_ref) = md_ref(&ei.sig[1]) else {
+        return Ok(None);
+    };
+    let list_items = md_items(m.md_at(out_list_ref)?)?.ok_or_else(|| {
+        DxilError::InvalidIr("VS output signature list is not a metadata tuple".into())
+    })?;
+    let outputs = parse_sig_elements(&m, Some(out_list_ref))?;
+    let mut elem_rrs: Vec<i64> = Vec::with_capacity(outputs.len());
+    for item in &list_items {
+        let Some(rr) = md_ref(item) else { continue };
+        if md_items(m.md_at(rr)?)?.is_none() {
+            continue;
+        }
+        elem_rrs.push(rr);
+    }
+    if elem_rrs.len() != outputs.len() {
+        return Err(DxilError::InvalidIr(
+            "VS output signature element/list length mismatch".into(),
+        ));
+    }
+
+    // Occupancy mask of all PS input components (rows == 1, cols 1..=4).
+    let mut occupied = [0u32; MAX_SIG_REG_ROWS];
+    let mut max_ps_row: i64 = -1;
+    for p in ps_inputs {
+        if p.rows != 1 || !(1..=4).contains(&p.cols) {
+            continue;
+        }
+        if p.start_row < 0 || p.start_row >= MAX_SIG_REG_ROWS as i64 {
+            continue;
+        }
+        if p.start_col < 0 || p.start_col + p.cols > MAX_SIG_REG_COLS {
+            continue;
+        }
+        max_ps_row = max_ps_row.max(p.start_row);
+        occupied[p.start_row as usize] |= sig_col_mask(p.start_col, p.cols);
+    }
+
+    // (element metadata node id) -> (new start_row, new start_col).
+    let mut patches: BTreeMap<i64, (i64, i64)> = BTreeMap::new();
+    let mut extras: Vec<usize> = Vec::new();
+
+    for (idx, vo) in outputs.iter().enumerate() {
+        let matched = ps_inputs
+            .iter()
+            .find(|p| p.name.eq_ignore_ascii_case(&vo.name) && p.sem_idx == vo.sem_idx);
+        let Some(p) = matched else {
+            extras.push(idx);
+            continue;
+        };
+        if vo.rows == 1 && p.rows == 1 {
+            if vo.cols != p.cols {
+                return Err(DxilError::Unsupported(format!(
+                    "VS output {} semantic {} has cols {} but PS input has cols {}",
+                    vo.name,
+                    vo.sem_idx.first().copied().unwrap_or_default(),
+                    vo.cols,
+                    p.cols
+                )));
+            }
+            if vo.start_row != p.start_row || vo.start_col != p.start_col {
+                patches.insert(elem_rrs[idx], (p.start_row, p.start_col));
+            }
+        } else if vo.rows != p.rows
+            || vo.cols != p.cols
+            || vo.start_row != p.start_row
+            || vo.start_col != p.start_col
+        {
+            return Err(DxilError::Unsupported(format!(
+                "VS output {} requires relocation with rows {} (PS rows {})",
+                vo.name, vo.rows, p.rows
+            )));
+        }
+    }
+
+    // Relocate extra VS outputs that collide with PS inputs or already placed
+    // extras; extras that are already in a free position stay untouched.
+    for idx in extras {
+        let vo = &outputs[idx];
+        if vo.rows != 1 || !(1..=4).contains(&vo.cols) {
+            return Err(DxilError::Unsupported(format!(
+                "VS extra output {} cannot be relocated: rows {} cols {}",
+                vo.name, vo.rows, vo.cols
+            )));
+        }
+        let cols = vo.cols;
+        let pos_valid = vo.start_row >= 0
+            && vo.start_row < MAX_SIG_REG_ROWS as i64
+            && vo.start_col >= 0
+            && vo.start_col + cols <= MAX_SIG_REG_COLS;
+        let collides = !pos_valid
+            || (occupied[vo.start_row as usize]
+                & sig_col_mask(vo.start_col, cols))
+                != 0;
+        if collides {
+            let low_mask = sig_col_mask(0, cols);
+            let start = (max_ps_row + 1).clamp(0, MAX_SIG_REG_ROWS as i64) as usize;
+            let mut placed: Option<usize> = None;
+            for (row, bits) in occupied.iter().enumerate().skip(start) {
+                if (bits & low_mask) == 0 {
+                    placed = Some(row);
+                    break;
+                }
+            }
+            let row = placed.ok_or_else(|| {
+                DxilError::Unsupported(format!(
+                    "no free VS output register for extra output {}",
+                    vo.name
+                ))
+            })?;
+            occupied[row] |= low_mask;
+            patches.insert(elem_rrs[idx], (row as i64, 0));
+        } else {
+            occupied[vo.start_row as usize] |= sig_col_mask(vo.start_col, cols);
+        }
+    }
+
+    if patches.is_empty() {
+        return Ok(None);
+    }
+
+    let mut new_bodies: BTreeMap<i64, String> = BTreeMap::new();
+    for (&rr, &(new_row, new_col)) in &patches {
+        let body = m.md_at(rr)?;
+        let mut items = md_items(body)?.ok_or_else(|| {
+            DxilError::InvalidIr(format!("signature element !{rr} is not a metadata tuple"))
+        })?;
+        if items.len() < 10 {
+            return Err(DxilError::InvalidIr(format!(
+                "signature element !{rr} is incomplete"
+            )));
+        }
+        items[8] = replace_trailing_int(&items[8], new_row, "i32");
+        items[9] = replace_trailing_int(&items[9], new_col, "i8");
+        new_bodies.insert(rr, format!("!{{{}}}", items.join(", ")));
+    }
+
+    let mut new_lines: Vec<String> = Vec::new();
+    let mut applied: BTreeSet<i64> = BTreeSet::new();
+    for ln in vs_ll_raw.split('\n') {
+        let (content, has_cr) = match ln.strip_suffix('\r') {
+            Some(c) => (c, true),
+            None => (ln, false),
+        };
+        let mut replaced = false;
+        if content.starts_with('!') {
+            for (&rr, new_body) in &new_bodies {
+                let prefix = format!("!{rr} = ");
+                if content.starts_with(&prefix) {
+                    applied.insert(rr);
+                    if has_cr {
+                        new_lines.push(format!("{prefix}{new_body}\r"));
+                    } else {
+                        new_lines.push(format!("{prefix}{new_body}"));
+                    }
+                    replaced = true;
+                    break;
+                }
+            }
+        }
+        if !replaced {
+            new_lines.push(ln.to_string());
+        }
+    }
+    if applied.len() != new_bodies.len() {
+        return Err(DxilError::InvalidIr(
+            "signature element definition line not found".into(),
+        ));
+    }
+    Ok(Some(new_lines.join("\n")))
+}
+
 /// Convenience helper: extracts the DXIL LLVM 3.7 bitcode from a DXBC container
 /// and disassembles it to `.ll` text in pure Rust.
 pub fn disassemble_dxbc_to_ll(dxbc: &[u8]) -> Result<String, DxilError> {
@@ -5581,5 +5806,211 @@ define void @main() {\n\
         assert_eq!(decode_signed_vbr_exact(5), -2);
         assert_eq!(decode_signed_vbr_exact(6), 3);
         assert_eq!(decode_signed_vbr_exact(7), -3);
+    }
+
+    // --- align_vs_output_signature fixtures / tests -----------------------
+
+    #[derive(Clone, Copy)]
+    struct OutEl {
+        name: &'static str,
+        sem: i64,
+        rows: i64,
+        cols: i64,
+        start_row: i64,
+        start_col: i64,
+    }
+
+    fn out_el(
+        name: &'static str,
+        sem: i64,
+        rows: i64,
+        cols: i64,
+        start_row: i64,
+        start_col: i64,
+    ) -> OutEl {
+        OutEl {
+            name,
+            sem,
+            rows,
+            cols,
+            start_row,
+            start_col,
+        }
+    }
+
+    /// Builds a minimal VS LL with the given output signature elements.
+    fn build_vs_ll(outs: &[OutEl]) -> String {
+        let mut s = String::from(
+            r#"%struct = type { i32 }
+define void @main() {
+  ret void
+}
+!dx.shaderModel = !{!3}
+!dx.entryPoints = !{!5}
+!3 = !{!"vs", i32 6, i32 6}
+!5 = !{void ()* @main, !"main", !6, null, !14}
+!6 = !{!20, !7, null}
+!20 = !{!21}
+!21 = !{i32 0, !"SV_Position", i8 9, i8 3, !50, i8 2, i32 1, i8 4, i32 0, i8 0, !80}
+!50 = !{i32 0}
+"#,
+        );
+        let mut refs = Vec::new();
+        for (i, o) in outs.iter().enumerate() {
+            let elem_md = 30 + i as i64;
+            let sem_md = 60 + i as i64;
+            let name = o.name;
+            let sem = o.sem;
+            let rows = o.rows;
+            let cols = o.cols;
+            let sr = o.start_row;
+            let sc = o.start_col;
+            s.push_str(&format!(
+                "!{elem_md} = !{{i32 {i}, !\"{name}\", i8 9, i8 5, !{sem_md}, i8 2, i32 {rows}, i8 {cols}, i32 {sr}, i8 {sc}, !80}}\n"
+            ));
+            s.push_str(&format!("!{sem_md} = !{{i32 {sem}}}\n"));
+            refs.push(format!("!{elem_md}"));
+        }
+        s.push_str(&format!("!7 = !{{{}}}\n", refs.join(", ")));
+        s.push_str("!14 = !{i32 0, i64 0}\n");
+        s.push_str("!80 = !{i32 3, i32 15}\n");
+        s
+    }
+
+    fn ps_input(name: &str, sem: i64, rows: i64, cols: i64, sr: i64, sc: i64) -> SigElem {
+        SigElem {
+            id: 0,
+            name: name.to_string(),
+            comp: 9,
+            sem_idx: vec![sem],
+            kind: 5,
+            interp: 2,
+            rows,
+            cols,
+            start_row: sr,
+            start_col: sc,
+        }
+    }
+
+    fn parse_vs_outputs(ll: &str) -> Vec<SigElem> {
+        let m = IrModule::parse(ll);
+        let ei = entry_info_of(&m).unwrap();
+        parse_sig_elements(&m, md_ref(&ei.sig[1])).unwrap()
+    }
+
+    #[test]
+    fn align_matched_output_moves_to_ps_register() {
+        let ps = vec![
+            ps_input("TEXCOORD0", 0, 1, 4, 0, 0),
+            ps_input("TEXCOORD9", 9, 1, 4, 6, 3),
+        ];
+        let vs = build_vs_ll(&[
+            out_el("TEXCOORD0", 0, 1, 4, 0, 0),
+            out_el("TEXCOORD9", 9, 1, 4, 4, 3),
+        ]);
+        let out = align_vs_output_signature(&vs, &ps)
+            .unwrap()
+            .expect("expected patched LL");
+        let outs = parse_vs_outputs(&out);
+        assert_eq!(outs.len(), 2);
+        assert_eq!((outs[0].start_row, outs[0].start_col), (0, 0));
+        assert_eq!((outs[1].start_row, outs[1].start_col), (6, 3));
+        // Untouched element keeps its exact metadata line.
+        assert!(out.contains(
+            "!30 = !{i32 0, !\"TEXCOORD0\", i8 9, i8 5, !60, i8 2, i32 1, i8 4, i32 0, i8 0, !80}"
+        ));
+        assert!(out.contains(
+            "!31 = !{i32 1, !\"TEXCOORD9\", i8 9, i8 5, !61, i8 2, i32 1, i8 4, i32 6, i8 3, !80}"
+        ));
+
+        // CRLF line endings are preserved byte-for-byte.
+        let vs_crlf = vs.replace('\n', "\r\n");
+        let out_crlf = align_vs_output_signature(&vs_crlf, &ps)
+            .unwrap()
+            .expect("expected patched CRLF LL");
+        assert_eq!(out_crlf, out.replace('\n', "\r\n"));
+    }
+
+    #[test]
+    fn align_already_matching_returns_none() {
+        let ps = vec![
+            ps_input("TEXCOORD0", 0, 1, 4, 0, 0),
+            ps_input("TEXCOORD9", 9, 1, 4, 6, 3),
+        ];
+        let vs = build_vs_ll(&[
+            out_el("TEXCOORD0", 0, 1, 4, 0, 0),
+            out_el("TEXCOORD9", 9, 1, 4, 6, 3),
+            out_el("SV_ClipDistance", 0, 1, 1, 7, 0),
+        ]);
+        assert_eq!(align_vs_output_signature(&vs, &ps).unwrap(), None);
+    }
+
+    #[test]
+    fn align_relocates_colliding_extra_and_keeps_free_extra() {
+        let ps = vec![
+            ps_input("TEXCOORD0", 0, 1, 4, 0, 0),
+            ps_input("TEXCOORD1", 1, 1, 4, 1, 0),
+        ];
+        let vs = build_vs_ll(&[
+            out_el("TEXCOORD0", 0, 1, 4, 0, 0),
+            out_el("TEXCOORD1", 1, 1, 4, 1, 0),
+            out_el("SV_ClipDistance", 0, 1, 1, 1, 2),
+            out_el("SV_CullDistance", 1, 1, 1, 5, 1),
+        ]);
+        let out = align_vs_output_signature(&vs, &ps)
+            .unwrap()
+            .expect("expected patched LL");
+        let outs = parse_vs_outputs(&out);
+        assert_eq!(outs.len(), 4);
+        // SV_ClipDistance collided on row 1 and moved to row 2, col 0.
+        assert_eq!((outs[2].start_row, outs[2].start_col), (2, 0));
+        // SV_CullDistance was already free at row 5 and must stay put.
+        assert_eq!((outs[3].start_row, outs[3].start_col), (5, 1));
+        // Relocated extra does not overlap any PS input mask.
+        let mut ps_masks = [0u32; MAX_SIG_REG_ROWS];
+        for p in &ps {
+            ps_masks[p.start_row as usize] |= sig_col_mask(p.start_col, p.cols);
+        }
+        let clip_mask = sig_col_mask(outs[2].start_col, outs[2].cols);
+        assert_eq!(
+            ps_masks[outs[2].start_row as usize] & clip_mask,
+            0
+        );
+        assert_eq!(clip_mask, 1);
+        assert!(out.contains(
+            "!32 = !{i32 2, !\"SV_ClipDistance\", i8 9, i8 5, !62, i8 2, i32 1, i8 1, i32 2, i8 0, !80}"
+        ));
+        assert!(out.contains(
+            "!33 = !{i32 3, !\"SV_CullDistance\", i8 9, i8 5, !63, i8 2, i32 1, i8 1, i32 5, i8 1, !80}"
+        ));
+    }
+
+    #[test]
+    fn align_matches_name_case_insensitively() {
+        let ps = vec![ps_input("TEXCOORD", 9, 1, 4, 6, 3)];
+        let vs = build_vs_ll(&[out_el("texcoord", 9, 1, 4, 4, 3)]);
+        let out = align_vs_output_signature(&vs, &ps)
+            .unwrap()
+            .expect("expected patched LL");
+        let outs = parse_vs_outputs(&out);
+        assert_eq!(outs.len(), 1);
+        assert_eq!((outs[0].start_row, outs[0].start_col), (6, 3));
+    }
+
+    #[test]
+    fn align_does_not_match_different_sem_idx() {
+        let ps = vec![ps_input("TEXCOORD", 2, 1, 4, 8, 0)];
+        let vs = build_vs_ll(&[out_el("TEXCOORD", 1, 1, 4, 2, 0)]);
+        assert_eq!(align_vs_output_signature(&vs, &ps).unwrap(), None);
+    }
+
+    #[test]
+    fn align_errors_on_component_width_mismatch() {
+        let ps = vec![ps_input("TEXCOORD", 0, 1, 4, 4, 0)];
+        let vs = build_vs_ll(&[out_el("TEXCOORD", 0, 1, 2, 4, 0)]);
+        assert!(matches!(
+            align_vs_output_signature(&vs, &ps),
+            Err(DxilError::Unsupported(_))
+        ));
     }
 }

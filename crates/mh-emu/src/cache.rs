@@ -1973,10 +1973,29 @@ pub fn convert_or_load_bundle(req: &ConvertBundleRequest<'_>) -> TranslatedBundl
         Ok(b) => b,
         Err(e) => return fail(format!("fb_cs_assemble_failed: {e}")),
     };
-    let fallback_vs = match dxc.compile_hlsl(&fb_vs_ll, "vs_6_0", "main") {
+    let mut fallback_vs = match dxc.compile_hlsl(&fb_vs_ll, "vs_6_0", "main") {
         Ok(b) => b,
         Err(e) => return fail(format!("fb_vs_compile_failed: {e}")),
     };
+    // DXC may pack the FALLBACK VS outputs into registers different from the
+    // PS input signature (ISG1); realign the VS signature metadata and
+    // reassemble so PSO creation does not fail linkage (D3D12 id=660).
+    if let Some(psi) = ps_inputs.as_deref() {
+        let vs_ll = match disassemble_dxbc_to_ll(&fallback_vs) {
+            Ok(v) => v,
+            Err(e) => return fail(format!("fb_vs_disasm_failed: {e}")),
+        };
+        match mh_dxil::align_vs_output_signature(&vs_ll, psi) {
+            Ok(Some(aligned)) => {
+                fallback_vs = match dxc.assemble_and_validate(&aligned) {
+                    Ok(b) => b,
+                    Err(e) => return fail(format!("fb_vs_align_assemble_failed: {e}")),
+                };
+            }
+            Ok(None) => {}
+            Err(e) => return fail(format!("fb_vs_align_failed: {e}")),
+        }
+    }
 
     // Effective parity: `convert_ms` may fall back to the normal float32
     // layout for LINE shaders or shaders without compressible attributes even
@@ -2454,7 +2473,7 @@ mod tests {
         assert_eq!(np_dir.file_name().unwrap(), "0123456789abcdef_np");
         // Shared DXIL codegen-versioned subdirectory with `d3d12.dll`.
         assert_eq!(mh_abi::dxil_cache_dir_name(), mh_abi::DXIL_CODEGEN_REV);
-        assert_eq!(mh_abi::dxil_cache_dir_name(), "v11_cg13");
+        assert_eq!(mh_abi::dxil_cache_dir_name(), "v11_cg14");
         assert_eq!(CONVERT_ABI_CURRENT, 11);
         assert_eq!(
             packed_dir,
