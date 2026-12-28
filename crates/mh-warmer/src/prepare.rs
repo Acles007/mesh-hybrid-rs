@@ -26,7 +26,7 @@ use mh_dxil::convert_as::convert_as_from_dxbc;
 use mh_dxil::convert_ms::{convert_ms_from_dxbc, convert_ms_to_vs_from_dxbc, gen_vs, ConvertMsOptions};
 use mh_dxil::convert_ms_to_pull_vs_from_dxbc;
 use mh_dxil::dxbc::shader_needs_native16;
-use mh_dxil::ir::{disassemble_dxbc_to_ll, parse_ps_inputs};
+use mh_dxil::ir::{disassemble_dxbc_to_ll, lower_native16, parse_ps_inputs};
 use mh_dxil::meta::{
     compute_bundle_crc_ex, extract_as_info_from_dxbc, extract_ms_meta_from_dxbc,
     set_tier0_vs_meta, should_prefer_direct_r16_with_mode, MetaFile, MsMeta, VariantMeta,
@@ -236,9 +236,12 @@ fn convert_and_write_bundle(
     packed_attr: bool,
 ) -> Result<(), String> {
     let ps_opt = (!ps_bytes.is_empty()).then_some(ps_bytes);
+    let mut ps_ll_opt: Option<String> = None;
     let ps_inputs = if let Some(ps) = ps_opt {
         let ps_ll = disassemble_dxbc_to_ll(ps).map_err(|e| format!("ps_disasm_failed: {e}"))?;
-        Some(parse_ps_inputs(&ps_ll).map_err(|e| format!("ps_inputs_failed: {e}"))?)
+        let inputs = parse_ps_inputs(&ps_ll).map_err(|e| format!("ps_inputs_failed: {e}"))?;
+        ps_ll_opt = Some(ps_ll);
+        Some(inputs)
     } else {
         None
     };
@@ -326,65 +329,112 @@ fn convert_and_write_bundle(
     let mut tier0_vs = Vec::new();
     let can_try_fast = allow_fast && !force_fallback && !has_as && ms_meta.output_topology == 3;
     if can_try_fast {
-        let ms_ll = disassemble_dxbc_to_ll(ms_bytes).ok();
-        let mode = fast_r16_mode_override();
-        let prefer_direct = ms_ll
-            .as_deref()
-            .map(|ll| should_prefer_direct_r16_with_mode(ll, mode.as_deref()))
-            .unwrap_or(false);
-        let sanitize_nan = !trust_asset_finite;
-        let fast_opts = if prefer_direct {
-            ConvertMsOptions::fast_r16_direct(sanitize_nan)
-        } else {
-            ConvertMsOptions::fast_r16_compacted(sanitize_nan)
-        };
-        if let (Ok(fcs_res), Ok(fvs_res)) = (
-            convert_ms_from_dxbc(ms_bytes, ps_opt, &fast_opts),
-            convert_ms_to_vs_from_dxbc(ms_bytes, sanitize_nan),
-        ) {
-            if let (Ok(cs_bin), Ok(vs_bin)) = (
-                dxc.assemble_and_validate(&fcs_res.ll),
-                dxc.assemble_and_validate(&fvs_res.ll),
-            ) {
-                let mut f_flags = VARIANT_FLAG_AVAILABLE | VARIANT_FLAG_INDEX_ONLY;
-                if fcs_res.meta.index_size == 2 {
-                    f_flags |= VARIANT_FLAG_INDEX_R16;
+        // Disassemble MS once (with native16 lowering) for the FAST gates and
+        // R16 heuristic, mirroring the reference C++ FAST path.
+        let ms_ll = disassemble_dxbc_to_ll(ms_bytes)
+            .ok()
+            .and_then(|ll| lower_native16(&ll).ok());
+        if let Some(ms_ll) = ms_ll.as_deref() {
+            // Gate 1: C++ `VsModeBlocker` (wave/quad/barrier/groupshared/UAV
+            // stores/per-primitive outputs/thread layout...).
+            let blocked = !matches!(mh_dxil::vs_mode_blocker(ms_ll), Ok(None));
+            // Gate 2: `SetMeshOutputCounts` can only exceed the declared
+            // maximum when the prim count is not a literal <= bound.
+            let declared_max_prims = i64::from(ms_meta.shader_max_prims);
+            let bound_prims = declared_max_prims;
+            let counts_exceed =
+                mh_dxil::counts_can_exceed_prims(ms_ll, bound_prims, declared_max_prims);
+            if !blocked && !counts_exceed {
+                let sanitize_nan = !trust_asset_finite;
+                // Gate 3: MS-as-VS must assemble and link against the PS.
+                let mut vs_bin = Vec::new();
+                if let Ok(fvs_res) = convert_ms_to_vs_from_dxbc(ms_bytes, sanitize_nan) {
+                    if let Ok(vb) = dxc.assemble_and_validate(&fvs_res.ll) {
+                        let linkage_ok = match ps_ll_opt.as_deref() {
+                            None => true,
+                            Some(ps_ll) => match dxc.disassemble(&vb) {
+                                Ok(vs_ll) => matches!(
+                                    mh_dxil::ir::check_linkage(&vs_ll, ps_ll),
+                                    Ok(probs) if probs.is_empty()
+                                ),
+                                Err(_) => false,
+                            },
+                        };
+                        if linkage_ok {
+                            vs_bin = vb;
+                        }
+                    }
                 }
-                if fcs_res.meta.compacted {
-                    f_flags |= VARIANT_FLAG_COMPACTED;
-                }
-                if sanitize_nan {
-                    f_flags |= VARIANT_FLAG_NAN_SANITIZED;
-                } else {
-                    f_flags |= VARIANT_FLAG_NAN_FREE_FAST;
-                }
-                let max_groups = (fcs_res.meta.max_groups as u32).min(K_MAX_FAST_GROUPS);
-                let idx_bytes = u64::from(fcs_res.meta.max_prims as u32)
-                    * 3
-                    * u64::from(fcs_res.meta.index_size as u32);
-                let idx_region = ((u64::from(max_groups) * idx_bytes + 255) & !255) as u32;
-                if idx_region <= K_SCRATCH_CAP {
-                    meta.fast = VariantMeta {
-                        max_verts: fcs_res.meta.max_verts as u32,
-                        max_prims: fcs_res.meta.max_prims as u32,
-                        vertex_bytes: 0,
-                        max_groups,
-                        idx_region,
-                        draw_args_offset: K_DRAW_ARGS_OFFSET,
-                        trash_offset: K_TRASH_OFFSET,
-                        numthreads_x: ms_meta.numthreads_x,
-                        numthreads_y: ms_meta.numthreads_y,
-                        numthreads_z: ms_meta.numthreads_z,
-                        index_size: fcs_res.meta.index_size as u16,
-                        flags: f_flags,
-                        cs_size: cs_bin.len() as u32,
-                        vs_size: vs_bin.len() as u32,
-                        cs_crc32: crc32_ieee(&cs_bin),
-                        vs_crc32: crc32_ieee(&vs_bin),
-                        reserved: [0; 2],
+                if !vs_bin.is_empty() {
+                    // Gate 4: CS retry chain (preferred R16, other R16, R32
+                    // legacy). `MESH_HYBRID_FAST_R16_MODE` feeds the heuristic.
+                    let mode = fast_r16_mode_override();
+                    let prefer_direct = should_prefer_direct_r16_with_mode(ms_ll, mode.as_deref());
+                    let candidates = if prefer_direct {
+                        [
+                            ConvertMsOptions::fast_r16_direct(sanitize_nan),
+                            ConvertMsOptions::fast_r16_compacted(sanitize_nan),
+                            ConvertMsOptions::fast_r32_legacy(sanitize_nan),
+                        ]
+                    } else {
+                        [
+                            ConvertMsOptions::fast_r16_compacted(sanitize_nan),
+                            ConvertMsOptions::fast_r16_direct(sanitize_nan),
+                            ConvertMsOptions::fast_r32_legacy(sanitize_nan),
+                        ]
                     };
-                    fast_cs = cs_bin;
-                    fast_vs = vs_bin;
+                    for fast_opts in candidates {
+                        let Ok(fcs_res) = convert_ms_from_dxbc(ms_bytes, ps_opt, &fast_opts)
+                        else {
+                            continue;
+                        };
+                        let Ok(cs_bin) = dxc.assemble_and_validate(&fcs_res.ll) else {
+                            continue;
+                        };
+                        let mut f_flags = VARIANT_FLAG_AVAILABLE | VARIANT_FLAG_INDEX_ONLY;
+                        if fcs_res.meta.index_size == 2 {
+                            f_flags |= VARIANT_FLAG_INDEX_R16;
+                        }
+                        if fcs_res.meta.compacted {
+                            f_flags |= VARIANT_FLAG_COMPACTED;
+                        }
+                        if sanitize_nan {
+                            f_flags |= VARIANT_FLAG_NAN_SANITIZED;
+                        } else {
+                            f_flags |= VARIANT_FLAG_NAN_FREE_FAST;
+                        }
+                        let max_groups =
+                            (fcs_res.meta.max_groups as u32).min(K_MAX_FAST_GROUPS);
+                        let idx_bytes = u64::from(fcs_res.meta.max_prims as u32)
+                            * 3
+                            * u64::from(fcs_res.meta.index_size as u32);
+                        let idx_region =
+                            ((u64::from(max_groups) * idx_bytes + 255) & !255) as u32;
+                        if idx_region <= K_SCRATCH_CAP {
+                            meta.fast = VariantMeta {
+                                max_verts: fcs_res.meta.max_verts as u32,
+                                max_prims: fcs_res.meta.max_prims as u32,
+                                vertex_bytes: 0,
+                                max_groups,
+                                idx_region,
+                                draw_args_offset: K_DRAW_ARGS_OFFSET,
+                                trash_offset: K_TRASH_OFFSET,
+                                numthreads_x: ms_meta.numthreads_x,
+                                numthreads_y: ms_meta.numthreads_y,
+                                numthreads_z: ms_meta.numthreads_z,
+                                index_size: fcs_res.meta.index_size as u16,
+                                flags: f_flags,
+                                cs_size: cs_bin.len() as u32,
+                                vs_size: vs_bin.len() as u32,
+                                cs_crc32: crc32_ieee(&cs_bin),
+                                vs_crc32: crc32_ieee(&vs_bin),
+                                reserved: [0; 2],
+                            };
+                            fast_cs = cs_bin;
+                            fast_vs = vs_bin;
+                            break;
+                        }
+                    }
                 }
             }
         }
@@ -752,4 +802,134 @@ pub fn run_prepare(
     });
     out.exit_code = if out.failed > 0 { 3 } else { 0 };
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const MS_WAVE: &str = r#"
+struct VSOut { float4 pos : SV_Position; float3 nrm : NORMAL; };
+[numthreads(128, 1, 1)]
+[outputtopology("triangle")]
+void main(uint gtid : SV_GroupThreadID, uint gid : SV_GroupID,
+          out vertices VSOut verts[8], out indices uint3 tris[1])
+{
+    uint base = WaveReadLaneFirst(gtid);
+    SetMeshOutputCounts(8, 1);
+    if (gtid == 5u) { VSOut v; v.pos = float4(-1, -1, 0, 1); v.nrm = float3(base / 255.0, 0, 0); verts[gtid] = v; }
+    if (gtid == 6u) { VSOut v; v.pos = float4( 3, -1, 0, 1); v.nrm = float3(base / 255.0, 0, 0); verts[gtid] = v; }
+    if (gtid == 7u) { VSOut v; v.pos = float4(-1,  3, 0, 1); v.nrm = float3(base / 255.0, 0, 0); verts[gtid] = v; }
+    if (gtid == 0u) { tris[0] = uint3(5, 6, 7); }
+}
+"#;
+
+    const MS_PLAIN: &str = r#"
+struct VSOut { float4 pos : SV_Position; float3 nrm : NORMAL; };
+[numthreads(128, 1, 1)]
+[outputtopology("triangle")]
+void main(uint gtid : SV_GroupThreadID, uint gid : SV_GroupID,
+          out vertices VSOut verts[8], out indices uint3 tris[1])
+{
+    SetMeshOutputCounts(8, 1);
+    if (gtid < 3u) {
+        float x = (gtid == 0u) ? -1.0 : ((gtid == 1u) ? 1.0 : -1.0);
+        float y = (gtid == 2u) ? 1.0 : -1.0;
+        VSOut v;
+        v.pos = float4(x, y, 0, 1);
+        v.nrm = float3(0.25, 0.5, 0.0);
+        verts[gtid] = v;
+    }
+    if (gtid == 0u) { tris[0] = uint3(0, 1, 2); }
+}
+"#;
+
+    const PS_COLOR: &str = r#"
+struct PSIn { float4 pos : SV_Position; float3 nrm : NORMAL; };
+float4 main(PSIn i) : SV_Target {
+    return float4(i.nrm.r, i.nrm.g, 77.0 / 255.0, 1.0);
+}
+"#;
+
+    fn run_prepare_case(
+        dxc: &DxcSession,
+        ms_hlsl: &str,
+        layout_hash: u64,
+        tag: &str,
+    ) -> MetaFile {
+        let root = std::env::temp_dir().join(format!(
+            "mh_warmer_prepare_fast_{}_{}_{}",
+            tag,
+            std::process::id(),
+            layout_hash & 0xFFFF
+        ));
+        let _ = fs::remove_dir_all(&root);
+        let cache_root = root.join("cache");
+        let _ = fs::create_dir_all(&cache_root);
+        let ms_bytes = dxc
+            .compile_hlsl(ms_hlsl, "ms_6_5", "main")
+            .unwrap_or_else(|e| panic!("{tag}: compile MS failed: {e}"));
+        let ps_bytes = dxc
+            .compile_hlsl(PS_COLOR, "ps_6_5", "main")
+            .unwrap_or_else(|e| panic!("{tag}: compile PS failed: {e}"));
+        let ms_meta = extract_ms_meta_from_dxbc(&ms_bytes)
+            .unwrap_or_else(|e| panic!("{tag}: extract ms meta failed: {e}"));
+        let res = convert_and_write_bundle(
+            dxc,
+            &cache_root,
+            layout_hash,
+            1,
+            &ms_bytes,
+            &ps_bytes,
+            &[],
+            &ms_meta,
+            0x1111,
+            0x2222,
+            0,
+            0x3333,
+            true,
+            false,
+            false,
+            false,
+        );
+        res.unwrap_or_else(|e| panic!("{tag}: convert_and_write_bundle failed: {e}"));
+        let loaded = load_bundle_with_parity(&cache_root, layout_hash, false)
+            .unwrap_or_else(|e| panic!("{tag}: load bundle failed: {e}"));
+        let meta = loaded.meta;
+        let _ = fs::remove_dir_all(&root);
+        meta
+    }
+
+    #[test]
+    fn prepare_fast_gates_block_wave_and_allow_plain_ms() {
+        let Ok(dxc) = DxcSession::discover() else {
+            eprintln!("skipping prepare FAST gate test: dxcompiler.dll unavailable");
+            return;
+        };
+        let wave = run_prepare_case(&dxc, MS_WAVE, 0x0B0B_0000_0000_0001, "wave");
+        assert_eq!(
+            wave.fast.flags & VARIANT_FLAG_AVAILABLE,
+            0,
+            "prepare must not emit FAST for wave-blocked MS"
+        );
+        assert_ne!(
+            wave.fallback.flags & VARIANT_FLAG_AVAILABLE,
+            0,
+            "prepare must still emit FALLBACK for wave-blocked MS"
+        );
+
+        let plain = run_prepare_case(&dxc, MS_PLAIN, 0x0B0B_0000_0000_0002, "plain");
+        let need = VARIANT_FLAG_AVAILABLE | VARIANT_FLAG_INDEX_ONLY;
+        assert_eq!(
+            plain.fast.flags & need,
+            need,
+            "prepare must emit FAST for plain MS (flags=0x{:x})",
+            plain.fast.flags
+        );
+        assert_ne!(
+            plain.fallback.flags & VARIANT_FLAG_AVAILABLE,
+            0,
+            "prepare must emit FALLBACK for plain MS"
+        );
+    }
 }

@@ -844,7 +844,7 @@ fn warmer_and_runtime_share_dxil_codegen_cache_subdir() {
     let root = temp_dir("shared_dxil_rev");
     let layout = 0x0123_4567_89ab_cdefu64;
     assert_eq!(mh_abi::dxil_cache_dir_name(), mh_abi::DXIL_CODEGEN_REV);
-    assert_eq!(mh_abi::dxil_cache_dir_name(), "v11_cg12");
+    assert_eq!(mh_abi::dxil_cache_dir_name(), "v11_cg13");
     assert_eq!(CONVERT_ABI_CURRENT, 11, "binary ABI stays 11");
     let base = mh_abi::dxil_cache_dir(&root);
     assert_eq!(base.file_name().unwrap(), mh_abi::dxil_cache_dir_name());

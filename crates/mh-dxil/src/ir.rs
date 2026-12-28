@@ -71,7 +71,9 @@ pub const LOWER16_LOADS: [&str; 10] = [
 
 #[inline]
 pub fn is_system_generated_ps_input(name: &str) -> bool {
-    SYSTEM_GENERATED_PS_INPUTS.contains(&name)
+    SYSTEM_GENERATED_PS_INPUTS
+        .iter()
+        .any(|s| s.eq_ignore_ascii_case(name))
 }
 
 #[inline]
@@ -5554,6 +5556,19 @@ define void @main() {\n\
         assert_eq!(fields[3].dword_offset, 10);
         assert_eq!(fields[4].dword_offset, 14);
         assert_eq!(cur, 18);
+    }
+
+    #[test]
+    fn system_generated_ps_inputs_match_case_insensitively() {
+        assert!(is_system_generated_ps_input("SV_IsFrontFace"));
+        assert!(is_system_generated_ps_input("sv_isfrontface"));
+        assert!(is_system_generated_ps_input("Sv_IsFrOnTfAcE"));
+        assert!(is_system_generated_ps_input("SV_PrimitiveID"));
+        assert!(is_system_generated_ps_input("sv_shadingrate"));
+        assert!(!is_system_generated_ps_input("SV_Position"));
+        assert!(!is_system_generated_ps_input("sv_position"));
+        assert!(!is_system_generated_ps_input("TEXCOORD"));
+        assert!(!is_system_generated_ps_input(""));
     }
 
     #[test]

@@ -686,13 +686,18 @@ pub fn convert_ms(
     let has_other_prim_outputs = prim_outputs
         .iter()
         .any(|e| !e.name.eq_ignore_ascii_case("SV_CullPrimitive"));
+    // Fail closed on any per-primitive signature element other than
+    // `SV_CullPrimitive`, even when the LL contains no
+    // `@dx.op.storePrimitiveOutput` call (a hostile or stdout-trimmed shader
+    // could otherwise slip an unsupported per-primitive output through as a
+    // silently dropped semantic).
+    if has_other_prim_outputs {
+        return Err(DxilError::Unsupported(
+            "per-primitive outputs other than SV_CullPrimitive unsupported".into(),
+        ));
+    }
     let mut cull_active = false;
     if ms_ll.contains("@dx.op.storePrimitiveOutput") {
-        if has_other_prim_outputs {
-            return Err(DxilError::Unsupported(
-                "per-primitive outputs other than SV_CullPrimitive unsupported".into(),
-            ));
-        }
         for raw in ms_ll.split('\n') {
             let code = raw.split(';').next().unwrap_or(raw).trim();
             if code.starts_with("declare ") || !code.contains("@dx.op.storePrimitiveOutput") {
@@ -3637,6 +3642,34 @@ declare void @dx.op.storePrimitiveOutput.i32(i32, i32, i32, i8, i32, i32)\n\
         let other = MS_CULL_TRI.replace("SV_CullPrimitive", "TEXCOORD");
         let err = convert_ms(&other, None, &ConvertMsOptions::fallback(false, 0)).unwrap_err();
         assert!(matches!(err, DxilError::Unsupported(_)));
+
+        // Fail closed even when the LL has no storePrimitiveOutput call at
+        // all: the per-primitive signature metadata alone rejects the shader.
+        let mut no_store = MS_TRI.to_string();
+        assert!(no_store.contains("!6 = !{null, !7, null}"));
+        no_store = no_store.replace(
+            "!6 = !{null, !7, null}",
+            "!6 = !{null, !7, !11}",
+        );
+        no_store.push_str(
+            "!11 = !{!12}\n\
+!12 = !{i32 0, !\"TEXCOORD\", i8 1, i8 30, !9, i8 1, i32 1, i8 1, i32 -1, i8 -1, !16}\n\
+!16 = !{i32 3, i32 1}\n",
+        );
+        assert!(!no_store.contains("@dx.op.storePrimitiveOutput"));
+        let err = convert_ms(&no_store, None, &ConvertMsOptions::fallback(false, 0)).unwrap_err();
+        assert!(
+            matches!(&err, DxilError::Unsupported(msg)
+                if msg.contains("per-primitive outputs other than SV_CullPrimitive unsupported")),
+            "unexpected error: {err}"
+        );
+        let err = convert_ms(&no_store, None, &ConvertMsOptions::fast_r16_direct(false))
+            .unwrap_err();
+        assert!(
+            matches!(&err, DxilError::Unsupported(msg)
+                if msg.contains("per-primitive outputs other than SV_CullPrimitive unsupported")),
+            "unexpected error: {err}"
+        );
 
         // Compacted mode is rejected deterministically.
         let err = convert_ms(
