@@ -1486,14 +1486,19 @@ fn bundle_flags_valid(meta: &MetaFile) -> bool {
     {
         return false;
     }
-    let forbidden_fb = VARIANT_FLAG_INDEX_R16
-        | VARIANT_FLAG_COMPACTED
+    let forbidden_fb = VARIANT_FLAG_COMPACTED
         | VARIANT_FLAG_NAN_FREE_FAST
         | VARIANT_FLAG_REJECTED;
     if (fb & forbidden_fb) != 0
         || (fb & VARIANT_FLAG_AVAILABLE) == 0
         || (fb & VARIANT_FLAG_NAN_SANITIZED) == 0
     {
+        return false;
+    }
+    if meta.fallback.index_size != 2 && meta.fallback.index_size != 4 {
+        return false;
+    }
+    if ((fb & VARIANT_FLAG_INDEX_R16) != 0) != (meta.fallback.index_size == 2) {
         return false;
     }
     if (fast & VARIANT_FLAG_PACKED_ATTR) != 0 {
@@ -1802,6 +1807,13 @@ pub fn load_fallback_bundle_validated(
     bundle_dir: &Path,
     exp: &FallbackBundleExpectation,
 ) -> Option<(Vec<u8>, Vec<u8>)> {
+    load_fallback_bundle_validated_ex(bundle_dir, exp).map(|(cs, vs, _)| (cs, vs))
+}
+
+fn load_fallback_bundle_validated_ex(
+    bundle_dir: &Path,
+    exp: &FallbackBundleExpectation,
+) -> Option<(Vec<u8>, Vec<u8>, bool)> {
     let meta_bytes = fs::read(bundle_dir.join("meta.bin")).ok()?;
     let meta_arr: &[u8; 208] = meta_bytes.as_slice().try_into().ok()?;
     let meta = MetaFile::from_le_bytes(meta_arr);
@@ -1835,8 +1847,9 @@ pub fn load_fallback_bundle_validated(
     {
         return None;
     }
+    let index_r16 = (meta.fallback.flags & VARIANT_FLAG_INDEX_R16) != 0;
     let arts = load_validated_bundle_artifacts(bundle_dir, &meta)?;
-    Some((arts.fallback_cs, arts.fallback_vs))
+    Some((arts.fallback_cs, arts.fallback_vs, index_r16))
 }
 
 /// Loads the FALLBACK artifacts for `exp` resolving the canonical directory by
@@ -1847,13 +1860,22 @@ pub fn load_fallback_bundle_for_parity(
     cache_root: &Path,
     exp: &FallbackBundleExpectation,
 ) -> Option<(Vec<u8>, Vec<u8>)> {
+    load_fallback_bundle_for_parity_ex(cache_root, exp).map(|(cs, vs, _)| (cs, vs))
+}
+
+/// Same as [`load_fallback_bundle_for_parity`] but also reports whether the
+/// validated FALLBACK bundle uses R16 indices (`VARIANT_FLAG_INDEX_R16`).
+pub fn load_fallback_bundle_for_parity_ex(
+    cache_root: &Path,
+    exp: &FallbackBundleExpectation,
+) -> Option<(Vec<u8>, Vec<u8>, bool)> {
     let packed_dir = bundle_dir_for_parity(cache_root, exp.layout_hash, true);
     let np_dir = bundle_dir_for_parity(cache_root, exp.layout_hash, false);
     if exp.packed_attr {
-        load_fallback_bundle_validated(&packed_dir, exp)
+        load_fallback_bundle_validated_ex(&packed_dir, exp)
     } else {
-        load_fallback_bundle_validated(&np_dir, exp)
-            .or_else(|| load_fallback_bundle_validated(&packed_dir, exp))
+        load_fallback_bundle_validated_ex(&np_dir, exp)
+            .or_else(|| load_fallback_bundle_validated_ex(&packed_dir, exp))
     }
 }
 
@@ -2009,6 +2031,9 @@ pub fn convert_or_load_bundle(req: &ConvertBundleRequest<'_>) -> TranslatedBundl
     if effective_packed {
         fb_flags |= VARIANT_FLAG_PACKED_ATTR;
     }
+    if fb_res.meta.index_size == 2 {
+        fb_flags |= VARIANT_FLAG_INDEX_R16;
+    }
     meta.fallback = VariantMeta {
         max_verts: fb_res.meta.max_verts as u32,
         max_prims: fb_res.meta.max_prims as u32,
@@ -2020,7 +2045,7 @@ pub fn convert_or_load_bundle(req: &ConvertBundleRequest<'_>) -> TranslatedBundl
         numthreads_x: req.ms_meta.numthreads_x,
         numthreads_y: req.ms_meta.numthreads_y,
         numthreads_z: req.ms_meta.numthreads_z,
-        index_size: 4,
+        index_size: fb_res.meta.index_size as u16,
         flags: fb_flags,
         cs_size: fallback_cs.len() as u32,
         vs_size: fallback_vs.len() as u32,
@@ -2473,7 +2498,7 @@ mod tests {
         assert_eq!(np_dir.file_name().unwrap(), "0123456789abcdef_np");
         // Shared DXIL codegen-versioned subdirectory with `d3d12.dll`.
         assert_eq!(mh_abi::dxil_cache_dir_name(), mh_abi::DXIL_CODEGEN_REV);
-        assert_eq!(mh_abi::dxil_cache_dir_name(), "v11_cg14");
+        assert_eq!(mh_abi::dxil_cache_dir_name(), "v11_cg15");
         assert_eq!(CONVERT_ABI_CURRENT, 11);
         assert_eq!(
             packed_dir,
@@ -2679,6 +2704,51 @@ mod tests {
         assert!(bundle_parity_compatible(true, false));
         assert!(!bundle_parity_compatible(false, true));
         assert!(bundle_parity_compatible(false, false));
+    }
+
+    #[test]
+    fn bundle_flags_valid_fallback_r16_consistency() {
+        let root = std::env::temp_dir().join(format!(
+            "mh_emu_cache_fb_r16_{}_{}",
+            std::process::id(),
+            0x9ABCu32
+        ));
+        let _ = fs::remove_dir_all(&root);
+        let layout = 0x0A0B_0C0D_0E0F_1011u64;
+        let dir = bundle_dir_for_parity(&root, layout, true);
+        let meta = write_parity_bundle(&dir, layout, true, 16, 256, b"R16_CS", b"R16_VS");
+
+        // Legacy R32 fixture (index_size=4, no INDEX_R16 flag) stays valid.
+        assert!(bundle_flags_valid(&meta));
+
+        // Coherent FALLBACK R16 metadata is accepted.
+        let mut r16 = meta;
+        r16.fallback.index_size = 2;
+        r16.fallback.idx_region = 256 * 16 * 6;
+        r16.fallback.flags |= VARIANT_FLAG_INDEX_R16;
+        assert!(bundle_flags_valid(&r16));
+
+        // R16 flag with index_size=4 fails closed.
+        let mut flag_with_r32 = meta;
+        flag_with_r32.fallback.flags |= VARIANT_FLAG_INDEX_R16;
+        assert!(!bundle_flags_valid(&flag_with_r32));
+
+        // index_size=2 without the R16 flag fails closed.
+        let mut r16_no_flag = meta;
+        r16_no_flag.fallback.index_size = 2;
+        assert!(!bundle_flags_valid(&r16_no_flag));
+
+        // index_size outside {2, 4} fails closed.
+        let mut size3 = meta;
+        size3.fallback.index_size = 3;
+        assert!(!bundle_flags_valid(&size3));
+
+        // COMPACTED remains forbidden for FALLBACK even with R16.
+        let mut compacted = r16;
+        compacted.fallback.flags |= VARIANT_FLAG_COMPACTED;
+        assert!(!bundle_flags_valid(&compacted));
+
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]

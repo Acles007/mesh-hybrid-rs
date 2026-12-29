@@ -181,8 +181,9 @@ fn cull_primitive_line_topology_validates_with_dxc() {
     assert!(conv.meta.is_line);
     assert!(conv.ll.contains("emu.cf_epi:"));
     assert!(conv.ll.contains("load i32, i32 addrspace(3)*"));
-    // Line degenerate store writes 2 indices (mask 3) at 8-byte stride.
-    assert!(conv.ll.contains("i8 3, i32 4"));
+    // Line degenerate store writes 2 u16 indices (mask 3) at 4-byte stride.
+    assert!(conv.ll.contains("rawBufferStore.i16"));
+    assert!(conv.ll.contains("i8 3, i32 2"));
     let cs_dxbc = dxc
         .assemble_and_validate(&conv.ll)
         .expect("DXC validate LINE SV_CullPrimitive CS");

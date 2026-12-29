@@ -769,11 +769,17 @@ pub fn validate_variant_basic(v: &VariantMeta, is_fast: bool) -> Result<(), Dxil
         }
     }
     if index_r16 {
-        if !is_fast {
-            return err("INDEX_R16 flag invalid on fallback variant");
-        }
-        if (v.flags & need_fast) != need_fast {
-            return err("INDEX_R16 requires AVAILABLE|INDEX_ONLY");
+        if is_fast {
+            if (v.flags & need_fast) != need_fast {
+                return err("INDEX_R16 requires AVAILABLE|INDEX_ONLY");
+            }
+        } else {
+            if !avail {
+                return err("INDEX_R16 requires AVAILABLE");
+            }
+            if index_only {
+                return err("INDEX_ONLY flag invalid on fallback variant");
+            }
         }
     }
     if compacted {
@@ -816,14 +822,20 @@ pub fn validate_variant_basic(v: &VariantMeta, is_fast: bool) -> Result<(), Dxil
         if !avail {
             return err("fallback variant not AVAILABLE");
         }
+        if index_only {
+            return err("INDEX_ONLY flag invalid on fallback variant");
+        }
         if v.cs_size == 0 || v.vs_size == 0 {
             return err("fallback variant missing artifacts");
         }
         if v.vertex_bytes == 0 {
             return err("fallback variant vertex_bytes == 0");
         }
-        if v.index_size != 4 {
-            return err("fallback variant index_size must be 4");
+        if v.index_size != 2 && v.index_size != 4 {
+            return err("fallback variant index_size must be 2 or 4");
+        }
+        if index_r16 != (v.index_size == 2) {
+            return err("fallback INDEX_R16/index_size incoherent");
         }
         if !nan_sanitized {
             return err("fallback variant missing NAN_SANITIZED");
@@ -847,6 +859,14 @@ pub fn validate_variant_basic(v: &VariantMeta, is_fast: bool) -> Result<(), Dxil
     let max_verts = v.max_verts as u64;
     let max_prims = v.max_prims as u64;
     let vertex_bytes = v.vertex_bytes as u64;
+    if v.index_size == 2 {
+        if max_verts == 0 || max_verts > 65536 {
+            return err("R16 max_verts out of uint16 range");
+        }
+        if (v.max_groups as u64) * max_verts > 65536 {
+            return err("R16 max_groups*max_verts exceeds uint16 index range");
+        }
+    }
     let fast_compacted = is_fast && (compacted || index_r16);
 
     let (exp_groups, exp_region) = if fast_compacted {
@@ -884,7 +904,7 @@ pub fn validate_variant_basic(v: &VariantMeta, is_fast: bool) -> Result<(), Dxil
         }
         (eg, er)
     } else {
-        let check_non_compacted = |bpp: u64| -> Option<(u64, u64)> {
+        let check_non_compacted = |bpp: u64, limit: Option<u64>| -> Option<(u64, u64)> {
             let ib = max_prims * bpp;
             if vertex_bytes > cap || (vertex_bytes != 0 && max_verts > cap / vertex_bytes) {
                 return None;
@@ -895,6 +915,9 @@ pub fn validate_variant_basic(v: &VariantMeta, is_fast: bool) -> Result<(), Dxil
                 return None;
             }
             let mut eg = cap / denom;
+            if let Some(l) = limit {
+                eg = eg.min(l);
+            }
             if eg == 0 {
                 return None;
             }
@@ -907,17 +930,36 @@ pub fn validate_variant_basic(v: &VariantMeta, is_fast: bool) -> Result<(), Dxil
             }
             Some((eg, er))
         };
-        let (mut eg, mut er) = check_non_compacted(12)
-            .ok_or_else(|| DxilError::MetaValidation("variant scratch layout exceeds capacity".into()))?;
-        if !is_fast && (v.max_groups as u64 != eg || v.idx_region as u64 != er) {
-            if let Some((lg, lr)) = check_non_compacted(8) {
-                if v.max_groups as u64 == lg && v.idx_region as u64 == lr {
-                    eg = lg;
-                    er = lr;
+        if !is_fast && v.index_size == 2 {
+            let limit = Some(65536 / max_verts);
+            let tri = check_non_compacted(6, limit);
+            let line = check_non_compacted(4, limit);
+            let matches_v = |x: (u64, u64)| {
+                v.max_groups as u64 == x.0 && v.idx_region as u64 == x.1
+            };
+            if let Some(x) = tri.filter(|&x| matches_v(x)) {
+                x
+            } else if let Some(x) = line.filter(|&x| matches_v(x)) {
+                x
+            } else if let Some(x) = tri.or(line) {
+                // Leave a candidate for the generic incoherence check below.
+                x
+            } else {
+                return err("variant scratch layout exceeds capacity");
+            }
+        } else {
+            let (mut eg, mut er) = check_non_compacted(12, None)
+                .ok_or_else(|| DxilError::MetaValidation("variant scratch layout exceeds capacity".into()))?;
+            if !is_fast && (v.max_groups as u64 != eg || v.idx_region as u64 != er) {
+                if let Some((lg, lr)) = check_non_compacted(8, None) {
+                    if v.max_groups as u64 == lg && v.idx_region as u64 == lr {
+                        eg = lg;
+                        er = lr;
+                    }
                 }
             }
+            (eg, er)
         }
-        (eg, er)
     };
 
     if v.max_groups as u64 != exp_groups {
@@ -1197,5 +1239,108 @@ define void @main() {\n\
             Some(b"tier0-vs"),
         );
         assert_ne!(legacy, with_tier0);
+    }
+
+    #[test]
+    fn validate_variant_basic_fallback_r16_layout_and_flag_coherence() {
+        let cap = K_SCRATCH_CAP as u64;
+        let layout_r16 = |max_verts: u64,
+                          max_prims: u64,
+                          vertex_bytes: u64,
+                          bpp: u64|
+         -> (u64, u64) {
+            let idx_bytes = max_prims * bpp;
+            let vtx_bytes = max_verts * vertex_bytes;
+            let limit = 65536 / max_verts;
+            let mut mg = (cap / (idx_bytes + vtx_bytes)).min(limit);
+            assert!(mg > 0);
+            let ir = (mg * idx_bytes + 255) & !255;
+            while mg > 0 && ir + mg * vtx_bytes > cap {
+                mg -= 1;
+            }
+            assert!(mg > 0);
+            (mg, ir)
+        };
+
+        // FALLBACK triangle R16 (bpp 6, limit 65536/max_verts).
+        let (mg_tri, ir_tri) = layout_r16(64, 126, 16, 6);
+        let fb_tri = VariantMeta {
+            max_verts: 64,
+            max_prims: 126,
+            vertex_bytes: 16,
+            max_groups: mg_tri as u32,
+            idx_region: ir_tri as u32,
+            draw_args_offset: K_DRAW_ARGS_OFFSET,
+            trash_offset: K_TRASH_OFFSET,
+            numthreads_x: 128,
+            numthreads_y: 1,
+            numthreads_z: 1,
+            index_size: 2,
+            flags: VARIANT_FLAG_AVAILABLE
+                | VARIANT_FLAG_INDEX_R16
+                | VARIANT_FLAG_NAN_SANITIZED,
+            cs_size: 100,
+            vs_size: 200,
+            ..Default::default()
+        };
+        assert_eq!(mg_tri * 64, 65536);
+        assert!(validate_variant_basic(&fb_tri, false).is_ok());
+
+        // FALLBACK line R16 (bpp 4, limit 65536/max_verts).
+        let (mg_line, ir_line) = layout_r16(8, 12, 16, 4);
+        let mut fb_line = fb_tri;
+        fb_line.max_verts = 8;
+        fb_line.max_prims = 12;
+        fb_line.max_groups = mg_line as u32;
+        fb_line.idx_region = ir_line as u32;
+        fb_line.numthreads_x = 32;
+        assert!(validate_variant_basic(&fb_line, false).is_ok());
+
+        // Flag/size coherence is mandatory on FALLBACK.
+        let mut no_r16_flag = fb_tri;
+        no_r16_flag.flags &= !VARIANT_FLAG_INDEX_R16;
+        assert!(matches!(
+            validate_variant_basic(&no_r16_flag, false),
+            Err(DxilError::MetaValidation(_))
+        ));
+
+        let mut r32_with_flag = fb_tri;
+        r32_with_flag.index_size = 4;
+        assert!(matches!(
+            validate_variant_basic(&r32_with_flag, false),
+            Err(DxilError::MetaValidation(_))
+        ));
+
+        let mut bad_size = fb_tri;
+        bad_size.index_size = 3;
+        assert!(matches!(
+            validate_variant_basic(&bad_size, false),
+            Err(DxilError::MetaValidation(_))
+        ));
+
+        // FALLBACK never accepts INDEX_ONLY (nor compacts).
+        let mut index_only = fb_tri;
+        index_only.flags |= VARIANT_FLAG_INDEX_ONLY;
+        assert!(matches!(
+            validate_variant_basic(&index_only, false),
+            Err(DxilError::MetaValidation(_))
+        ));
+
+        // R16 requires max_groups * max_verts <= 65536.
+        let mut too_many_groups = fb_tri;
+        too_many_groups.max_groups = mg_tri as u32 + 1;
+        assert!(too_many_groups.max_groups as u64 * 64 > 65536);
+        assert!(matches!(
+            validate_variant_basic(&too_many_groups, false),
+            Err(DxilError::MetaValidation(_))
+        ));
+
+        // Fallback R16 layout arithmetic mismatch is rejected.
+        let mut bad_layout = fb_tri;
+        bad_layout.idx_region += 256;
+        assert!(matches!(
+            validate_variant_basic(&bad_layout, false),
+            Err(DxilError::MetaValidation(_))
+        ));
     }
 }

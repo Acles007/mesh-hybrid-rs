@@ -9,13 +9,12 @@
 
 /// Explicit DXIL codegen revision.
 ///
-/// `v0.10.16` (`v11_cg14`): invalidates previously generated `v11_cg13`
-/// bundles. The FALLBACK VS output signature register layout is now aligned
-/// with the real PS input signature (ISG1) registers in the VS LL metadata
-/// (`mh-dxil::align_vs_output_signature`), so HLSL+DXC register packing
-/// differences no longer break PSO linkage. Binary ABI 11, MHMI v1, MHPL v1
-/// and `pso_cache.bin` v2 remain byte-for-byte unchanged.
-pub const DXIL_CODEGEN_REV: &str = "v11_cg14";
+/// `v0.10.18` (`v11_cg15`): invalidates previously generated `v11_cg14`
+/// bundles. FALLBACK variants now emit compact R16 (u16) indices with
+/// `VARIANT_FLAG_INDEX_R16` instead of legacy R32 indices, halving the index
+/// footprint for the real-workload fallback path while keeping the exact
+/// binary formats (ABI 11, MHMI v1, MHPL v1, `pso_cache.bin` v2) unchanged.
+pub const DXIL_CODEGEN_REV: &str = "v11_cg15";
 
 /// Returns the cache subdirectory name for the current DXIL codegen revision.
 #[inline]
@@ -37,10 +36,10 @@ mod tests {
     #[test]
     fn dxil_cache_dir_tracks_codegen_rev() {
         let dir = dxil_cache_dir(Path::new("C:/x"));
-        assert!(dir.ends_with("v11_cg14"));
+        assert!(dir.ends_with("v11_cg15"));
         assert!(dir.ends_with(DXIL_CODEGEN_REV));
         assert_eq!(dir, Path::new("C:/x").join(DXIL_CODEGEN_REV));
         assert_eq!(dxil_cache_dir_name(), DXIL_CODEGEN_REV);
-        assert_eq!(dxil_cache_dir_name(), "v11_cg14");
+        assert_eq!(dxil_cache_dir_name(), "v11_cg15");
     }
 }

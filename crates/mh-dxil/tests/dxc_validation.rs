@@ -289,7 +289,7 @@ fn real_sample_csos_roundtrip_and_cpp_v080_parity() {
                 assert!(meta.max_groups * meta.max_verts <= 65536);
             }
         };
-        check_layout(&fb.meta, 4);
+        check_layout(&fb.meta, 2);
         check_layout(&direct.meta, 2);
 
         // `fb` was converted with `ConvertMsOptions::fallback(false, 0)`, i.e.
@@ -311,7 +311,7 @@ fn real_sample_csos_roundtrip_and_cpp_v080_parity() {
         assert!(packed.meta.packed_attr);
         assert!(packed.meta.vertex_bytes % 4 == 0);
         assert!(packed.meta.vertex_bytes < fb.meta.vertex_bytes);
-        check_layout(&packed.meta, 4);
+        check_layout(&packed.meta, 2);
         let packed_dxil = dxc
             .assemble_and_validate(&packed.ll)
             .expect("DXC validate MeshletRender PACKED_ATTR FALLBACK CS");
@@ -328,8 +328,10 @@ fn real_sample_csos_roundtrip_and_cpp_v080_parity() {
             numthreads_x: 128,
             numthreads_y: 1,
             numthreads_z: 1,
-            index_size: 4,
-            flags: VARIANT_FLAG_AVAILABLE | VARIANT_FLAG_NAN_SANITIZED,
+            index_size: 2,
+            flags: VARIANT_FLAG_AVAILABLE
+                | VARIANT_FLAG_INDEX_R16
+                | VARIANT_FLAG_NAN_SANITIZED,
             cs_size: 100,
             vs_size: 200,
             ..Default::default()

@@ -237,7 +237,10 @@ fn dxc_nan_sanitized_position_and_degenerate_indices_validate() {
     let degenerate = conv
         .ll
         .lines()
-        .filter(|l| l.contains("rawBufferStore.i32") && l.contains("%emu.gv, i32 %emu.gv, i32 %emu.gv"))
+        .filter(|l| {
+            l.contains("rawBufferStore.i16")
+                && l.contains("i16 %emu.gv16, i16 %emu.gv16, i16 %emu.gv16")
+        })
         .count();
     assert!(degenerate > 0, "expected gv,gv,gv degenerate index stores");
     assert!(conv.ll.contains(&TRASH.to_string()));
@@ -283,16 +286,16 @@ void main(uint gtid : SV_GroupThreadID, uint gid : SV_GroupID,
         .ll
         .lines()
         .filter(|l| {
-            l.contains("rawBufferStore.i32")
-                && l.contains("i32 %emu.gv, i32 %emu.gv,")
-                && l.contains("i8 3, i32 4")
+            l.contains("rawBufferStore.i16")
+                && l.contains("i16 %emu.gv16, i16 %emu.gv16,")
+                && l.contains("i8 3, i32 2")
         })
         .count();
     assert!(line_degenerate > 0, "expected gv,gv LINE degenerates");
     // No degenerate store writes an unrelated position component.
     for ln in conv.ll.lines() {
-        if ln.contains("rawBufferStore.i32") && ln.contains("i8 3, i32 4") && ln.contains("%emu.gv") {
-            let gv_count = ln.matches("i32 %emu.gv").count();
+        if ln.contains("rawBufferStore.i16") && ln.contains("i8 3, i32 2") && ln.contains("%emu.gv16") {
+            let gv_count = ln.matches("i16 %emu.gv16").count();
             assert_eq!(gv_count, 2, "unexpected LINE degenerate indices: {ln}");
         }
     }
@@ -853,9 +856,9 @@ fn compact_scratch_layout_48mib_and_vs_params_gap_coherent() {
 
 #[test]
 fn fallback_meta_layout_bounds_triangle_and_line() {
-    // Validate the layout arithmetic directly for triangle (12 B/prim) and
-    // line (8 B/prim) fallbacks: idx_region/max_groups match the scratch cap
-    // and every layout offset is inside the stride.
+    // Validate the layout arithmetic directly for triangle (6 B/prim) and
+    // line (4 B/prim) R16 fallbacks: idx_region/max_groups match the scratch
+    // cap and every layout offset is inside the stride.
     let outputs = [
         ("SV_Position", 9i64, 2i64, 1i64, 4i64),
         ("NORMAL", 9, 2, 1, 3),
@@ -887,20 +890,22 @@ fn fallback_meta_layout_bounds_triangle_and_line() {
         let off = layout[&(i as i64)];
         assert!(off >= 0 && off + 4 * e.cols <= stride);
     }
-    // Construct the fallback metadata equivalent to a small triangle/line MS.
+    // Construct the fallback metadata equivalent to a small triangle/line MS
+    // (R16 indices: 6 B/triangle, 4 B/line).
     let max_verts = 4i64;
     let max_prims = 4i64;
-    for (is_line, bpp) in [(false, 12i64), (true, 8i64)] {
+    for (is_line, bpp) in [(false, 6i64), (true, 4i64)] {
         let idx_bytes = max_prims * bpp;
         let vtx_bytes = max_verts * stride;
         let cap = mh_dxil::ir::SCRATCH_CAP;
-        let mut mg = cap / (idx_bytes + vtx_bytes);
-        let mut ir = (mg * idx_bytes + 255) & !255;
+        let limit = 65536 / max_verts;
+        let mut mg = (cap / (idx_bytes + vtx_bytes)).min(limit);
+        let ir = (mg * idx_bytes + 255) & !255;
         while mg > 0 && ir + mg * vtx_bytes > cap {
             mg -= 1;
-            ir = (mg * idx_bytes + 255) & !255;
         }
         assert!(mg > 0);
+        assert!(mg * max_verts <= 65536);
         assert_eq!(ir % 256, 0);
         assert!(mg * (idx_bytes + vtx_bytes) <= cap);
         let meta = MsConvertMeta {
@@ -913,7 +918,7 @@ fn fallback_meta_layout_bounds_triangle_and_line() {
             tail_fill: false,
             compacted: false,
             is_line,
-            index_size: 4,
+            index_size: 2,
             packed_attr: false,
         };
         let hlsl = gen_vs(&meta, &ms_out, Some(&ps)).expect("gen_vs fallback");

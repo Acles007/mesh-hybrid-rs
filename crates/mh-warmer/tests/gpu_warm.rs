@@ -280,8 +280,14 @@ fn gpu_warm_all_5_stages_zero_rejected_blobs_and_null_vs() {
         numthreads_x: 128,
         numthreads_y: 1,
         numthreads_z: 1,
-        index_size: 4,
-        flags: VARIANT_FLAG_AVAILABLE | VARIANT_FLAG_NAN_SANITIZED,
+        index_size: fb_conv.meta.index_size as u16,
+        flags: VARIANT_FLAG_AVAILABLE
+            | VARIANT_FLAG_NAN_SANITIZED
+            | if fb_conv.meta.index_size == 2 {
+                VARIANT_FLAG_INDEX_R16
+            } else {
+                0
+            },
         cs_size: fb_cs.len() as u32,
         vs_size: fb_vs.len() as u32,
         cs_crc32: crc32_ieee(&fb_cs),
@@ -338,8 +344,15 @@ fn gpu_warm_all_5_stages_zero_rejected_blobs_and_null_vs() {
         numthreads_x: 32,
         numthreads_y: 1,
         numthreads_z: 1,
-        index_size: 4,
-        flags: VARIANT_FLAG_AVAILABLE | VARIANT_FLAG_NAN_SANITIZED | VARIANT_FLAG_AMPLIFICATION,
+        index_size: ms2_conv.meta.index_size as u16,
+        flags: VARIANT_FLAG_AVAILABLE
+            | VARIANT_FLAG_NAN_SANITIZED
+            | VARIANT_FLAG_AMPLIFICATION
+            | if ms2_conv.meta.index_size == 2 {
+                VARIANT_FLAG_INDEX_R16
+            } else {
+                0
+            },
         cs_size: ms2_cs.len() as u32,
         vs_size: ms2_vs.len() as u32,
         cs_crc32: crc32_ieee(&ms2_cs),

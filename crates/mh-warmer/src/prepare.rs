@@ -308,6 +308,9 @@ fn convert_and_write_bundle(
     if effective_packed {
         fb_flags |= VARIANT_FLAG_PACKED_ATTR;
     }
+    if fb_res.meta.index_size == 2 {
+        fb_flags |= VARIANT_FLAG_INDEX_R16;
+    }
     meta.fallback = VariantMeta {
         max_verts: fb_res.meta.max_verts as u32,
         max_prims: fb_res.meta.max_prims as u32,
@@ -319,7 +322,7 @@ fn convert_and_write_bundle(
         numthreads_x: ms_meta.numthreads_x,
         numthreads_y: ms_meta.numthreads_y,
         numthreads_z: ms_meta.numthreads_z,
-        index_size: 4,
+        index_size: fb_res.meta.index_size as u16,
         flags: fb_flags,
         cs_size: fallback_cs.len() as u32,
         vs_size: fallback_vs.len() as u32,

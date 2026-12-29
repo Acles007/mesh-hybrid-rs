@@ -95,7 +95,7 @@ use crate::cache::{
     auto_fast_enabled, bundle_parity_compatible, cached_bundle_exists, capture_enabled,
     capture_log, capture_pso, convert_or_load_bundle, get_paths, get_pipeline_library_ptr,
     get_pso_cache_state, global_registry, hr_symbolic_name, init_pso_cache_locked,
-    is_device_removed_hr, is_pso_variant_failed, load_fallback_bundle_for_parity,
+    is_device_removed_hr, is_pso_variant_failed, load_fallback_bundle_for_parity_ex,
     log_driver_pso_failure, lookup_cached_pso, lower_ps_if_needed, mark_pso_variant_failed,
     packed_attr_enabled, pso_stage_name, query_adapter_dedicated_vram, queue_shader_sidecar,
     removed_reason_field, should_log_pso_failure_detail, trace_cl_rs_event, trace_roots_enabled,
@@ -906,6 +906,7 @@ struct DeferredFallback {
     gfx_aux_hash: u64,
     pod_safe: bool,
     is_line: bool,
+    index_r16: bool,
     orig_rs_flags: u32,
     gfx_rs_flags: u32,
 }
@@ -5125,8 +5126,8 @@ unsafe fn ensure_fallback_variant(e: &mut EmuPso, ops: &EmuDeviceOps) -> bool {
             max_groups: df.max_groups,
             idx_region: df.idx_region,
         };
-        let Some((cs, vs)) =
-            load_fallback_bundle_for_parity(&get_paths().cache_root, &exp)
+        let Some((cs, vs, index_r16)) =
+            load_fallback_bundle_for_parity_ex(&get_paths().cache_root, &exp)
         else {
             // Fail-closed: never mix stale meta_index tuple with artifacts from
             // a different parity/layout.
@@ -5135,6 +5136,7 @@ unsafe fn ensure_fallback_variant(e: &mut EmuPso, ops: &EmuDeviceOps) -> bool {
         };
         df.cs_bytes = cs;
         df.vs_bytes = vs;
+        df.index_r16 = index_r16;
     }
     if df.cs_bytes.is_empty() || df.vs_bytes.is_empty() {
         e.deferred_fallback = None;
@@ -5187,7 +5189,7 @@ unsafe fn ensure_fallback_variant(e: &mut EmuPso, ops: &EmuDeviceOps) -> bool {
         max_groups: df.max_groups,
         idx_region: df.idx_region,
         compacted: false,
-        index_r16: false,
+        index_r16: df.index_r16,
     };
     e.deferred_fallback = None;
     true
@@ -5979,6 +5981,9 @@ pub unsafe fn handle_create_mesh_pipeline_state(
                                     gfx_aux_hash: gfx_aux_hash_z,
                                     pod_safe: true,
                                     is_line: false,
+                                    // Unknown until the on-disk bundle meta is validated
+                                    // in `ensure_fallback_variant` (updated from meta).
+                                    index_r16: false,
                                     orig_rs_flags,
                                     gfx_rs_flags,
                                 })
@@ -6618,6 +6623,7 @@ pub unsafe fn handle_create_mesh_pipeline_state(
                 gfx_aux_hash,
                 pod_safe,
                 is_line,
+                index_r16: (conv.meta.fallback.flags & VARIANT_FLAG_INDEX_R16) != 0,
                 orig_rs_flags,
                 gfx_rs_flags,
             });
@@ -6681,7 +6687,7 @@ pub unsafe fn handle_create_mesh_pipeline_state(
                     max_groups: conv.meta.fallback.max_groups,
                     idx_region: conv.meta.fallback.idx_region,
                     compacted: false,
-                    index_r16: false,
+                    index_r16: (conv.meta.fallback.flags & VARIANT_FLAG_INDEX_R16) != 0,
                 };
             }
         }
@@ -11744,7 +11750,9 @@ unsafe fn handle_execute_indirect_mesh_inner(
     } else {
         &e.fast
     };
-    if !v.available || (use_fb_for_prefix && (v.compacted || v.index_r16)) {
+    // FALLBACK pinned for prefixes must be plain (non-compacted); R16 indices
+    // are supported by the immediate route below (`ib_fmt` + `idx_elem_bytes`).
+    if !v.available || (use_fb_for_prefix && v.compacted) {
         return indirect_skip("variante seleccionada invalida");
     }
     if v.cs.is_none() || v.gfx.is_none() || v.max_groups == 0 || v.max_prims == 0 {
@@ -11800,16 +11808,23 @@ unsafe fn handle_execute_indirect_mesh_inner(
     let stride = u64::from(layout.byte_stride);
     let mesh_off = u64::from(layout.mesh_offset);
 
+    let ib_fmt = if v.index_r16 {
+        DXGI_FORMAT_R16_UINT
+    } else {
+        DXGI_FORMAT_R32_UINT
+    };
+
     // ---- Barrier Fusion path: enqueue FALLBACK non-prefix UPLOAD records ----
-    // Eligible only for the plain FALLBACK (non-compacted, R32) variant with
-    // no prefixes, no count buffer, UPLOAD argument heap and no AS stage.
+    // Eligible only for the plain FALLBACK (non-compacted, R16 or R32) variant
+    // with no prefixes, no count buffer, UPLOAD argument heap and no AS stage.
+    // Prefix records (including FALLBACK R16) keep the immediate route, which
+    // rewrites draw records with the variant's declared `ib_fmt`.
     // Anything else keeps the immediate route below.
     let can_fuse = barrier_fusion_enabled()
         && d.scratch_ring_slots > 1
         && !e.has_as
         && sel.choice == VariantChoice::Fallback
         && !v.compacted
-        && !v.index_r16
         && !has_prefix
         && count_buf.is_null()
         && args_heap == D3D12_HEAP_TYPE_UPLOAD
@@ -11838,6 +11853,8 @@ unsafe fn handle_execute_indirect_mesh_inner(
             let max_verts = u64::from(v.max_verts);
             let vertex_bytes = u64::from(v.vertex_bytes);
             let idx_region = v.idx_region;
+            let vpp = if e.is_line { 2u64 } else { 3u64 };
+            let idx_elem_bytes = if v.index_r16 { 2u64 } else { 4u64 };
             let has_game_uav = s.gfx.args.iter().any(|a| matches!(a, RootArg::Uav(_)));
             let mut k = 0u32;
             while k < max_count {
@@ -11865,8 +11882,8 @@ unsafe fn handle_execute_indirect_mesh_inner(
                 }
                 let used_idx_bytes = (groups
                     .saturating_mul(u64::from(v.max_prims))
-                    .saturating_mul(3)
-                    .saturating_mul(4)
+                    .saturating_mul(vpp)
+                    .saturating_mul(idx_elem_bytes)
                     .saturating_add(255))
                     & !255;
                 let used_vtx_bytes = if max_verts > 0 && vertex_bytes > 0 {
@@ -11992,7 +12009,7 @@ unsafe fn handle_execute_indirect_mesh_inner(
                     is_line: e.is_line,
                     compacted: false,
                     index_only: false,
-                    ib_fmt: DXGI_FORMAT_R32_UINT,
+                    ib_fmt,
                     idx_region,
                     max_prims: v.max_prims,
                     nx: 1,
@@ -12273,11 +12290,6 @@ unsafe fn handle_execute_indirect_mesh_inner(
     let scratch_item_va = scratch_root_va + ei_scratch_base;
     let mut scratch_state = s.emu_scratch_state;
 
-    let ib_fmt = if v.index_r16 {
-        DXGI_FORMAT_R16_UINT
-    } else {
-        DXGI_FORMAT_R32_UINT
-    };
     let need_compute_rs = !s.emu_active || s.emu_bound_compute_rs != e.compute_rs as usize;
     let need_gfx_rs = !s.emu_active || s.emu_bound_gfx_rs != e.gfx_rs as usize;
     let need_rs_or_args = need_compute_rs || need_gfx_rs || s.emu_bound_args_ver != s.state_ver;

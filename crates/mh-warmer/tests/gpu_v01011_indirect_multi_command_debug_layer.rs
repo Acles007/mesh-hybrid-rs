@@ -282,7 +282,8 @@ fn gpu_v01011_indirect_multi_command_prefix_debug_layer() {
     run_case(&env, &host_rs, pso_fb, "indirect multi FALLBACK");
 
     // AUTO_FAST on with compacted FAST: prefix arg path must degrade safely to
-    // FALLBACK legacy non-compacted without skipping or corrupting commands.
+    // the non-compacted FALLBACK variant (R16 indices) without skipping or
+    // corrupting commands.
     std::env::set_var("MESH_HYBRID_AUTO_FAST", "1");
     std::env::set_var("MESH_HYBRID_NO_PSO_CACHE", "1");
     let pso_auto = g::create_mesh_pso(&env.dev2, &host_rs, &ms_dxil, &ps_dxil);

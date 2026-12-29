@@ -45,7 +45,7 @@ impl ConvertMsOptions {
             max_prims_override: 0,
             sanitize_nan: true,
             compacted: false,
-            index_size: 4,
+            index_size: 2,
             has_as,
             as_payload_bytes,
             lower16: true,
@@ -657,6 +657,11 @@ pub fn convert_ms(
             "compacted index_size must be 2 or 4".into(),
         ));
     }
+    if opts.index_size != 2 && opts.index_size != 4 {
+        return Err(DxilError::Unsupported(
+            "index_size must be 2 or 4".into(),
+        ));
+    }
     let legacy_handles = sk.major < 6 || (sk.major == 6 && sk.minor < 6);
     if !opts.has_as && ms_ll.contains("@dx.op.getMeshPayload") {
         return Err(DxilError::Unsupported(
@@ -874,25 +879,30 @@ pub fn convert_ms(
         return Err(DxilError::InvalidIr("invalid numthreads".into()));
     }
 
-    let use_r16 = opts.index_only && opts.index_size == 2;
+    let use_r16 = opts.index_size == 2;
     let out_index_size: i64 = if use_r16 { 2 } else { 4 };
     let idx_bytes = max_prims * verts_per_prim * out_index_size;
     let vtx_bytes = max_verts * vertex_bytes;
+    let r16_limit: Option<u64> = if out_index_size == 2 {
+        if max_verts <= 0 || max_verts > 65536 {
+            return Err(DxilError::InvalidIr(
+                "R16: max_verts out of uint16 index range".into(),
+            ));
+        }
+        Some(65536u64 / max_verts as u64)
+    } else {
+        None
+    };
 
-    let (max_groups, idx_region) = if opts.compacted || use_r16 {
+    let (max_groups, idx_region) = if opts.compacted || (opts.index_only && use_r16) {
         if vtx_bytes != 0 {
             return Err(DxilError::InvalidIr(
                 "R16/compacted mode requires vertex_bytes == 0".into(),
             ));
         }
         let mut group_limit = MAX_FAST_GROUPS as u64;
-        if out_index_size == 2 {
-            if max_verts <= 0 || max_verts > 65536 {
-                return Err(DxilError::InvalidIr(
-                    "FAST R16: max_verts out of uint16 index range".into(),
-                ));
-            }
-            group_limit = group_limit.min(65536 / (max_verts as u64));
+        if let Some(limit) = r16_limit {
+            group_limit = group_limit.min(limit);
         }
         let mut groups = (SCRATCH_CAP as u64 / idx_bytes as u64).min(group_limit);
         if groups == 0 {
@@ -914,6 +924,9 @@ pub fn convert_ms(
         (groups as i64, ir)
     } else {
         let mut mg = SCRATCH_CAP / (idx_bytes + vtx_bytes);
+        if let Some(limit) = r16_limit {
+            mg = mg.min(limit as i64);
+        }
         if mg <= 0 {
             return Err(DxilError::InvalidIr("scratch layout: max_groups <= 0".into()));
         }
@@ -1150,7 +1163,11 @@ pub fn convert_ms(
     let prim_idx_stride = verts_per_prim * out_index_size;
 
     let degenerate_store = |addr: &str| -> String {
-        if is_line {
+        if is_line && use_r16 {
+            format!(
+                "  call void @dx.op.rawBufferStore.i16(i32 140, %dx.types.Handle %emu.uav, i32 {addr}, i32 undef, i16 %emu.gv16, i16 %emu.gv16, i16 undef, i16 undef, i8 3, i32 2)"
+            )
+        } else if is_line {
             format!(
                 "  call void @dx.op.rawBufferStore.i32(i32 140, %dx.types.Handle %emu.uav, i32 {addr}, i32 undef, i32 %emu.gv, i32 %emu.gv, i32 undef, i32 undef, i8 3, i32 4)"
             )
@@ -2174,9 +2191,19 @@ pub fn convert_ms(
                 out.push(format!(
                     "  {g1} = select i1 {vok_all}, i32 {g1s}, i32 %emu.gv"
                 ));
-                out.push(format!(
-                    "  call void @dx.op.rawBufferStore.i32(i32 140, %dx.types.Handle %emu.uav, i32 {addr}, i32 undef, i32 {g0}, i32 {g1}, i32 undef, i32 undef, i8 3, i32 4)"
-                ));
+                if use_r16 {
+                    let t0 = next_tmp(&mut counter);
+                    let t1 = next_tmp(&mut counter);
+                    out.push(format!("  {t0} = trunc i32 {g0} to i16"));
+                    out.push(format!("  {t1} = trunc i32 {g1} to i16"));
+                    out.push(format!(
+                        "  call void @dx.op.rawBufferStore.i16(i32 140, %dx.types.Handle %emu.uav, i32 {addr}, i32 undef, i16 {t0}, i16 {t1}, i16 undef, i16 undef, i8 3, i32 2)"
+                    ));
+                } else {
+                    out.push(format!(
+                        "  call void @dx.op.rawBufferStore.i32(i32 140, %dx.types.Handle %emu.uav, i32 {addr}, i32 undef, i32 {g0}, i32 {g1}, i32 undef, i32 undef, i8 3, i32 4)"
+                    ));
+                }
                 continue;
             }
             let t = next_tmp(&mut counter);
@@ -3785,7 +3812,7 @@ declare void @dx.op.storePrimitiveOutput.i32(i32, i32, i32, i8, i32, i32)\n\
             .enumerate()
             .skip(epi)
             .rev()
-            .find(|(_, l)| l.contains("rawBufferStore.i32") && l.contains("%emu.gv"))
+            .find(|(_, l)| l.contains("rawBufferStore.i") && l.contains("%emu.gv"))
             .map(|(i, _)| i)
             .expect("epilogue degenerate store");
         assert!(init_zero < first_barrier, "flags zeroed before barrier");
@@ -3846,8 +3873,9 @@ declare void @dx.op.storePrimitiveOutput.i32(i32, i32, i32, i8, i32, i32)\n\
             .lines()
             .any(|l| l.contains("icmp ult i32 %tid, %emu.t")));
         assert!(line.ll.contains("= select i1 %emu.t"));
-        // Line index stores still use the 2-component mask/stride.
-        assert!(line.ll.contains("i8 3, i32 4"));
+        // Line index stores use the 2-component u16 mask/stride.
+        assert!(line.ll.contains("rawBufferStore.i16"));
+        assert!(line.ll.contains("i8 3, i32 2"));
 
         // Triangle FAST R16 direct with dynamic primitive index/count.
         let tri = convert_ms(MS_TRI_DYN_COUNTS, None, &ConvertMsOptions::fast_r16_direct(false))
@@ -3868,7 +3896,7 @@ declare void @dx.op.storePrimitiveOutput.i32(i32, i32, i32, i8, i32, i32)\n\
         let fb = convert_ms(MS_TRI, None, &ConvertMsOptions::fallback(false, 0)).unwrap();
         assert!(!fb.meta.is_line);
         assert_eq!(fb.meta.vertex_bytes, 16);
-        assert_eq!(fb.meta.index_size, 4);
+        assert_eq!(fb.meta.index_size, 2);
         assert!(fb.nan_sanitized);
         assert!(fb.ll.contains("2139095040"));
         assert!(fb.ll.contains("@dx.op.createHandle(i32 57"));
@@ -3904,11 +3932,13 @@ declare void @dx.op.storePrimitiveOutput.i32(i32, i32, i32, i8, i32, i32)\n\
         assert_eq!(fl.meta.index_size, 4);
         assert!(fl.ll.contains("rawBufferStore.i32"));
 
-        // LINE topology (8 B/prim, fallback only)
+        // LINE topology (4 B/line, fallback only, R16 indices)
         assert!(convert_ms(MS_LINE, None, &ConvertMsOptions::fast_r16_direct(false)).is_err());
         let line = convert_ms(MS_LINE, None, &ConvertMsOptions::fallback(false, 0)).unwrap();
         assert!(line.meta.is_line);
-        assert!(line.ll.contains("i8 3, i32 4"));
+        assert_eq!(line.meta.index_size, 2);
+        assert!(line.ll.contains("rawBufferStore.i16"));
+        assert!(line.ll.contains("i8 3, i32 2"));
 
         // VS mode conversion + linkage check
         assert!(vs_mode_blocker(MS_TRI).unwrap().is_none());
@@ -4844,6 +4874,10 @@ join:\n\
             convert_ms(&src_over, None, &ConvertMsOptions::fast_r16_direct(false)),
             Err(DxilError::InvalidIr(_))
         ));
+        assert!(matches!(
+            convert_ms(&src_over, None, &ConvertMsOptions::fallback(false, 0)),
+            Err(DxilError::InvalidIr(_))
+        ));
     }
 
     // MS writing SV_Position (id 0), NORMAL (id 1, 3 comps) and TEXCOORD
@@ -4911,7 +4945,7 @@ declare void @dx.op.emitIndices(i32, i32, i32, i32, i32)\n\
         // SV_Position (16 B) + NORMAL (3 x f16 = 6 B) -> 24 B stride.
         assert_eq!(packed_stride, 24);
         assert_eq!(res.meta.vertex_bytes, 32);
-        assert_eq!(res.meta.index_size, 4);
+        assert_eq!(res.meta.index_size, 2);
 
         // CS emits no store (rawBufferStore) or value for the excluded output.
         assert!(!res.ll.contains("storeVertexOutput"));
@@ -5049,7 +5083,7 @@ declare void @dx.op.emitIndices(i32, i32, i32, i32, i32)\n\
     #[test]
     fn fallback_size_report_unpacked_vs_packed_all_attrs_consumed() {
         // Audit/report helper: with every MS output consumed by the PS,
-        // FALLBACK writes 4-byte indices (12 B/triangle) and either f32
+        // FALLBACK writes 2-byte R16 indices (6 B/triangle) and either f32
         // (unpacked) or f16 (packed, compressible float attrs) vertex data.
         let ps = [
             se(0, "SV_Position", 9, 2, 1, 4, 0),
@@ -5062,7 +5096,7 @@ declare void @dx.op.emitIndices(i32, i32, i32, i32, i32)\n\
             &ConvertMsOptions::fallback(false, 0),
         )
         .unwrap();
-        assert_eq!(res.meta.index_size, 4);
+        assert_eq!(res.meta.index_size, 2);
         // Unpacked: 16 B SV_Position + 12 B NORMAL + 8 B TEXCOORD = 36 -> 40.
         let (unpacked_layout, unpacked_stride) = plan_layout(&res.outputs, Some(&ps));
         assert_eq!(unpacked_layout.len(), 3);
@@ -5072,5 +5106,87 @@ declare void @dx.op.emitIndices(i32, i32, i32, i32, i32)\n\
         let (packed_layout, packed_stride) = plan_layout_packed(&res.outputs, Some(&ps));
         assert_eq!(packed_layout.len(), 3);
         assert_eq!(packed_stride, 28);
+    }
+
+    #[test]
+    fn fallback_r16_triangle_and_line_layout_and_stores() {
+        assert_eq!(ConvertMsOptions::fallback(false, 0).index_size, 2);
+
+        // Triangle FALLBACK: R16 indices, 6 B/prim, limit 65536/max_verts.
+        let tri = convert_ms(MS_TRI, None, &ConvertMsOptions::fallback(false, 0)).unwrap();
+        assert_eq!(tri.meta.index_size, 2);
+        assert!(!tri.meta.compacted);
+        assert_eq!(tri.meta.vertex_bytes, 16);
+        assert_eq!(tri.meta.max_groups, 1024);
+        assert_eq!(tri.meta.max_groups * tri.meta.max_verts, 65536);
+        let idx_bytes = tri.meta.max_prims * 3 * tri.meta.index_size;
+        assert_eq!(idx_bytes, 126 * 6);
+        assert_eq!(
+            tri.meta.idx_region,
+            (tri.meta.max_groups * idx_bytes + 255) & !255
+        );
+        assert!(
+            tri.meta.idx_region
+                + tri.meta.max_groups * tri.meta.max_verts * tri.meta.vertex_bytes
+                <= SCRATCH_CAP
+        );
+        // out_flags = 0x10 | 0x20 (R16), not compacted (0x8_0000).
+        assert!(tri.ll.contains("!{i32 0, i64 48, i32 4,"));
+        assert!(tri.ll.contains("%emu.gv16 = trunc i32 %emu.gv to i16"));
+        assert!(tri
+            .ll
+            .contains("i16 %emu.gv16, i16 %emu.gv16, i16 %emu.gv16, i16 undef, i8 7, i32 2"));
+        assert!(tri.ll.contains("= mul i32 %emu.pfp0, 6"));
+        assert!(!tri
+            .ll
+            .lines()
+            .any(|l| l.contains("rawBufferStore.i32") && l.contains("i8 7, i32 4")));
+
+        // Line FALLBACK: 2 x u16 indices (4 B/line), limit 65536/max_verts.
+        let line = convert_ms(MS_LINE, None, &ConvertMsOptions::fallback(false, 0)).unwrap();
+        assert!(line.meta.is_line);
+        assert_eq!(line.meta.index_size, 2);
+        assert_eq!(line.meta.vertex_bytes, 16);
+        assert_eq!(line.meta.max_groups, 65536 / 8);
+        assert_eq!(line.meta.max_groups * line.meta.max_verts, 65536);
+        let line_idx_bytes = line.meta.max_prims * 2 * line.meta.index_size;
+        assert_eq!(line_idx_bytes, 12 * 4);
+        assert_eq!(
+            line.meta.idx_region,
+            (line.meta.max_groups * line_idx_bytes + 255) & !255
+        );
+        assert!(
+            line.meta.idx_region
+                + line.meta.max_groups * line.meta.max_verts * line.meta.vertex_bytes
+                <= SCRATCH_CAP
+        );
+        assert!(line.ll.contains("%emu.gv16 = trunc i32 %emu.gv to i16"));
+        assert!(line
+            .ll
+            .contains("i16 %emu.gv16, i16 %emu.gv16, i16 undef, i16 undef, i8 3, i32 2"));
+        assert!(line.ll.contains("= mul i32 %emu.pfp0, 4"));
+        assert!(!line
+            .ll
+            .lines()
+            .any(|l| l.contains("rawBufferStore.i32") && l.contains("i8 3, i32 4")));
+
+        // Option validation: only index_size 2 or 4 is accepted.
+        let mut bad_opts = ConvertMsOptions::fallback(false, 0);
+        bad_opts.index_size = 3;
+        assert!(matches!(
+            convert_ms(MS_TRI, None, &bad_opts),
+            Err(DxilError::Unsupported(_))
+        ));
+
+        // R16 max_verts beyond uint16 is rejected on FALLBACK too.
+        let src64 = MS_TRI.replace("i32 64, i32 126", "i32 65536, i32 1");
+        let fb64 = convert_ms(&src64, None, &ConvertMsOptions::fallback(false, 0)).unwrap();
+        assert_eq!(fb64.meta.max_groups, 1);
+        assert_eq!(fb64.meta.max_groups * fb64.meta.max_verts, 65536);
+        let src_over = src64.replace("65536", "65537");
+        assert!(matches!(
+            convert_ms(&src_over, None, &ConvertMsOptions::fallback(false, 0)),
+            Err(DxilError::InvalidIr(_))
+        ));
     }
 }

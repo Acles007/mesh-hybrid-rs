@@ -908,7 +908,18 @@ pub fn validate_fallback_variant(i: &FallbackCheckInput) -> FastReject {
     if !i.fallback_available {
         return FastReject::FastNotAvailable;
     }
-    if (i.fallback_flags & 0x5) != 0x5 || (i.fallback_flags & !0x21D) != 0 {
+    if (i.fallback_flags & 0x5) != 0x5 || (i.fallback_flags & !0x29D) != 0 {
+        return FastReject::FallbackFlagsInvalid;
+    }
+    if i.fallback_index_size != 2 && i.fallback_index_size != 4 {
+        return FastReject::FallbackIndexSizeInvalid;
+    }
+    if i.fallback_index_r16 != (i.fallback_index_size == 2)
+        || ((i.fallback_flags & VARIANT_FLAG_INDEX_R16) != 0) != (i.fallback_index_size == 2)
+    {
+        return FastReject::FallbackFlagsInvalid;
+    }
+    if i.fallback_compacted {
         return FastReject::FallbackFlagsInvalid;
     }
     if i.actual_cs_size == 0
@@ -929,11 +940,10 @@ pub fn validate_fallback_variant(i: &FallbackCheckInput) -> FastReject {
     if i.fallback_num_threads_x == 0 || i.fallback_num_threads_y == 0 || i.fallback_num_threads_z == 0 {
         return FastReject::MetaNumThreadsMismatch;
     }
-    if i.fallback_index_size != 4 {
+    if i.fallback_index_size == 2
+        && u64::from(i.fallback_max_groups) * u64::from(i.fallback_max_verts) > 65536
+    {
         return FastReject::FallbackIndexSizeInvalid;
-    }
-    if i.fallback_index_r16 || i.fallback_compacted {
-        return FastReject::FallbackFlagsInvalid;
     }
     if i.fallback_draw_args_offset != K_DRAW_ARGS_OFFSET
         || i.fallback_trash_offset != K_TRASH_OFFSET
@@ -954,11 +964,11 @@ pub fn validate_fallback_variant(i: &FallbackCheckInput) -> FastReject {
     if idx_region > cap {
         return FastReject::MetaVertsMismatch;
     }
-    let idx_per_prim = if i.meta_parsed && i.parsed_output_topology == K_LINE_TOPO {
-        8u64
+    let idx_per_prim = (if i.meta_parsed && i.parsed_output_topology == K_LINE_TOPO {
+        2u64
     } else {
-        12u64
-    };
+        3u64
+    }) * u64::from(i.fallback_index_size);
     let idx_per_group = u64::from(i.fallback_max_prims) * idx_per_prim;
     if idx_per_group == 0 || u64::from(i.fallback_max_groups) > idx_region / idx_per_group {
         return FastReject::MetaVertsMismatch;
@@ -1882,6 +1892,123 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(validate_fallback_variant(&fb), FastReject::None);
+    }
+
+    #[test]
+    fn validate_fallback_accepts_r16_and_rejects_incoherent() {
+        const FB_R16_FLAGS: u32 = VARIANT_FLAG_AVAILABLE
+            | VARIANT_FLAG_NAN_SANITIZED
+            | VARIANT_FLAG_INDEX_R16;
+        let base_r16 = FallbackCheckInput {
+            convert_ok: true,
+            meta_layout_hash: 0x42,
+            computed_layout_hash: 0x42,
+            fallback_available: true,
+            fallback_max_verts: 64,
+            fallback_max_prims: 64,
+            fallback_vertex_bytes: 32,
+            fallback_max_groups: 16,
+            fallback_idx_region: 16 * 64 * 6, // triangle R16: 3 * 2 B
+            fallback_num_threads_x: 64,
+            fallback_num_threads_y: 1,
+            fallback_num_threads_z: 1,
+            fallback_cs_size: 2048,
+            fallback_vs_size: 1024,
+            actual_cs_size: 2048,
+            actual_vs_size: 1024,
+            meta_parsed: true,
+            parsed_max_verts: 64,
+            parsed_max_prims: 64,
+            parsed_num_threads_x: 64,
+            parsed_num_threads_y: 1,
+            parsed_num_threads_z: 1,
+            parsed_output_topology: 3, // TRIANGLE
+            fallback_index_size: 2,
+            fallback_index_r16: true,
+            fallback_flags: FB_R16_FLAGS,
+            ..Default::default()
+        };
+        assert_eq!(validate_fallback_variant(&base_r16), FastReject::None);
+
+        // LINE R16: idx_region sized exactly for 2 * 2 B per primitive.
+        let line_r16 = FallbackCheckInput {
+            fallback_idx_region: 16 * 64 * 4,
+            parsed_output_topology: 2,
+            ..base_r16.clone()
+        };
+        assert_eq!(validate_fallback_variant(&line_r16), FastReject::None);
+
+        // Incoherent flag/index_size combinations.
+        let mut no_flag = base_r16.clone();
+        no_flag.fallback_flags = VARIANT_FLAG_AVAILABLE | VARIANT_FLAG_NAN_SANITIZED;
+        no_flag.fallback_index_r16 = false;
+        assert_eq!(
+            validate_fallback_variant(&no_flag),
+            FastReject::FallbackFlagsInvalid
+        );
+        let mut flag_without_r16_flag = base_r16.clone();
+        flag_without_r16_flag.fallback_flags =
+            VARIANT_FLAG_AVAILABLE | VARIANT_FLAG_NAN_SANITIZED;
+        assert_eq!(
+            validate_fallback_variant(&flag_without_r16_flag),
+            FastReject::FallbackFlagsInvalid
+        );
+        let mut r16_flag_r32 = base_r16.clone();
+        r16_flag_r32.fallback_index_size = 4;
+        r16_flag_r32.fallback_idx_region = 16 * 64 * 12;
+        assert_eq!(
+            validate_fallback_variant(&r16_flag_r32),
+            FastReject::FallbackFlagsInvalid
+        );
+        let mut r16_flag_missing_size = base_r16.clone();
+        r16_flag_missing_size.fallback_index_r16 = false;
+        assert_eq!(
+            validate_fallback_variant(&r16_flag_missing_size),
+            FastReject::FallbackFlagsInvalid
+        );
+
+        // index_size other than 2 or 4.
+        let mut size3 = base_r16.clone();
+        size3.fallback_index_size = 3;
+        size3.fallback_index_r16 = false;
+        size3.fallback_idx_region = 16 * 64 * 9;
+        assert_eq!(
+            validate_fallback_variant(&size3),
+            FastReject::FallbackIndexSizeInvalid
+        );
+
+        // R16 index space must fit in 16 bits: max_groups * max_verts <= 65536.
+        let mut too_many_verts = base_r16.clone();
+        too_many_verts.fallback_max_groups = 1025;
+        too_many_verts.fallback_idx_region = 1025 * 64 * 6;
+        assert_eq!(
+            validate_fallback_variant(&too_many_verts),
+            FastReject::FallbackIndexSizeInvalid
+        );
+        let max_ok = FallbackCheckInput {
+            fallback_max_groups: 1024,
+            fallback_idx_region: 1024 * 64 * 6,
+            ..base_r16.clone()
+        };
+        assert_eq!(validate_fallback_variant(&max_ok), FastReject::None);
+
+        // COMPACTED remains forbidden for FALLBACK.
+        let mut compacted = base_r16.clone();
+        compacted.fallback_compacted = true;
+        assert_eq!(
+            validate_fallback_variant(&compacted),
+            FastReject::FallbackFlagsInvalid
+        );
+
+        // Legacy R32 remains accepted.
+        let legacy_r32 = FallbackCheckInput {
+            fallback_index_size: 4,
+            fallback_index_r16: false,
+            fallback_idx_region: 16 * 64 * 12,
+            fallback_flags: VARIANT_FLAG_AVAILABLE | VARIANT_FLAG_NAN_SANITIZED,
+            ..base_r16
+        };
+        assert_eq!(validate_fallback_variant(&legacy_r32), FastReject::None);
     }
 
     #[test]

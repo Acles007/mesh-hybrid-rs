@@ -104,7 +104,8 @@ fn unguarded_emit_indices_bounded_and_validated_by_dxc() {
     assert!(line_conv.meta.is_line);
     assert!(line_conv.ll.contains("load i32, i32* %emu.primbound"));
     assert!(line_conv.ll.contains("icmp ult i32 %"));
-    assert!(line_conv.ll.contains("i8 3, i32 4"));
+    assert!(line_conv.ll.contains("rawBufferStore.i16"));
+    assert!(line_conv.ll.contains("i8 3, i32 2"));
     let line_cs = dxc
         .assemble_and_validate(&line_conv.ll)
         .expect("DXC validate guarded LINE CS");
